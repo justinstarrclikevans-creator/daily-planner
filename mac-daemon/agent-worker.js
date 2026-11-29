@@ -12,10 +12,17 @@ const { resolveSlackRecipient, sendSlackMessageToRecipient } = require('./slack'
 const { generateDailyTrainingBrief } = require('./training-brief');
 const { generateL10Brief } = require('./l10-brief');
 const { runCodeChangeJob, approveCodeChangeJob } = require('./code-runner');
+const { execFileSync } = require('child_process');
+const { todayEastern } = require('./vault-notes');
 
 const CLAUDE_CODE_BIN = '/Users/justinevans/.local/bin/claude';
 const ANTIGRAVITY_API_BIN = '/Users/justinevans/.gemini/antigravity/bin/agentapi';
 const LETTERLY_TOKENS_PATH = '/Users/justinevans/.gemini/antigravity/mcp_oauth_tokens.json';
+
+const TURN90_SQLITE_DB_PATH = '/Users/justinevans/Desktop/Turn90/docs/lscmi/audio-interview-app/data/app_database.sqlite';
+const HITL_FEEDBACK_LOG_PATH =
+  '/Users/justinevans/Desktop/Training-Agent/.agents/skills/turn90-synapse-trainer/references/hitl-feedback-log.md';
+const HITL_DECISIONS = new Set(['approve', 'override', 'flag_retrain']);
 
 const POLL_INTERVAL_MS = 15000;
 const HEARTBEAT_INTERVAL_MS = 60000;
@@ -680,6 +687,133 @@ async function markJobFailed(jobId, message) {
     .eq('id', jobId);
 }
 
+// ---------------------------------------------------------------------------
+// Training brief Human-in-the-Loop (HITL) review processing
+// ---------------------------------------------------------------------------
+
+/** SQL string literal: single quotes doubled, NUL bytes stripped. Passed to sqlite3 via execFileSync args (no shell). */
+function sqlStringLiteral(value) {
+  return `'${String(value ?? '').replace(/\u0000/g, '').replace(/'/g, "''")}'`;
+}
+
+/**
+ * Append a supervisor override to one Turn90 evaluation row. Idempotent: skips if the exact block is already present
+ * (e.g. on Retry Execution). Returns true if a row was updated.
+ */
+function appendHitlOverrideToSqlite({ table, column, evalId, correction, dateStr }) {
+  if (!['class_facilitation_evaluations', 'case_management_evaluations'].includes(table)) throw new Error('bad table');
+  if (!['coaching_feedback', 'feedback'].includes(column)) throw new Error('bad column');
+  const id = Number(evalId);
+  if (!Number.isSafeInteger(id) || id <= 0) throw new Error(`invalid evalId: ${evalId}`);
+  if (!fs.existsSync(TURN90_SQLITE_DB_PATH)) throw new Error('Turn90 SQLite DB not found');
+
+  const block = sqlStringLiteral(`\n\n---\n**Supervisor HITL Override (${dateStr}):** ${correction}`);
+  const sql =
+    `UPDATE ${table} SET ${column} = COALESCE(${column}, '') || ${block} ` +
+    `WHERE id = ${id} AND instr(COALESCE(${column}, ''), ${block}) = 0; SELECT changes();`;
+  const out = execFileSync('sqlite3', ['-cmd', '.timeout 5000', TURN90_SQLITE_DB_PATH, sql], {
+    encoding: 'utf8',
+    timeout: 20000,
+  });
+  return Number(String(out || '').trim().split('\n').pop()) > 0;
+}
+
+function oneLine(text, max = 280) {
+  const s = String(text || '').replace(/\s+/g, ' ').trim();
+  return s.length > max ? `${s.slice(0, max)}…` : s;
+}
+
+function formatHitlLogEntry(item, kind, dateStr, overrideApplied) {
+  const isClassroom = kind === 'classroom';
+  const decisionLabel =
+    item.decision === 'approve' ? 'Approved' : item.decision === 'override' ? 'Override' : 'Flagged for Coaching';
+  const person = isClassroom ? item.facilitator : item.caseManager;
+  const aiText = isClassroom ? item.coachingFeedback || item.summary : item.feedback || item.summary;
+  const lines = [
+    `### ${dateStr} — ${isClassroom ? 'Class Facilitation' : 'Case Management'} — ${decisionLabel}`,
+    `- **Eval:** ${isClassroom ? 'class_facilitation_evaluations' : 'case_management_evaluations'} #${item.evalId}` +
+      ` | **${isClassroom ? 'Facilitator' : 'Case Manager'}:** ${oneLine(person, 80) || 'unknown'}` +
+      ` | **Location:** ${oneLine(item.location, 80) || 'unknown'} | **Session date:** ${oneLine(item.sessionDate, 20) || 'unknown'}`,
+  ];
+  const title = [item.sessionTitle, !isClassroom ? item.sessionType : ''].filter(Boolean).map((t) => oneLine(t, 120));
+  if (title.length) lines.push(`- **Session:** ${title.join(' — ')}`);
+  lines.push(`- **AI ${isClassroom ? 'coaching feedback' : 'feedback'} (excerpt):** ${oneLine(aiText) || '_none_'}`);
+  if (item.supervisorCorrection) {
+    lines.push(`- **Supervisor ${item.decision === 'override' ? 'correction' : 'note'}:** ${oneLine(item.supervisorCorrection, 2000)}`);
+  }
+  if (item.decision === 'override') {
+    lines.push(`- **Written to evaluation record:** ${overrideApplied ? 'yes' : 'no'}`);
+  }
+  return `${lines.join('\n')}\n`;
+}
+
+function appendHitlFeedbackLog(entries) {
+  if (!entries.length) return;
+  fs.mkdirSync(path.dirname(HITL_FEEDBACK_LOG_PATH), { recursive: true });
+  if (!fs.existsSync(HITL_FEEDBACK_LOG_PATH)) {
+    fs.writeFileSync(
+      HITL_FEEDBACK_LOG_PATH,
+      '# HITL Feedback Log — Turn90 & SYNAPSE Trainer\n\n' +
+        "Justin's supervisor reviews of AI classroom coaching and case management feedback from the Daily Training Brief. " +
+        'Use approvals as positive examples, overrides as corrections to adopt, and flags as coaching priorities. ' +
+        'Classroom facilitation is qualitative only — never score it.\n\n'
+    );
+  }
+  fs.appendFileSync(HITL_FEEDBACK_LOG_PATH, `\n${entries.join('\n')}`);
+}
+
+/** Process classroomHitlItems / cmHitlItems from an approved training_brief payload. Never throws. */
+function processTrainingBriefHitl(payload, { jobId } = {}) {
+  const dateStr = todayEastern();
+  const summary = { reviewedCount: 0, overridesApplied: 0, flaggedCount: 0 };
+  const errors = [];
+  const logEntries = [];
+  const lists = [
+    { key: 'classroomHitlItems', kind: 'classroom', table: 'class_facilitation_evaluations', column: 'coaching_feedback' },
+    { key: 'cmHitlItems', kind: 'case_management', table: 'case_management_evaluations', column: 'feedback' },
+  ];
+
+  for (const { key, kind, table, column } of lists) {
+    const items = Array.isArray(payload?.[key]) ? payload[key] : [];
+    for (const raw of items) {
+      if (!raw || !HITL_DECISIONS.has(raw.decision)) continue;
+      const evalId = Number(raw.evalId);
+      if (!Number.isSafeInteger(evalId) || evalId <= 0) {
+        errors.push(`${kind}: skipped item with invalid evalId ${raw.evalId}`);
+        continue;
+      }
+      const item = { ...raw, evalId, supervisorCorrection: String(raw.supervisorCorrection || '').trim().slice(0, 4000) };
+      summary.reviewedCount++;
+      if (item.decision === 'flag_retrain') summary.flaggedCount++;
+
+      let overrideApplied = false;
+      if (item.decision === 'override' && item.supervisorCorrection) {
+        try {
+          overrideApplied = appendHitlOverrideToSqlite({ table, column, evalId, correction: item.supervisorCorrection, dateStr });
+          if (overrideApplied) summary.overridesApplied++;
+        } catch (e) {
+          errors.push(`${kind} #${evalId}: override not written (${String(e.message || e).split('\n')[0]})`);
+        }
+      }
+      logEntries.push(formatHitlLogEntry(item, kind, dateStr, overrideApplied));
+    }
+  }
+
+  try {
+    const marker = `<!-- hitl job ${jobId || 'unknown'} -->`;
+    const alreadyLogged =
+      jobId && fs.existsSync(HITL_FEEDBACK_LOG_PATH) && fs.readFileSync(HITL_FEEDBACK_LOG_PATH, 'utf8').includes(marker);
+    if (logEntries.length && !alreadyLogged) {
+      logEntries[0] = `${marker}\n${logEntries[0]}`;
+      appendHitlFeedbackLog(logEntries);
+    }
+  } catch (e) {
+    errors.push(`HITL log write failed: ${e.message}`);
+  }
+  if (errors.length) console.error('[Agent Worker] Training brief HITL issues:', errors.join(' | '));
+  return { hitlSummary: summary, hitlErrors: errors };
+}
+
 async function upsertBriefNote({ noteId, title, content, folder, source }) {
   if (noteId) {
     const { data, error } = await supabase
@@ -954,10 +1088,13 @@ async function executeApprovedJob(job) {
         ]);
         if (!insErr) stagedSlackCards++;
       }
+      const { hitlSummary, hitlErrors } = processTrainingBriefHitl(payload, { jobId: currentJob.id });
       await markJobExecuted(currentJob.id, {
         action: 'training_brief_saved',
         noteId: note?.id || payload.noteId || null,
         stagedSlackCards,
+        hitlSummary,
+        ...(hitlErrors.length ? { hitlErrors } : {}),
       });
       return;
     }

@@ -9,8 +9,10 @@ import {
   LeadRecord,
   Project,
   RerunCoworkerConfig,
+  TrainingBriefHitlItem,
 } from '@/lib/supabase';
 import FormattedDocument from './FormattedDocument';
+import TrainingBriefHitlPanel from './TrainingBriefHitlPanel';
 import {
   AlertTriangle,
   Bot,
@@ -662,6 +664,19 @@ export default function AICeoWorkspace({
         }
         Object.assign(nextPayload, slackPayload);
         nextMarkdown = `**Slack DM to:** ${slackPayload.recipientName}\n\n---\n\n${slackPayload.messageText}`;
+      }
+
+      if (job.job_type === 'training_brief') {
+        const validDecisions = ['approve', 'override', 'flag_retrain'];
+        for (const key of ['classroomHitlItems', 'cmHitlItems'] as const) {
+          if (Array.isArray(nextPayload[key])) {
+            nextPayload[key] = (nextPayload[key] as TrainingBriefHitlItem[]).map((item) => ({
+              ...item,
+              decision: item.decision && validDecisions.includes(item.decision) ? item.decision : null,
+              supervisorCorrection: String(item.supervisorCorrection || '').trim(),
+            }));
+          }
+        }
       }
 
       const selectedRerunUrl = rerunDispatchByJob[job.id];
@@ -1938,6 +1953,25 @@ export default function AICeoWorkspace({
                           <span>Also push to remote after committing</span>
                         </label>
                       </div>
+                    )}
+
+                    {/* Training Brief: Human-in-the-Loop review of classroom coaching + CM feedback */}
+                    {isTrainingBrief && (
+                      <TrainingBriefHitlPanel
+                        jobId={job.id}
+                        classroomItems={
+                          Array.isArray(payload.classroomHitlItems)
+                            ? (payload.classroomHitlItems as TrainingBriefHitlItem[])
+                            : []
+                        }
+                        cmItems={Array.isArray(payload.cmHitlItems) ? (payload.cmHitlItems as TrainingBriefHitlItem[]) : []}
+                        onChange={(listKey, nextItems) =>
+                          setPayloadDrafts((prev) => ({
+                            ...prev,
+                            [job.id]: { ...(prev[job.id] || job.output_payload || {}), [listKey]: nextItems },
+                          }))
+                        }
+                      />
                     )}
 
                     {/* Training Brief: optional 1-tap Slack coaching check-ins */}

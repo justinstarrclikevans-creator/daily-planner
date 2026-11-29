@@ -353,6 +353,28 @@ export type ProposedSlackCheckin = {
   selected?: boolean;
 };
 
+export type TrainingBriefHitlDecision = 'approve' | 'override' | 'flag_retrain';
+
+/** Human-in-the-Loop review item for training_brief jobs (classroomHitlItems / cmHitlItems). */
+export type TrainingBriefHitlItem = {
+  evalId: number;
+  type: 'classroom' | 'case_management';
+  sessionDate: string;
+  location: string;
+  sessionTitle: string;
+  summary: string;
+  /** Classroom only — qualitative coaching feedback (never numeric scores). */
+  facilitator?: string;
+  coachingFeedback?: string;
+  /** Case management only. */
+  caseManager?: string;
+  sessionType?: string;
+  feedback?: string;
+  nextSessionRecommendations?: string;
+  decision: TrainingBriefHitlDecision | null;
+  supervisorCorrection: string;
+};
+
 export type AgentJobStatus =
   | 'queued'
   | 'running'

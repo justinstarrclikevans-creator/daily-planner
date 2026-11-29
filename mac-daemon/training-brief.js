@@ -58,6 +58,7 @@ function fetchClassroomEvaluations(days) {
     return {
         windowLabel,
         rows: rows.map((r) => ({
+            evalId: Number.isInteger(Number(r.id)) ? Number(r.id) : null,
             sessionDate: r.class_date || (r.created_at || '').slice(0, 10) || 'unknown date',
             location: r.location,
             sessionTitle: r.session_title,
@@ -86,6 +87,7 @@ function fetchCaseManagementEvaluations(days) {
     return {
         windowLabel,
         rows: rows.map((r) => ({
+            evalId: Number.isInteger(Number(r.id)) ? Number(r.id) : null,
             sessionDate: (r.created_at || '').slice(0, 10) || 'unknown date',
             location: r.location,
             sessionTitle: r.session_title,
@@ -396,6 +398,8 @@ ${JSON.stringify(caseCache)}
 
     briefMarkdown = scrubClassroomScores(briefMarkdown);
 
+    const { classroomHitlItems, cmHitlItems } = buildHitlItems(classroom.rows, caseMgmt.rows);
+
     // Write Markdown copy to Training-Agent references
     let filePath = null;
     try {
@@ -423,8 +427,50 @@ ${JSON.stringify(caseCache)}
             filePath,
             noteId: note?.id || null,
             proposedSlackCheckins,
+            classroomHitlItems,
+            cmHitlItems,
         },
     };
+}
+
+/**
+ * Structured Human-in-the-Loop review items (6 most recent of each). Rows are already ordered newest-first.
+ * Classroom items are strictly qualitative — no numeric scores ever.
+ */
+function buildHitlItems(classroomRows, cmRows, limit = 6) {
+    const classroomHitlItems = (classroomRows || [])
+        .filter((r) => r && r.evalId != null)
+        .slice(0, limit)
+        .map((r) => ({
+            evalId: r.evalId,
+            type: 'classroom',
+            sessionDate: r.sessionDate || '',
+            location: r.location || '',
+            sessionTitle: r.sessionTitle || '',
+            facilitator: r.facilitator || '',
+            summary: scrubClassroomScores(r.summary || ''),
+            coachingFeedback: scrubClassroomScores(r.coachingFeedback || ''),
+            decision: null,
+            supervisorCorrection: '',
+        }));
+    const cmHitlItems = (cmRows || [])
+        .filter((r) => r && r.evalId != null)
+        .slice(0, limit)
+        .map((r) => ({
+            evalId: r.evalId,
+            type: 'case_management',
+            sessionDate: r.sessionDate || '',
+            location: r.location || '',
+            sessionTitle: r.sessionTitle || '',
+            caseManager: r.caseManager || '',
+            sessionType: r.sessionType || '',
+            summary: r.summary || '',
+            feedback: r.feedback || '',
+            nextSessionRecommendations: r.nextSessionRecommendations || '',
+            decision: null,
+            supervisorCorrection: '',
+        }));
+    return { classroomHitlItems, cmHitlItems };
 }
 
 module.exports = {
@@ -439,5 +485,6 @@ module.exports = {
         fetchCaseFeedbackCache,
         scrubClassroomScores,
         extractTrainingBriefPayload,
+        buildHitlItems,
     },
 };
