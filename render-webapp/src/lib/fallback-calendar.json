@@ -61,5 +61,41 @@
     "durationMinutes": 150,
     "location": "",
     "calendarName": "justin@turnninety.com"
+  },
+  {
+    "id": "2bug81qb54tksfmc5i5koavtj2_20261201T124500Z",
+    "title": "Review Reports",
+    "start": "2026-12-01T07:45:00-05:00",
+    "end": "2026-12-01T08:00:00-05:00",
+    "durationMinutes": 15,
+    "location": "",
+    "calendarName": "justin@turnninety.com"
+  },
+  {
+    "id": "4ket03kgqseciegirpabqhlt5k",
+    "title": "L10 meeting",
+    "start": "2026-12-01T08:00:00-05:00",
+    "end": "2026-12-01T17:30:00-05:00",
+    "durationMinutes": 570,
+    "location": "",
+    "calendarName": "justin@turnninety.com"
+  },
+  {
+    "id": "6llik836pqrplchecg5k0gi6i4_20261201T140000Z",
+    "title": "Standing Meeting (Matt)",
+    "start": "2026-12-01T09:00:00-05:00",
+    "end": "2026-12-01T09:30:00-05:00",
+    "durationMinutes": 30,
+    "location": "",
+    "calendarName": "justin@turnninety.com"
+  },
+  {
+    "id": "_6so48gq664pk4b9j6h244b9k8h0k4ba18op36ba48p23ad9j8op4ac1n6s_20261201T201500Z",
+    "title": "Program Manager L10 Meeting",
+    "start": "2026-12-01T15:15:00-05:00",
+    "end": "2026-12-01T16:15:00-05:00",
+    "durationMinutes": 60,
+    "location": "",
+    "calendarName": "justin@turnninety.com"
   }
 ]
