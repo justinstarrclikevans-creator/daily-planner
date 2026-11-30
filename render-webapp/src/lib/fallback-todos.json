@@ -440,14 +440,6 @@
     "appleReminderId": "2640ED68-4541-4330-803C-6916B817D9FB"
   },
   {
-    "title": "Check Huel powder pouches for recalled batch codes",
-    "notes": "Review Huel powder pouch batch codes for important wheat allergen recall information and confirm notice receipt.",
-    "listName": "General",
-    "priority": "none",
-    "dueDate": null,
-    "appleReminderId": "864A8057-E527-4D64-A90C-3EEA66E687C6"
-  },
-  {
     "title": "Corporate win assessment. Read lettelry. Add human in rh loop to ai brief to score classes and cm.",
     "notes": "",
     "listName": "General",
@@ -478,5 +470,13 @@
     "priority": "none",
     "dueDate": "2026-11-30T15:30:14Z",
     "appleReminderId": "95DDB96B-D0ED-4FAC-B4BB-6EC02F2C4E0C"
+  },
+  {
+    "title": "Have lscmi questions be a bit more informal",
+    "notes": "",
+    "listName": "General",
+    "priority": "none",
+    "dueDate": null,
+    "appleReminderId": "5C94F4C4-13BF-4456-B2EF-811BEB2E6B22"
   }
 ]
