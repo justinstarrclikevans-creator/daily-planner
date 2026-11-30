@@ -389,6 +389,38 @@ export type TrainingBriefHitlItem = {
   saveToKnowledgeBase?: boolean;
 };
 
+/** A flag that also appeared in prior briefs of the same scope (mac-daemon/brief-history.js). */
+export type RecurringIssue = {
+  issue: string;
+  entity: string;
+  occurrences: number;
+  firstSeenDate: string;
+  lastSeenDate: string;
+  evidence: string;
+};
+
+export type BriefScope = 'classroom_center' | 'case_management' | 'program_archive' | 'combined';
+
+export const CLASSROOM_BRIEF_CENTERS = ['Charleston', 'Columbia', 'Spartanburg', 'Prison Program'] as const;
+export type ClassroomBriefCenter = (typeof CLASSROOM_BRIEF_CENTERS)[number];
+
+/** output_payload for training_brief jobs. */
+export type TrainingBriefPayload = {
+  days?: number;
+  briefDate?: string;
+  briefScope?: BriefScope;
+  /** classroom_center briefs only. */
+  center?: string;
+  sourceCounts?: Record<string, number>;
+  classroomWindow?: string;
+  caseManagementWindow?: string;
+  filePath?: string | null;
+  proposedSlackCheckins?: ProposedSlackCheckin[];
+  classroomHitlItems?: TrainingBriefHitlItem[];
+  cmHitlItems?: TrainingBriefHitlItem[];
+  recurringIssues?: RecurringIssue[];
+};
+
 /** Structured Human-in-the-Loop decisions for l10_brief jobs (output_payload.l10HitlItems). */
 export type L10HitlDecision = {
   idsIssues: 'keep' | 'defer' | 'drop';
@@ -421,6 +453,8 @@ export type L10BriefPayload = {
   agendaNoteId?: string | null;
   sourceCounts?: Record<string, number>;
   l10HitlItems?: L10HitlItems;
+  briefScope?: BriefScope;
+  recurringIssues?: RecurringIssue[];
 };
 
 export type KnowledgePromoteMode = 'resource' | 'skill';

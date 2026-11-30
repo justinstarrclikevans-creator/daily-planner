@@ -1220,12 +1220,19 @@ async function processQueuedJob(job) {
         result = await handleSlackMessagePrep(currentJob);
         break;
       case 'training_brief':
-        result = await generateDailyTrainingBrief({ days: Number(currentJob.output_payload?.days) || 7 });
+        result = await generateDailyTrainingBrief({
+          days: Number(currentJob.output_payload?.days) || 7,
+          briefScope: currentJob.output_payload?.briefScope || 'combined',
+          center: currentJob.output_payload?.center || null,
+          currentJobId: currentJob.id,
+        });
         result.output_payload = { ...(currentJob.output_payload || {}), ...(result.output_payload || {}) };
         delete result.output_payload.noteId;
         break;
       case 'l10_brief':
-        result = await generateL10Brief(currentJob.output_payload?.l10Type === 'leadership' ? 'leadership' : 'program');
+        result = await generateL10Brief(currentJob.output_payload?.l10Type === 'leadership' ? 'leadership' : 'program', {
+          currentJobId: currentJob.id,
+        });
         result.output_payload = { ...(currentJob.output_payload || {}), ...(result.output_payload || {}) };
         if (!result.output_payload.l10HitlItems) {
           result.output_payload.l10HitlItems = buildL10HitlItems(result.output_markdown, result.output_payload.l10Type);

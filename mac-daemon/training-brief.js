@@ -1,4 +1,5 @@
-// Daily Classroom & Case Management Training Brief (Turn90 & SYNAPSE).
+// Daily Classroom & Case Management Training Briefs (Turn90 & SYNAPSE): per-center classroom HITL,
+// case management HITL, and the legacy combined brief.
 // Reads REAL local feedback sources only; never fabricates dates; never shows numeric classroom scores.
 const fs = require('fs');
 const path = require('path');
@@ -8,6 +9,8 @@ require('dotenv').config({ path: path.join(__dirname, '.env') });
 const { Type } = require('@google/genai');
 const { callGeminiWithRetry } = require('./gemini-helper');
 const { ensureDir, todayEastern, TRAINER_DAILY_BRIEFS_DIR } = require('./vault-notes');
+const { supabase } = require('./supabase');
+const { detectRecurringIssues, prependRecurringIssuesSection } = require('./brief-history');
 
 const SQLITE_DB_PATH = '/Users/justinevans/Desktop/Turn90/docs/lscmi/audio-interview-app/data/app_database.sqlite';
 const DROPBOX_FEEDBACK_DIR = '/Users/justinevans/Library/CloudStorage/Dropbox/Classroom Feedback';
@@ -37,23 +40,67 @@ function sqliteJson(sql) {
     }
 }
 
-function fetchClassroomEvaluations(days) {
+// Canonical Turn90 classroom centers (Reentry Navigation has no classroom evaluations).
+const CLASSROOM_CENTERS = ['Charleston', 'Columbia', 'Spartanburg', 'Prison Program'];
+const CENTER_ALIASES = {
+    Charleston: ['charleston', 'chs', 'chas'],
+    Columbia: ['columbia', 'col', 'cola'],
+    Spartanburg: ['spartanburg', 'spb', 'sparta'],
+    'Prison Program': ['prison program', 'prison', 'pp', 'incarcerated'],
+};
+
+function canonicalCenter(center) {
+    const c = String(center || '').trim().toLowerCase();
+    return CLASSROOM_CENTERS.find((name) => name.toLowerCase() === c || (CENTER_ALIASES[name] || []).includes(c)) || null;
+}
+
+/** True when an evaluation's free-text location belongs to the given canonical center (name or common code). */
+function locationMatchesCenter(location, center) {
+    const canonical = canonicalCenter(center);
+    if (!canonical) return false;
+    const loc = String(location || '').trim().toLowerCase();
+    if (!loc) return false;
+    return (CENTER_ALIASES[canonical] || []).some((alias) => {
+        if (alias.length <= 4) return new RegExp(`(^|[^a-z])${alias}([^a-z]|$)`).test(loc);
+        return loc.includes(alias);
+    });
+}
+
+function centerSlug(center) {
+    return String(center || '').trim().toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'center';
+}
+
+function fetchClassroomEvaluations(days, { center = null } = {}) {
     // Deliberately exclude every numeric score column — classroom scores are never shown.
     const cols = `id, location, session_title, facilitator_name, class_date, created_at, class_headcount,
         detected_session_type, summary_markdown, coaching_feedback`;
     const statusFilter = `(status IS NULL OR status = 'published')`;
-    let rows = sqliteJson(
-        `SELECT ${cols} FROM class_facilitation_evaluations
-         WHERE ${statusFilter} AND date(COALESCE(class_date, created_at)) >= date('now', '-${Number(days)} days')
-         ORDER BY COALESCE(class_date, created_at) DESC LIMIT 12;`
-    );
+    const windowSql = `date(COALESCE(class_date, created_at)) >= date('now', '-${Number(days)} days')`;
+    let rows;
     let windowLabel = `last ${days} days`;
-    if (rows.length === 0) {
+    if (center) {
+        // Per-center scope: strictly this center, strictly in-window — never fall back to older/other-center data.
         rows = sqliteJson(
-            `SELECT ${cols} FROM class_facilitation_evaluations WHERE ${statusFilter}
-             ORDER BY COALESCE(class_date, created_at) DESC LIMIT 8;`
+            `SELECT ${cols} FROM class_facilitation_evaluations
+             WHERE ${statusFilter} AND ${windowSql}
+             ORDER BY COALESCE(class_date, created_at) DESC LIMIT 500;`
+        )
+            .filter((r) => locationMatchesCenter(r.location, center))
+            .slice(0, 12);
+        windowLabel = `last ${days} days — ${canonicalCenter(center) || center} only`;
+    } else {
+        rows = sqliteJson(
+            `SELECT ${cols} FROM class_facilitation_evaluations
+             WHERE ${statusFilter} AND ${windowSql}
+             ORDER BY COALESCE(class_date, created_at) DESC LIMIT 12;`
         );
-        windowLabel = 'most recent 8 evaluations (none in window — actual session dates shown)';
+        if (rows.length === 0) {
+            rows = sqliteJson(
+                `SELECT ${cols} FROM class_facilitation_evaluations WHERE ${statusFilter}
+                 ORDER BY COALESCE(class_date, created_at) DESC LIMIT 8;`
+            );
+            windowLabel = 'most recent 8 evaluations (none in window — actual session dates shown)';
+        }
     }
     return {
         windowLabel,
@@ -284,56 +331,114 @@ function scrubClassroomScores(markdown) {
         .replace(/[ \t]{2,}/g, ' ');
 }
 
-async function generateDailyTrainingBrief({ days = 7 } = {}) {
-    const dateStr = todayEastern();
-    const classroom = fetchClassroomEvaluations(days);
-    const caseMgmt = fetchCaseManagementEvaluations(days);
-    const dropbox = fetchDropboxClassroomFeedback(4);
-    const caseCache = fetchCaseFeedbackCache(15);
+const TRAINING_RESPONSE_SCHEMA = {
+    type: Type.OBJECT,
+    properties: {
+        briefMarkdown: { type: Type.STRING },
+        proposedSlackCheckins: {
+            type: Type.ARRAY,
+            items: {
+                type: Type.OBJECT,
+                properties: {
+                    recipientName: { type: Type.STRING },
+                    messageText: { type: Type.STRING },
+                },
+                required: ['recipientName', 'messageText'],
+            },
+        },
+    },
+    required: ['briefMarkdown', 'proposedSlackCheckins'],
+};
 
-    const sourceCounts = {
-        classroomEvaluations: classroom.rows.length,
-        caseManagementEvaluations: caseMgmt.rows.length,
-        dropboxFeedbackDocs: dropbox.length,
-        caseFeedbackCacheEntries: caseCache.length,
-    };
-    console.log('[Training Brief] Sources:', JSON.stringify(sourceCounts));
-
-    const prompt = `You are the Turn90 & SYNAPSE training lead writing Justin Evans's Daily Classroom & Case Management Training Brief for ${dateStr}.
-Turn90 runs 5 centers: Charleston, Columbia, Spartanburg, Reentry Navigation, Prison Program.
-
-GROUNDING RULES (non-negotiable):
+const GROUNDING_RULES = `GROUNDING RULES (non-negotiable):
 - Use ONLY the source data below. Never invent sessions, people, quotes, or dates. When citing a session, use its actual sessionDate/location/facilitator.
 - NEVER include numeric scores, percentages, ratings or rankings for classroom facilitation. Describe quality qualitatively only.
-- Be specific and practical; reference what actually happened.
+- Be specific and practical; reference what actually happened.`;
+
+const CHECKIN_INSTRUCTIONS = `Also propose 1-3 OPTIONAL Slack coaching check-ins to specific staff mentioned in the data, written in Justin's supportive, direct voice (first person, short, specific, no exclamation points, no scores).
+
+Return ONLY JSON:
+{
+  "briefMarkdown": "...",
+  "proposedSlackCheckins": [{ "recipientName": "First name", "messageText": "..." }]
+}`;
+
+const CLASSROOM_SECTIONS = `## Classroom Facilitation Trends
+### What Went Well
+### Do's & Don'ts
+### SYNAPSE Practices
+### Pro-Social Modeling vs. Role-Play
+### Talk-Time
+### How to Improve`;
+
+const CM_SECTIONS = `## Case Management & Briefcase Trends
+### 6-Part Session Template
+(how well sessions followed the 6-part CM session template; gaps)
+### 9 Waitlist Items (Briefcase)
+(which of the 9 Briefcase/Apricot waitlist items are being missed or done well)`;
+
+function buildTrainingPrompt({ scope, center, dateStr, classroom, caseMgmt, dropbox, caseCache }) {
+    if (scope === 'classroom_center') {
+        return `You are the Turn90 & SYNAPSE training lead writing Justin Evans's Daily Classroom HITL Brief for the ${center} center for ${dateStr}.
+Scope this brief STRICTLY to ${center} classroom facilitation. Do not discuss other centers or case management.
+
+${GROUNDING_RULES}
+
+FORMAT "briefMarkdown" EXACTLY with these sections:
+# Classroom HITL Brief — ${center} (${dateStr})
+_Sources: ${classroom.windowLabel} (${classroom.rows.length} classroom evaluations)_
+## ${center} Training Focus Today
+(1 focus, 2-3 sentences, tied to evidence)
+${CLASSROOM_SECTIONS}
+## Suggested Micro-Drills for ${center}
+(2-4 numbered 5-10 minute drills)
+
+${CHECKIN_INSTRUCTIONS.replace('specific staff mentioned in the data', `${center} facilitators mentioned in the data`)}
+
+${center.toUpperCase()} CLASSROOM FACILITATION EVALUATIONS (${classroom.windowLabel}):
+${JSON.stringify(classroom.rows)}
+`;
+    }
+    if (scope === 'case_management') {
+        return `You are the Turn90 & SYNAPSE training lead writing Justin Evans's Daily Case Management HITL Brief for ${dateStr}.
+Scope this brief STRICTLY to case management (Briefcase/Apricot). Do not discuss classroom facilitation.
+
+${GROUNDING_RULES}
+
+FORMAT "briefMarkdown" EXACTLY with these sections:
+# Case Management HITL Brief — ${dateStr}
+_Sources: ${caseMgmt.windowLabel} (${caseMgmt.rows.length} CM evaluations, ${caseCache.length} case feedback cache entries)_
+## Case Management Focus Today
+(1 focus, 2-3 sentences, tied to evidence)
+${CM_SECTIONS}
+## Suggested Micro-Drills for Case Managers
+(2-4 numbered 5-10 minute drills)
+
+${CHECKIN_INSTRUCTIONS.replace('specific staff mentioned in the data', 'case managers mentioned in the data')}
+
+CASE MANAGEMENT EVALUATIONS (${caseMgmt.windowLabel}):
+${JSON.stringify(caseMgmt.rows)}
+
+CASE FEEDBACK CACHE (Apricot/Briefcase notes, newest ${caseCache.length}):
+${JSON.stringify(caseCache)}
+`;
+    }
+    return `You are the Turn90 & SYNAPSE training lead writing Justin Evans's Daily Classroom & Case Management Training Brief for ${dateStr}.
+Turn90 runs 5 centers: Charleston, Columbia, Spartanburg, Reentry Navigation, Prison Program.
+
+${GROUNDING_RULES}
 
 FORMAT "briefMarkdown" EXACTLY with these sections:
 # Daily Classroom & Case Management Training Brief — ${dateStr}
 _Sources: (one line listing what data window was used, e.g. "${classroom.windowLabel}" for classroom, "${caseMgmt.windowLabel}" for case management)_
 ## Cross-Center Training Focus Today
 (1 focus, 2-3 sentences, tied to evidence)
-## Classroom Facilitation Trends
-### What Went Well
-### Do's & Don'ts
-### SYNAPSE Practices
-### Pro-Social Modeling vs. Role-Play
-### Talk-Time
-### How to Improve
-## Case Management & Briefcase Trends
-### 6-Part Session Template
-(how well sessions followed the 6-part CM session template; gaps)
-### 9 Waitlist Items (Briefcase)
-(which of the 9 Briefcase/Apricot waitlist items are being missed or done well)
+${CLASSROOM_SECTIONS}
+${CM_SECTIONS}
 ## Suggested Micro-Drills for Turn90 & SYNAPSE Training
 (3-5 numbered 5-10 minute drills)
 
-Also propose 1-3 OPTIONAL Slack coaching check-ins to specific staff mentioned in the data (facilitators or case managers), written in Justin's supportive, direct voice (first person, short, specific, no exclamation points, no scores).
-
-Return ONLY JSON:
-{
-  "briefMarkdown": "...",
-  "proposedSlackCheckins": [{ "recipientName": "First name", "messageText": "..." }]
-}
+${CHECKIN_INSTRUCTIONS.replace('specific staff mentioned in the data', 'specific staff mentioned in the data (facilitators or case managers)')}
 
 CLASSROOM FACILITATION EVALUATIONS (${classroom.windowLabel}):
 ${JSON.stringify(classroom.rows)}
@@ -347,38 +452,54 @@ ${JSON.stringify(dropbox)}
 CASE FEEDBACK CACHE (Apricot/Briefcase notes, newest ${caseCache.length}):
 ${JSON.stringify(caseCache)}
 `;
+}
+
+/**
+ * Generate a training brief.
+ * briefScope: 'combined' (legacy single brief), 'classroom_center' (one center's classroom evals only),
+ * or 'case_management' (CM evals + case feedback cache only).
+ */
+async function generateDailyTrainingBrief({ days = 7, briefScope = 'combined', center = null, currentJobId = null } = {}) {
+    const dateStr = todayEastern();
+    const scope = ['classroom_center', 'case_management'].includes(briefScope) ? briefScope : 'combined';
+    const centerName = scope === 'classroom_center' ? canonicalCenter(center) || String(center || '').trim() : null;
+    if (scope === 'classroom_center' && !centerName) {
+        throw new Error('[Training Brief] classroom_center brief requires a center');
+    }
+
+    const emptySet = { windowLabel: 'not in scope', rows: [] };
+    const classroom = scope === 'case_management' ? emptySet : fetchClassroomEvaluations(days, { center: centerName });
+    const caseMgmt = scope === 'classroom_center' ? emptySet : fetchCaseManagementEvaluations(days);
+    const dropbox = scope === 'combined' ? fetchDropboxClassroomFeedback(4) : [];
+    const caseCache = scope === 'classroom_center' ? [] : fetchCaseFeedbackCache(15);
+
+    const sourceCounts = {
+        classroomEvaluations: classroom.rows.length,
+        caseManagementEvaluations: caseMgmt.rows.length,
+        dropboxFeedbackDocs: dropbox.length,
+        caseFeedbackCacheEntries: caseCache.length,
+    };
+    console.log(`[Training Brief] (${scope}${centerName ? `: ${centerName}` : ''}) Sources:`, JSON.stringify(sourceCounts));
 
     let briefMarkdown = '';
     let proposedSlackCheckins = [];
     const totalSources = Object.values(sourceCounts).reduce((a, b) => a + b, 0);
 
-    if (totalSources === 0) {
+    if (scope === 'classroom_center' && classroom.rows.length === 0) {
+        briefMarkdown = `# Classroom HITL Brief — ${centerName} (${dateStr})\n\nNo new classroom evaluations recorded for ${centerName} in this window (${classroom.windowLabel}).`;
+    } else if (scope === 'case_management' && totalSources === 0) {
+        briefMarkdown = `# Case Management HITL Brief — ${dateStr}\n\nNo new case management evaluations or case feedback notes recorded in this window (last ${days} days).`;
+    } else if (totalSources === 0) {
         briefMarkdown = `# Daily Classroom & Case Management Training Brief — ${dateStr}\n\n_No local feedback sources were readable today (SQLite DB, Dropbox Classroom Feedback, case feedback cache). Nothing was generated to avoid fabricating content._`;
     } else {
+        const prompt = buildTrainingPrompt({ scope, center: centerName, dateStr, classroom, caseMgmt, dropbox, caseCache });
         const response = await callGeminiWithRetry({
             model: 'gemini-3.8-flash',
             contents: prompt,
             config: {
                 temperature: 0.3,
                 responseMimeType: 'application/json',
-                responseSchema: {
-                    type: Type.OBJECT,
-                    properties: {
-                        briefMarkdown: { type: Type.STRING },
-                        proposedSlackCheckins: {
-                            type: Type.ARRAY,
-                            items: {
-                                type: Type.OBJECT,
-                                properties: {
-                                    recipientName: { type: Type.STRING },
-                                    messageText: { type: Type.STRING },
-                                },
-                                required: ['recipientName', 'messageText'],
-                            },
-                        },
-                    },
-                    required: ['briefMarkdown', 'proposedSlackCheckins'],
-                },
+                responseSchema: TRAINING_RESPONSE_SCHEMA,
             },
         });
         const extracted = extractTrainingBriefPayload(response.text || '');
@@ -398,13 +519,46 @@ ${JSON.stringify(caseCache)}
 
     briefMarkdown = scrubClassroomScores(briefMarkdown);
 
-    const { classroomHitlItems, cmHitlItems } = buildHitlItems(classroom.rows, caseMgmt.rows);
+    const built = buildHitlItems(classroom.rows, caseMgmt.rows);
+    const classroomHitlItems = scope === 'case_management' ? [] : built.classroomHitlItems;
+    const cmHitlItems = scope === 'classroom_center' ? [] : built.cmHitlItems;
+
+    const basePayload = {
+        briefDate: dateStr,
+        briefScope: scope,
+        ...(centerName ? { center: centerName } : {}),
+        sourceCounts,
+        classroomWindow: classroom.windowLabel,
+        caseManagementWindow: caseMgmt.windowLabel,
+        proposedSlackCheckins,
+        classroomHitlItems,
+        cmHitlItems,
+    };
+
+    // Recurring issues vs. prior briefs of the same scope (same center for classroom briefs).
+    const recurringIssues = await detectRecurringIssues({
+        supabase,
+        jobType: 'training_brief',
+        currentMarkdown: briefMarkdown,
+        currentPayload: basePayload,
+        briefScope: scope,
+        center: centerName,
+        currentJobId,
+        todayStr: dateStr,
+    });
+    briefMarkdown = scrubClassroomScores(prependRecurringIssuesSection(briefMarkdown, recurringIssues));
 
     // Write Markdown copy to Training-Agent references
+    const fileName =
+        scope === 'classroom_center'
+            ? `${dateStr}-${centerSlug(centerName)}-classroom-brief.md`
+            : scope === 'case_management'
+              ? `${dateStr}-cm-brief.md`
+              : `${dateStr}-training-brief.md`;
     let filePath = null;
     try {
         ensureDir(TRAINER_DAILY_BRIEFS_DIR);
-        filePath = path.join(TRAINER_DAILY_BRIEFS_DIR, `${dateStr}-training-brief.md`);
+        filePath = path.join(TRAINER_DAILY_BRIEFS_DIR, fileName);
         fs.writeFileSync(filePath, `${briefMarkdown}\n`);
     } catch (e) {
         console.error('[Training Brief] Failed writing markdown file:', e.message);
@@ -414,16 +568,7 @@ ${JSON.stringify(caseCache)}
 
     return {
         output_markdown: briefMarkdown,
-        output_payload: {
-            briefDate: dateStr,
-            sourceCounts,
-            classroomWindow: classroom.windowLabel,
-            caseManagementWindow: caseMgmt.windowLabel,
-            filePath,
-            proposedSlackCheckins,
-            classroomHitlItems,
-            cmHitlItems,
-        },
+        output_payload: { ...basePayload, filePath, recurringIssues },
     };
 }
 
@@ -472,7 +617,11 @@ module.exports = {
     extractTrainingBriefPayload,
     stripOuterMarkdownFence,
     TRAINING_FOLDER,
+    CLASSROOM_CENTERS,
     _internals: {
+        canonicalCenter,
+        locationMatchesCenter,
+        centerSlug,
         fetchClassroomEvaluations,
         fetchCaseManagementEvaluations,
         fetchDropboxClassroomFeedback,

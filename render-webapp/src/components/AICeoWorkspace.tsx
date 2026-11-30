@@ -12,6 +12,9 @@ import {
   L10HitlItems,
   RerunCoworkerConfig,
   TrainingBriefHitlItem,
+  RecurringIssue,
+  BriefScope,
+  CLASSROOM_BRIEF_CENTERS,
 } from '@/lib/supabase';
 import { getL10HitlItems } from '@/lib/l10-hitl';
 import FormattedDocument from './FormattedDocument';
@@ -61,6 +64,70 @@ type MoreSectionId = 'ventures' | 'history' | 'settings';
 
 const BRIEF_JOB_TYPES = ['training_brief', 'l10_brief'];
 const ARCHIVED_BRIEF_STATUSES = ['executed', 'rejected'];
+
+type BriefCategoryId = 'classroom' | 'case_management' | 'program_archive';
+
+const BRIEF_CATEGORIES: { id: BriefCategoryId; label: string }[] = [
+  { id: 'classroom', label: 'Classroom HITL (By Center)' },
+  { id: 'case_management', label: 'Case Management HITL' },
+  { id: 'program_archive', label: 'Program Briefs Archive' },
+];
+
+/** Per-center classroom + CM HITL briefs get their own lanes; L10s and combined/legacy briefs go to the archive. */
+function getBriefCategory(job: AgentJob): BriefCategoryId {
+  const scope = (job.output_payload?.briefScope || 'combined') as BriefScope;
+  if (job.job_type === 'training_brief' && scope === 'classroom_center') return 'classroom';
+  if (job.job_type === 'training_brief' && scope === 'case_management') return 'case_management';
+  return 'program_archive';
+}
+
+function getRecurringIssues(payload: Record<string, any> | null | undefined): RecurringIssue[] {
+  const list = payload?.recurringIssues;
+  return Array.isArray(list) ? list.filter((r) => r && typeof r.issue === 'string' && r.issue.trim()) : [];
+}
+
+/** Prominent amber/rose alert for flags that also appeared in prior briefs of the same scope. */
+function RecurringIssuesBanner({ issues }: { issues: RecurringIssue[] }) {
+  if (!issues.length) return null;
+  const maxCount = Math.max(...issues.map((r) => Number(r.occurrences) || 0));
+  const severe = maxCount >= 3;
+  return (
+    <section
+      role="alert"
+      aria-label="Recurring issues"
+      className={`rounded-xl border p-3 space-y-2 ${
+        severe ? 'bg-rose-950/30 border-rose-500/40' : 'bg-amber-950/25 border-amber-500/35'
+      }`}
+    >
+      <div className="flex items-center gap-2">
+        <AlertTriangle className={`h-4 w-4 shrink-0 ${severe ? 'text-rose-400' : 'text-amber-400'}`} aria-hidden="true" />
+        <h4 className={`text-xs font-bold uppercase tracking-wider ${severe ? 'text-rose-200' : 'text-amber-200'}`}>
+          Recurring Issues ({issues.length})
+        </h4>
+      </div>
+      <ul className="space-y-1.5">
+        {issues.map((r, i) => (
+          <li key={`${r.issue}-${i}`} className="text-xs text-slate-200 leading-snug">
+            <div className="flex items-start gap-2 flex-wrap">
+              <span
+                className={`shrink-0 px-1.5 py-0.5 rounded-md text-[10px] font-bold ${
+                  (Number(r.occurrences) || 0) >= 3 ? 'bg-rose-500/25 text-rose-200' : 'bg-amber-500/25 text-amber-200'
+                }`}
+              >
+                {r.occurrences}× · since {r.firstSeenDate || 'earlier'}
+              </span>
+              <span className="min-w-0 break-words">
+                {r.issue}
+                {r.entity ? <span className="text-slate-400"> — {r.entity}</span> : null}
+              </span>
+            </div>
+            {r.evidence && <p className="mt-0.5 pl-1 text-[11px] text-slate-500 italic break-words">Prior: {r.evidence}</p>}
+          </li>
+        ))}
+      </ul>
+    </section>
+  );
+}
 
 type AICeoWorkspaceProps = {
   ventures: AgentVenture[];
@@ -282,7 +349,16 @@ function getJobSummary(job: AgentJob, payload: Record<string, any>): string {
     case 'training_brief': {
       const c = Array.isArray(payload.classroomHitlItems) ? payload.classroomHitlItems.length : 0;
       const cm = Array.isArray(payload.cmHitlItems) ? payload.cmHitlItems.length : 0;
-      return `${c} classroom + ${cm} case-management reviews${payload.briefDate ? ` · ${payload.briefDate}` : ''}`;
+      const recurring = Array.isArray(payload.recurringIssues) ? payload.recurringIssues.length : 0;
+      const date = payload.briefDate ? ` · ${payload.briefDate}` : '';
+      const repeat = recurring ? ` · ${recurring} recurring issue${recurring === 1 ? '' : 's'}` : '';
+      if (payload.briefScope === 'classroom_center') {
+        return `${payload.center || 'Center'} · ${c} classroom review${c === 1 ? '' : 's'}${repeat}${date}`;
+      }
+      if (payload.briefScope === 'case_management') {
+        return `${cm} case-management review${cm === 1 ? '' : 's'}${repeat}${date}`;
+      }
+      return `${c} classroom + ${cm} case-management reviews${repeat}${date}`;
     }
     case 'l10_brief':
       return payload.l10Type === 'leadership' ? 'Leadership L10 (Wed 12:00) pre-meeting brief' : 'Program L10 (Tue) pre-meeting brief';
@@ -448,6 +524,9 @@ export default function AICeoWorkspace({
   const [expandedActivityJobId, setExpandedActivityJobId] = useState<string | null>(null);
   const [activityFilter, setActivityFilter] = useState<'all' | 'active' | 'executed' | 'failed' | 'rejected'>('all');
   const [briefsFilter, setBriefsFilter] = useState<'active' | 'archived'>('active');
+  const [briefCategory, setBriefCategory] = useState<BriefCategoryId>('classroom');
+  const [briefCenter, setBriefCenter] = useState<string>('All');
+  const [briefSearch, setBriefSearch] = useState('');
   const [expandedBriefTabIds, setExpandedBriefTabIds] = useState<Record<string, boolean>>({});
   const payloadPersistTimers = useRef<Record<string, ReturnType<typeof setTimeout>>>({});
 
@@ -487,7 +566,7 @@ export default function AICeoWorkspace({
     [jobs]
   );
 
-  const briefJobs = useMemo(
+  const statusFilteredBriefJobs = useMemo(
     () =>
       jobs
         .filter((j) => BRIEF_JOB_TYPES.includes(j.job_type))
@@ -498,6 +577,25 @@ export default function AICeoWorkspace({
         ),
     [jobs, briefsFilter]
   );
+
+  const briefCategoryCounts = useMemo(() => {
+    const counts: Record<BriefCategoryId, number> = { classroom: 0, case_management: 0, program_archive: 0 };
+    for (const j of statusFilteredBriefJobs) counts[getBriefCategory(j)]++;
+    return counts;
+  }, [statusFilteredBriefJobs]);
+
+  const briefJobs = useMemo(() => {
+    const q = briefSearch.trim().toLowerCase();
+    return statusFilteredBriefJobs.filter((j) => {
+      if (getBriefCategory(j) !== briefCategory) return false;
+      if (briefCategory === 'classroom' && briefCenter !== 'All' && j.output_payload?.center !== briefCenter) return false;
+      if (briefCategory === 'program_archive' && q) {
+        const hay = `${j.title || ''}\n${j.output_payload?.briefDate || ''}\n${j.output_markdown || ''}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+  }, [statusFilteredBriefJobs, briefCategory, briefCenter, briefSearch]);
 
   const activeBriefCount = useMemo(
     () => jobs.filter((j) => BRIEF_JOB_TYPES.includes(j.job_type) && !ARCHIVED_BRIEF_STATUSES.includes(j.status)).length,
@@ -713,19 +811,45 @@ export default function AICeoWorkspace({
       day: '2-digit',
     }).format(new Date());
 
+  /** On-demand: one Classroom HITL brief per center + one Case Management HITL brief (mirrors mac-daemon/sync.js). */
   const handleQueueTrainingBrief = async () => {
     setIsQuickSubmitting(true);
+    const date = easternDateLabel();
+    const bodies = [
+      ...CLASSROOM_BRIEF_CENTERS.map((center) => ({
+        agentRole: 'trainer',
+        jobType: 'training_brief',
+        title: `Classroom HITL Brief — ${center} (${date})`,
+        prompt: `Generate the Daily Classroom HITL Brief for the ${center} center from local Turn90 feedback sources.`,
+        outputPayload: { days: 7, onDemand: true, briefScope: 'classroom_center', center },
+      })),
+      {
+        agentRole: 'trainer',
+        jobType: 'training_brief',
+        title: `Case Management HITL Brief — ${date}`,
+        prompt: 'Generate the Daily Case Management HITL Brief from local Turn90 feedback sources.',
+        outputPayload: { days: 7, onDemand: true, briefScope: 'case_management' },
+      },
+    ];
     try {
-      await createAgentJob(
-        {
-          agentRole: 'trainer',
-          jobType: 'training_brief',
-          title: `Daily Classroom & CM Training Brief — ${easternDateLabel()}`,
-          prompt: 'Generate the Daily Classroom & Case Management Training Brief from local Turn90 feedback sources.',
-          outputPayload: { days: 7, onDemand: true },
-        },
-        'Queued Daily Training Brief — it will land in Needs You when ready.'
+      let queued = 0;
+      let lastError = '';
+      for (const body of bodies) {
+        const res = await fetch('/api/agents/jobs', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(body),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (res.ok && data.success) queued++;
+        else lastError = data.error || `HTTP ${res.status}`;
+      }
+      showStatus(
+        queued === bodies.length
+          ? `Queued ${queued} HITL briefs (4 centers + Case Management) — they will land in Needs You when ready.`
+          : `Queued ${queued}/${bodies.length} HITL briefs. Last error: ${lastError}`
       );
+      await onRefresh();
     } finally {
       setIsQuickSubmitting(false);
     }
@@ -1848,6 +1972,9 @@ export default function AICeoWorkspace({
                       </div>
                     )}
 
+                    {/* Recurring Issues alert (training / L10 briefs) */}
+                    {(isTrainingBrief || isL10Brief) && <RecurringIssuesBanner issues={getRecurringIssues(payload)} />}
+
                     {/* Card Body by Job Type */}
                     {emailMode ? (
                       <div className="rounded-xl bg-[#111318] border border-white/[0.06] p-3.5 space-y-3">
@@ -2502,7 +2629,7 @@ export default function AICeoWorkspace({
           <div className="p-4 md:p-5 space-y-3">
             <div className="flex items-center justify-between gap-2 flex-wrap">
               <h2 className="text-xs font-bold uppercase tracking-wider text-slate-400">
-                Training &amp; L10 Briefs ({briefJobs.length})
+                {BRIEF_CATEGORIES.find((c) => c.id === briefCategory)?.label} ({briefJobs.length})
               </h2>
               <div role="group" aria-label="Brief filter" className="flex items-center gap-1">
                 {(
@@ -2527,11 +2654,77 @@ export default function AICeoWorkspace({
               </div>
             </div>
 
+            <div role="group" aria-label="Brief type" className="flex items-center gap-1.5 overflow-x-auto pb-1 -mx-1 px-1">
+              {BRIEF_CATEGORIES.map((c) => (
+                <button
+                  key={c.id}
+                  type="button"
+                  aria-pressed={briefCategory === c.id}
+                  onClick={() => setBriefCategory(c.id)}
+                  className={`shrink-0 inline-flex items-center gap-1.5 min-h-[34px] px-3 py-1.5 rounded-xl text-xs font-semibold border ${
+                    briefCategory === c.id
+                      ? 'bg-indigo-600/90 border-indigo-400/40 text-white'
+                      : 'bg-white/[0.04] border-white/[0.06] text-slate-400 hover:text-white'
+                  }`}
+                >
+                  {c.id === 'classroom' ? (
+                    <GraduationCap className="h-3.5 w-3.5" aria-hidden="true" />
+                  ) : c.id === 'case_management' ? (
+                    <Users className="h-3.5 w-3.5" aria-hidden="true" />
+                  ) : (
+                    <Archive className="h-3.5 w-3.5" aria-hidden="true" />
+                  )}
+                  <span>{c.label}</span>
+                  <span className="px-1.5 rounded-full bg-black/25 text-[10px]">{briefCategoryCounts[c.id]}</span>
+                </button>
+              ))}
+            </div>
+
+            {briefCategory === 'classroom' && (
+              <div role="group" aria-label="Center" className="flex items-center gap-1 flex-wrap">
+                {['All', ...CLASSROOM_BRIEF_CENTERS].map((center) => (
+                  <button
+                    key={center}
+                    type="button"
+                    aria-pressed={briefCenter === center}
+                    onClick={() => setBriefCenter(center)}
+                    className={`min-h-[30px] px-2.5 py-1 rounded-full text-[11px] font-medium ${
+                      briefCenter === center
+                        ? 'bg-emerald-500/25 text-emerald-200 ring-1 ring-emerald-400/40'
+                        : 'bg-white/[0.05] text-slate-400 hover:text-white'
+                    }`}
+                  >
+                    {center}
+                  </button>
+                ))}
+              </div>
+            )}
+
+            {briefCategory === 'program_archive' && (
+              <label className="flex items-center gap-2 rounded-xl bg-white/[0.04] border border-white/[0.06] px-3 py-2">
+                <Search className="h-3.5 w-3.5 text-slate-500 shrink-0" aria-hidden="true" />
+                <span className="sr-only">Search program briefs</span>
+                <input
+                  type="search"
+                  value={briefSearch}
+                  onChange={(e) => setBriefSearch(e.target.value)}
+                  placeholder="Search Program L10, Leadership L10 & past program briefs…"
+                  className="w-full bg-transparent text-xs text-white placeholder:text-slate-500 focus:outline-none"
+                />
+              </label>
+            )}
+
             {briefJobs.length === 0 ? (
               <div className="rounded-xl border border-dashed border-white/[0.08] p-6 text-center text-xs text-slate-500">
-                {briefsFilter === 'active'
-                  ? 'No active briefs. Daily Training and L10 briefs land here when generated.'
-                  : 'No archived briefs yet. Approved and dismissed briefs appear here.'}
+                {briefCategory === 'program_archive' && briefSearch.trim()
+                  ? 'No program briefs match that search.'
+                  : briefsFilter === 'active'
+                  ? briefCategory === 'classroom'
+                    ? 'No active classroom HITL briefs. Per-center briefs land here each weekday morning.'
+                    : briefCategory === 'case_management'
+                    ? 'No active case management HITL briefs.'
+                    : 'No active program briefs. Program & Leadership L10 briefs land here when generated.'
+                  : 'No archived briefs here yet. Approved and dismissed briefs appear here.'}
               </div>
             ) : (
               <div className="space-y-3">
@@ -2550,10 +2743,24 @@ export default function AICeoWorkspace({
                         <div className="space-y-1 min-w-0">
                           <div className="flex items-center gap-2 flex-wrap">
                             {isTraining ? (
-                              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-500/20 text-emerald-300 text-[10px] font-semibold">
-                                <GraduationCap className="h-2.5 w-2.5" />
-                                <span>Training Brief{payload.briefDate ? ` · ${payload.briefDate}` : ''}</span>
-                              </span>
+                              <>
+                                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-500/20 text-emerald-300 text-[10px] font-semibold">
+                                  <GraduationCap className="h-2.5 w-2.5" />
+                                  <span>
+                                    {payload.briefScope === 'classroom_center'
+                                      ? 'Classroom HITL'
+                                      : payload.briefScope === 'case_management'
+                                      ? 'Case Management HITL'
+                                      : 'Training Brief'}
+                                    {payload.briefDate ? ` · ${payload.briefDate}` : ''}
+                                  </span>
+                                </span>
+                                {payload.briefScope === 'classroom_center' && payload.center && (
+                                  <span className="px-2 py-0.5 rounded-full bg-sky-500/20 text-sky-200 text-[10px] font-bold ring-1 ring-sky-400/30">
+                                    {payload.center}
+                                  </span>
+                                )}
+                              </>
                             ) : (
                               <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-amber-500/15 text-amber-200 text-[10px] font-semibold">
                                 <CalendarClock className="h-2.5 w-2.5" />
@@ -2603,6 +2810,8 @@ export default function AICeoWorkspace({
                       {job.execution_error && (
                         <p className="text-[11px] text-rose-300 font-mono break-all">{job.execution_error}</p>
                       )}
+
+                      <RecurringIssuesBanner issues={getRecurringIssues(payload)} />
 
                       {expanded && (
                         <div id={regionId} className="rounded-xl bg-[#111318] border border-white/[0.06] p-4 sm:p-6">

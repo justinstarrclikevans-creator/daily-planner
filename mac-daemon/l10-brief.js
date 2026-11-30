@@ -7,6 +7,7 @@ const { callGeminiWithRetry } = require('./gemini-helper');
 const { getRecentSlackMessages } = require('./slack');
 const { getL10AgendaNote, todayEastern } = require('./vault-notes');
 const { extractTrainingBriefPayload, stripOuterMarkdownFence } = require('./training-brief');
+const { detectRecurringIssues, prependRecurringIssuesSection } = require('./brief-history');
 
 const L10_SCOPES = {
     leadership: {
@@ -59,12 +60,12 @@ async function fetchRecentTrainingHighlights() {
         .eq('job_type', 'training_brief')
         .in('status', ['needs_approval', 'approved', 'executed'])
         .order('updated_at', { ascending: false })
-        .limit(3);
+        .limit(6); // per-center classroom + CM briefs are now separate jobs
     if (error) return [];
     return (data || []).map((j) => ({
         title: j.title,
         updated: j.updated_at,
-        content: String(j.output_markdown || '').slice(0, 3500),
+        content: String(j.output_markdown || '').slice(0, 2500),
     }));
 }
 
@@ -223,7 +224,7 @@ function buildL10HitlItems(markdown, l10Type = 'program') {
     };
 }
 
-async function generateL10Brief(l10Type = 'program') {
+async function generateL10Brief(l10Type = 'program', { currentJobId = null } = {}) {
     const type = l10Type === 'leadership' ? 'leadership' : 'program';
     const cfg = L10_SCOPES[type];
     const dateStr = todayEastern();
@@ -290,6 +291,18 @@ ${type === 'program' ? `RECENT TRAINING / SUPERVISION HIGHLIGHTS:\n${JSON.string
     // Briefs live exclusively in agent_jobs — no notes row is written here.
     const l10HitlItems = buildL10HitlItems(markdown, type);
 
+    // Recurring IDS issues / open loops vs. prior briefs of the same L10 type.
+    const recurringIssues = await detectRecurringIssues({
+        supabase,
+        jobType: 'l10_brief',
+        currentMarkdown: markdown,
+        currentPayload: { l10Type: type, l10HitlItems },
+        l10Type: type,
+        currentJobId,
+        todayStr: dateStr,
+    });
+    markdown = prependRecurringIssuesSection(markdown, recurringIssues);
+
     return {
         output_markdown: markdown,
         output_payload: {
@@ -297,6 +310,7 @@ ${type === 'program' ? `RECENT TRAINING / SUPERVISION HIGHLIGHTS:\n${JSON.string
             briefDate: dateStr,
             agendaNoteId: agendaNote?.id || null,
             l10HitlItems,
+            recurringIssues,
             sourceCounts: {
                 openTasks: openTasks.length,
                 slackMessages: slackDigest.length,

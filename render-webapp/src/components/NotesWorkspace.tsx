@@ -27,24 +27,28 @@ import {
 } from 'lucide-react';
 import FormattedDocument, { stripMarkdownForPreview } from './FormattedDocument';
 
-type NoteGroupId = 'all' | 'personal' | 'candidates' | 'archived_briefs' | 'promoted';
+type NoteGroupId = 'all' | 'personal' | 'candidates' | 'promoted';
 
 const KNOWLEDGE_CANDIDATE_FOLDERS = ['Training (Turn90 & SYNAPSE)', 'Knowledge Base', 'Later'];
-const ARCHIVED_BRIEFS_FOLDER = 'Archived Briefs';
+const LEGACY_BRIEF_FOLDER = 'Archived Briefs';
+const LEGACY_BRIEF_SOURCES = ['training_brief', 'l10_brief'];
 const PROMOTED_FOLDER = 'Promoted';
+
+/** Briefs live exclusively in AI CEO → Briefs (Program Briefs Archive); legacy brief notes never show in Notes. */
+function isLegacyBriefNote(n: Note): boolean {
+  return n.folder === LEGACY_BRIEF_FOLDER || LEGACY_BRIEF_SOURCES.includes(String(n.source || ''));
+}
 
 const NOTE_GROUPS: { id: NoteGroupId; label: string }[] = [
   { id: 'all', label: 'All' },
   { id: 'personal', label: 'Personal Vault' },
   { id: 'candidates', label: 'Knowledge Candidates' },
-  { id: 'archived_briefs', label: 'Archived Briefs' },
   { id: 'promoted', label: 'Promoted' },
 ];
 
 function groupForFolder(folder: string): Exclude<NoteGroupId, 'all'> {
   const f = folder || 'Notes';
   if (KNOWLEDGE_CANDIDATE_FOLDERS.includes(f)) return 'candidates';
-  if (f === ARCHIVED_BRIEFS_FOLDER) return 'archived_briefs';
   if (f === PROMOTED_FOLDER) return 'promoted';
   return 'personal';
 }
@@ -63,10 +67,12 @@ type NotesWorkspaceProps = {
 };
 
 export default function NotesWorkspace({
-  notes,
+  notes: allNotes,
   onRefresh,
   onNotesChange,
 }: NotesWorkspaceProps) {
+  // Notes is strictly Justin's personal vault, app backlog & Knowledge Base candidates — never briefs.
+  const notes = useMemo(() => allNotes.filter((n) => !isLegacyBriefNote(n)), [allNotes]);
   const [selectedNoteId, setSelectedNoteId] = useState<string | null>(
     notes[0]?.id || null
   );
@@ -104,7 +110,7 @@ export default function NotesWorkspace({
   }, [notes, selectedGroup]);
 
   const groupCounts = useMemo(() => {
-    const counts: Record<NoteGroupId, number> = { all: notes.length, personal: 0, candidates: 0, archived_briefs: 0, promoted: 0 };
+    const counts: Record<NoteGroupId, number> = { all: notes.length, personal: 0, candidates: 0, promoted: 0 };
     for (const n of notes) counts[groupForFolder(n.folder)]++;
     return counts;
   }, [notes]);

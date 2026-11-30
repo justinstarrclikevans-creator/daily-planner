@@ -148,13 +148,33 @@ async function queueScheduledJob({ jobType, title, prompt, outputPayload = {}, d
     }
 }
 
-function queueDailyTrainingBrief() {
-    return queueScheduledJob({
-        jobType: 'training_brief',
-        title: `Daily Classroom & CM Training Brief — ${todayEastern()}`,
-        prompt: 'Generate the Daily Classroom & Case Management Training Brief from local Turn90 feedback sources.',
-        outputPayload: { days: 7 }
-    });
+const CLASSROOM_BRIEF_CENTERS = ['Charleston', 'Columbia', 'Spartanburg', 'Prison Program'];
+
+/** Daily HITL briefs: one classroom brief per center + one case management brief (all needs_approval drafts). */
+async function queueDailyTrainingBrief() {
+    const today = todayEastern();
+    const queued = [];
+    for (const center of CLASSROOM_BRIEF_CENTERS) {
+        queued.push(
+            await queueScheduledJob({
+                jobType: 'training_brief',
+                title: `Classroom HITL Brief — ${center} (${today})`,
+                prompt: `Generate the Daily Classroom HITL Brief for the ${center} center from local Turn90 feedback sources.`,
+                outputPayload: { days: 7, briefScope: 'classroom_center', center },
+                dedupeKey: { briefScope: 'classroom_center', center }
+            })
+        );
+    }
+    queued.push(
+        await queueScheduledJob({
+            jobType: 'training_brief',
+            title: `Case Management HITL Brief — ${today}`,
+            prompt: 'Generate the Daily Case Management HITL Brief from local Turn90 feedback sources.',
+            outputPayload: { days: 7, briefScope: 'case_management' },
+            dedupeKey: { briefScope: 'case_management' }
+        })
+    );
+    return queued.filter(Boolean);
 }
 
 function queueL10Brief(l10Type) {
