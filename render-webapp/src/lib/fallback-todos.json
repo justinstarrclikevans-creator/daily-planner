@@ -478,5 +478,21 @@
     "priority": "none",
     "dueDate": null,
     "appleReminderId": "5C94F4C4-13BF-4456-B2EF-811BEB2E6B22"
+  },
+  {
+    "title": "Review Matt Carlisle's time off requests in Gusto",
+    "notes": "Review time off requests submitted by Matt Carlisle for December 8 and December 14, 2026.",
+    "listName": "General",
+    "priority": "none",
+    "dueDate": null,
+    "appleReminderId": "13B29AA2-27DC-46AC-92FF-6D5576AB6164"
+  },
+  {
+    "title": "Listen to voicemail from (843) 480-2272 regarding program services",
+    "notes": "Check voicemail left on Extension 1 (Program Services) from caller (843) 480-2272.",
+    "listName": "General",
+    "priority": "none",
+    "dueDate": null,
+    "appleReminderId": "F78BA17E-273A-4E6F-A6F0-EABB26B3022E"
   }
 ]
