@@ -160,6 +160,25 @@ function HitlItemCard({
               Add a correction — overrides with no note are logged but not written to the evaluation.
             </span>
           )}
+          {(item.decision === 'override' || item.decision === 'flag_retrain') && (
+            <label
+              htmlFor={`${baseId}-kb`}
+              className="inline-flex items-center gap-2 min-h-[30px] text-[11px] text-slate-300 cursor-pointer"
+            >
+              <input
+                id={`${baseId}-kb`}
+                type="checkbox"
+                checked={item.saveToKnowledgeBase === true}
+                onChange={(e) => onUpdate({ saveToKnowledgeBase: e.target.checked })}
+                aria-describedby={`${baseId}-kb-hint`}
+                className="h-4 w-4 accent-indigo-500"
+              />
+              <span>Save correction to Training-Agent</span>
+              <span id={`${baseId}-kb-hint`} className="sr-only">
+                Saves your correction verbatim to the Training-Agent daily-briefs knowledge base when the brief is approved.
+              </span>
+            </label>
+          )}
         </div>
       )}
     </li>

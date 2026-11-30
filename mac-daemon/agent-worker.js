@@ -10,10 +10,11 @@ const { isRerunMcpConfigured, triggerRerunWebhook, callRerunMcpTool } = require(
 const fs = require('fs');
 const { resolveSlackRecipient, sendSlackMessageToRecipient } = require('./slack');
 const { generateDailyTrainingBrief } = require('./training-brief');
-const { generateL10Brief } = require('./l10-brief');
+const { generateL10Brief, buildL10HitlItems, L10_SCOPES } = require('./l10-brief');
+const { handleKnowledgePromoteDraft, executeKnowledgePromote, fixSttSpellings } = require('./knowledge-promote');
 const { runCodeChangeJob, approveCodeChangeJob } = require('./code-runner');
 const { execFileSync } = require('child_process');
-const { todayEastern } = require('./vault-notes');
+const { todayEastern, TRAINER_DAILY_BRIEFS_DIR } = require('./vault-notes');
 
 const CLAUDE_CODE_BIN = '/Users/justinevans/.local/bin/claude';
 const ANTIGRAVITY_API_BIN = '/Users/justinevans/.gemini/antigravity/bin/agentapi';
@@ -814,16 +815,252 @@ function processTrainingBriefHitl(payload, { jobId } = {}) {
   return { hitlSummary: summary, hitlErrors: errors };
 }
 
-async function upsertBriefNote({ noteId, title, content, folder, source }) {
-  if (noteId) {
-    const { data, error } = await supabase
-      .from('notes')
-      .update({ content: String(content || ''), updated_at: new Date().toISOString() })
-      .eq('id', noteId)
-      .select();
-    if (!error && Array.isArray(data) && data.length > 0) return data[0];
+// ---------------------------------------------------------------------------
+// Training brief → Training-Agent knowledge base (verbatim supervisor corrections)
+// ---------------------------------------------------------------------------
+
+/**
+ * Append corrections flagged `saveToKnowledgeBase` to a dated markdown note in Training-Agent daily-briefs/.
+ * Justin's wording is preserved verbatim (only obvious STT spellings are fixed). Idempotent per job + eval. Never throws.
+ */
+function saveTrainingCorrectionsToKnowledgeBase(payload, { jobId } = {}) {
+  const savedKnowledgeFiles = [];
+  const errors = [];
+  const dateStr = String(payload?.briefDate || todayEastern()).slice(0, 10);
+  const entries = [];
+  const lists = [
+    { key: 'classroomHitlItems', label: 'Class Facilitation', personKey: 'facilitator' },
+    { key: 'cmHitlItems', label: 'Case Management', personKey: 'caseManager' },
+  ];
+  for (const { key, label, personKey } of lists) {
+    for (const item of Array.isArray(payload?.[key]) ? payload[key] : []) {
+      const correction = String(item?.supervisorCorrection || '').trim();
+      if (!item || item.saveToKnowledgeBase !== true || !correction) continue;
+      const marker = `<!-- kb job ${jobId || 'unknown'} ${key} #${item.evalId} -->`;
+      const decisionLabel = item.decision === 'override' ? 'Override' : item.decision === 'flag_retrain' ? 'Flagged for Coaching' : 'Note';
+      entries.push({
+        marker,
+        text:
+          `${marker}\n### ${label} — ${decisionLabel} — ${oneLine(item[personKey], 80) || 'unknown'}\n` +
+          `- **Eval:** #${item.evalId} | **Location:** ${oneLine(item.location, 80) || 'unknown'} | **Session date:** ${
+            oneLine(item.sessionDate, 20) || 'unknown'
+          }\n` +
+          (item.sessionTitle ? `- **Session:** ${oneLine(item.sessionTitle, 160)}\n` : '') +
+          `\n**Supervisor correction (Justin, verbatim):**\n\n${fixSttSpellings(correction)
+            .split('\n')
+            .map((l) => `> ${l}`)
+            .join('\n')}\n`,
+      });
+    }
   }
-  return saveDeliverableNote({ title, content, folder, source });
+  if (!entries.length) return { savedKnowledgeFiles, errors };
+
+  try {
+    fs.mkdirSync(TRAINER_DAILY_BRIEFS_DIR, { recursive: true });
+    const filePath = path.join(TRAINER_DAILY_BRIEFS_DIR, `${dateStr}-supervisor-corrections.md`);
+    const existing = fs.existsSync(filePath) ? fs.readFileSync(filePath, 'utf8') : '';
+    const fresh = entries.filter((e) => !existing.includes(e.marker));
+    if (!existing) {
+      fs.writeFileSync(
+        filePath,
+        `# Supervisor Corrections — ${dateStr}\n\n` +
+          "Justin's verbatim supervisor corrections from the Daily Training Brief HITL review. " +
+          'Adopt these as the corrected coaching standard. Classroom facilitation is qualitative only — never score it.\n'
+      );
+    }
+    if (fresh.length) fs.appendFileSync(filePath, `\n${fresh.map((e) => e.text).join('\n')}`);
+    savedKnowledgeFiles.push(filePath);
+  } catch (e) {
+    errors.push(`Knowledge base save failed: ${e.message}`);
+  }
+  return { savedKnowledgeFiles, errors };
+}
+
+// ---------------------------------------------------------------------------
+// Staging helpers (1-Tap Approval Gate — everything outbound lands as needs_approval)
+// ---------------------------------------------------------------------------
+
+/** Insert a NEW needs_approval slack_message card. Never sends. Returns the inserted id or null. */
+async function stageSlackApprovalCard({ recipientQuery, messageText, title, sourceJobId, extraPayload = {} }) {
+  const query = String(recipientQuery || '').trim();
+  const text = String(messageText || '').trim();
+  if (!text) return null;
+  const resolved = query
+    ? await resolveSlackRecipient(query).catch((e) => ({ ok: false, error: e.message }))
+    : { ok: false, error: 'No recipient — add one before approving' };
+  const recipientName = resolved.displayName || query;
+  const nowIso = new Date().toISOString();
+  const id = crypto.randomUUID();
+  const { error } = await supabase.from('agent_jobs').insert([
+    {
+      id,
+      agent_role: 'outreach',
+      job_type: 'slack_message',
+      title: title || `Slack ${recipientName || 'staff'}`,
+      prompt: text,
+      status: 'needs_approval',
+      output_markdown: `**Slack DM to:** ${recipientName || '_(no recipient yet)_'}${
+        resolved.ok ? '' : ' _(recipient not resolved — edit before approving)_'
+      }\n\n---\n\n${text}`,
+      output_payload: {
+        isSlack: true,
+        recipientName,
+        recipientQuery: query,
+        slackUserId: resolved.userId || null,
+        slackChannelId: resolved.channelId || null,
+        slackHandle: resolved.handle || '',
+        resolveError: resolved.ok ? null : resolved.error || 'unresolved',
+        messageText: text,
+        sourceJobId,
+        ...extraPayload,
+      },
+      revision_feedback: '',
+      execution_result: {},
+      execution_error: '',
+      created_at: nowIso,
+      updated_at: nowIso,
+    },
+  ]);
+  return error ? null : id;
+}
+
+const L10_DECISIONS = {
+  idsIssues: new Set(['keep', 'defer', 'drop']),
+  suggestedTodos: new Set(['add_todo', 'stage_outreach', 'skip']),
+  openLoops: new Set(['stage_checkin', 'resolved', 'keep_open']),
+  rocksHeadlines: new Set(['acknowledge', 'add_correction']),
+};
+const L10_DEFAULT_DECISIONS = { idsIssues: 'keep', suggestedTodos: 'add_todo', openLoops: 'keep_open', rocksHeadlines: 'acknowledge' };
+
+function normalizeL10HitlItems(raw) {
+  const out = {};
+  for (const key of Object.keys(L10_DECISIONS)) {
+    out[key] = (Array.isArray(raw?.[key]) ? raw[key] : [])
+      .filter((i) => i && String(i.text || '').trim())
+      .map((i, idx) => ({
+        ...i,
+        id: String(i.id || `${key}-${idx + 1}`),
+        text: String(i.text).trim(),
+        ...(key === 'openLoops' ? { person: String(i.person || '').trim() } : {}),
+        decision: L10_DECISIONS[key].has(i.decision) ? i.decision : L10_DEFAULT_DECISIONS[key],
+        note: String(i.note || '').trim().slice(0, 1000),
+      }));
+  }
+  return out;
+}
+
+/** Guess a staff recipient for an outreach item from the L10 people list (e.g. "Ask Katie about payroll"). */
+function guessL10Recipient(text, l10Type) {
+  const people = [...(L10_SCOPES[l10Type]?.people || []), ...Object.values(L10_SCOPES).flatMap((s) => s.people)];
+  const lower = ` ${String(text || '').toLowerCase().replace(/[^a-z0-9#]+/g, ' ')} `;
+  return people.find((p) => lower.includes(` ${p} `) || lower.includes(` #${p} `)) || '';
+}
+
+/** Approved l10_brief: create ToDos, stage outreach/check-in approval cards, record every decision. */
+async function processL10BriefApproval(job) {
+  const payload = job.output_payload || {};
+  const l10Type = payload.l10Type === 'leadership' ? 'leadership' : 'program';
+  const label = l10Type === 'leadership' ? 'Leadership L10' : 'Program L10';
+  const briefDate = payload.briefDate || todayEastern();
+  const items = normalizeL10HitlItems(
+    payload.l10HitlItems && typeof payload.l10HitlItems === 'object'
+      ? payload.l10HitlItems
+      : buildL10HitlItems(job.output_markdown, l10Type)
+  );
+  const errors = [];
+  const shortId = String(job.id).slice(0, 8);
+
+  // 1. ToDos → Supabase tasks (daily-planner-sync mirrors them to Apple Reminders). Idempotent via ref marker.
+  const createdTodos = [];
+  for (const item of items.suggestedTodos.filter((i) => i.decision === 'add_todo')) {
+    const ref = `ref ${shortId}-${item.id}`;
+    const title = item.text.replace(/!+/g, '').replace(/\s+/g, ' ').trim().slice(0, 240);
+    const { data: existing } = await supabase
+      .from('tasks')
+      .select('id')
+      .eq('source', 'l10_brief')
+      .ilike('description', `%${ref}%`)
+      .limit(1);
+    if (Array.isArray(existing) && existing.length) {
+      createdTodos.push({ itemId: item.id, taskId: existing[0].id, title, existing: true });
+      continue;
+    }
+    const nowIso = new Date().toISOString();
+    const row = {
+      id: crypto.randomUUID(),
+      title,
+      description: `${item.note ? `${item.note}\n\n` : ''}(from ${label} brief ${briefDate} · ${ref})\n\n[⏱ 15m]`,
+      list_name: 'Personal',
+      status: 'pending',
+      source: 'l10_brief',
+      estimated_minutes: 15,
+      in_play_queue: false,
+      subtasks: [],
+      created_at: nowIso,
+      updated_at: nowIso,
+    };
+    const { error } = await supabase.from('tasks').insert([row]);
+    if (error) errors.push(`todo "${title}": ${error.message}`);
+    else createdTodos.push({ itemId: item.id, taskId: row.id, title });
+  }
+
+  // 2. Outreach / check-ins → NEW needs_approval Slack cards (never sent here). Idempotent per source item.
+  const { data: priorCards } = await supabase
+    .from('agent_jobs')
+    .select('id, output_payload')
+    .eq('job_type', 'slack_message')
+    .contains('output_payload', { sourceJobId: job.id });
+  const alreadyStaged = new Map(
+    (priorCards || []).map((c) => [String(c.output_payload?.sourceItemId || ''), c.id]).filter(([k]) => k)
+  );
+  const stagedCards = [];
+  const toStage = [
+    ...items.suggestedTodos
+      .filter((i) => i.decision === 'stage_outreach')
+      .map((i) => ({
+        item: i,
+        kind: 'outreach',
+        recipient: guessL10Recipient(i.text, l10Type),
+        // Justin's note is used verbatim as the message when present.
+        message: i.note || `Following up from ${label}: ${i.text}`,
+      })),
+    ...items.openLoops
+      .filter((i) => i.decision === 'stage_checkin')
+      .map((i) => ({
+        item: i,
+        kind: 'checkin',
+        recipient: i.person.replace(/^#/, ''),
+        message: i.note || `Quick check-in before ${label}: ${i.text}`,
+      })),
+  ];
+  for (const { item, kind, recipient, message } of toStage) {
+    if (alreadyStaged.has(item.id)) {
+      stagedCards.push({ itemId: item.id, kind, jobId: alreadyStaged.get(item.id), existing: true });
+      continue;
+    }
+    const cardId = await stageSlackApprovalCard({
+      recipientQuery: recipient,
+      messageText: message,
+      title: `Slack ${recipient || 'staff'}: ${label} ${kind === 'checkin' ? 'check-in' : 'outreach'}`,
+      sourceJobId: job.id,
+      extraPayload: { sourceItemId: item.id, sourceKind: `l10_${kind}` },
+    });
+    if (cardId) stagedCards.push({ itemId: item.id, kind, jobId: cardId, recipient });
+    else errors.push(`could not stage ${kind} card for "${oneLine(item.text, 80)}"`);
+  }
+
+  return {
+    action: 'l10_brief_processed',
+    l10Type,
+    briefDate,
+    idsIssues: items.idsIssues,
+    openLoops: items.openLoops,
+    rocksHeadlines: items.rocksHeadlines,
+    suggestedTodos: items.suggestedTodos,
+    createdTodos,
+    stagedCards,
+    ...(errors.length ? { errors } : {}),
+  };
 }
 
 async function processQueuedJob(job) {
@@ -885,10 +1122,19 @@ async function processQueuedJob(job) {
         break;
       case 'training_brief':
         result = await generateDailyTrainingBrief({ days: Number(currentJob.output_payload?.days) || 7 });
+        result.output_payload = { ...(currentJob.output_payload || {}), ...(result.output_payload || {}) };
+        delete result.output_payload.noteId;
         break;
       case 'l10_brief':
         result = await generateL10Brief(currentJob.output_payload?.l10Type === 'leadership' ? 'leadership' : 'program');
         result.output_payload = { ...(currentJob.output_payload || {}), ...(result.output_payload || {}) };
+        if (!result.output_payload.l10HitlItems) {
+          result.output_payload.l10HitlItems = buildL10HitlItems(result.output_markdown, result.output_payload.l10Type);
+        }
+        delete result.output_payload.noteId;
+        break;
+      case 'knowledge_promote':
+        result = await handleKnowledgePromoteDraft(currentJob);
         break;
       case 'code_change':
         result = await runCodeChangeJob(currentJob);
@@ -1043,73 +1289,56 @@ async function executeApprovedJob(job) {
       return;
     }
 
-    // 0b. Training brief — save (possibly edited) brief; selected check-ins become NEW needs_approval Slack cards.
+    // 0b. Training brief — lives only in agent_jobs. Selected check-ins become NEW needs_approval Slack cards;
+    //     corrections flagged "Save correction to Training-Agent" are appended verbatim to daily-briefs/.
     if (currentJob.job_type === 'training_brief') {
-      const note = await upsertBriefNote({
-        noteId: payload.noteId,
-        title: `Daily Training Brief — ${payload.briefDate || nowIso.slice(0, 10)}`,
-        content: currentJob.output_markdown,
-        folder: 'Training (Turn90 & SYNAPSE)',
-        source: 'training_brief',
-      });
       const selected = (Array.isArray(payload.proposedSlackCheckins) ? payload.proposedSlackCheckins : []).filter(
         (c) => c && c.selected === true && c.recipientName && c.messageText
       );
+      const { data: priorCards } = await supabase
+        .from('agent_jobs')
+        .select('id, output_payload')
+        .eq('job_type', 'slack_message')
+        .contains('output_payload', { sourceJobId: currentJob.id });
+      const alreadyStaged = new Set((priorCards || []).map((c) => String(c.output_payload?.recipientQuery || '')));
       let stagedSlackCards = 0;
       for (const checkin of selected) {
-        const resolved = await resolveSlackRecipient(checkin.recipientName).catch((e) => ({ ok: false, error: e.message }));
-        const recipientName = resolved.displayName || checkin.recipientName;
-        const { error: insErr } = await supabase.from('agent_jobs').insert([
-          {
-            id: crypto.randomUUID(),
-            agent_role: 'outreach',
-            job_type: 'slack_message',
-            title: `Slack ${recipientName}: training check-in`,
-            prompt: checkin.messageText,
-            status: 'needs_approval',
-            output_markdown: `**Slack DM to:** ${recipientName}${resolved.ok ? '' : ' _(recipient not resolved — edit before approving)_'}\n\n---\n\n${checkin.messageText}`,
-            output_payload: {
-              isSlack: true,
-              recipientName,
-              recipientQuery: checkin.recipientName,
-              slackUserId: resolved.userId || null,
-              slackChannelId: resolved.channelId || null,
-              slackHandle: resolved.handle || '',
-              resolveError: resolved.ok ? null : resolved.error || 'unresolved',
-              messageText: checkin.messageText,
-              sourceJobId: currentJob.id,
-            },
-            revision_feedback: '',
-            execution_result: {},
-            execution_error: '',
-            created_at: nowIso,
-            updated_at: nowIso,
-          },
-        ]);
-        if (!insErr) stagedSlackCards++;
+        if (alreadyStaged.has(checkin.recipientName)) {
+          stagedSlackCards++;
+          continue;
+        }
+        const cardId = await stageSlackApprovalCard({
+          recipientQuery: checkin.recipientName,
+          messageText: checkin.messageText,
+          title: `Slack ${checkin.recipientName}: training check-in`,
+          sourceJobId: currentJob.id,
+        });
+        if (cardId) stagedSlackCards++;
       }
       const { hitlSummary, hitlErrors } = processTrainingBriefHitl(payload, { jobId: currentJob.id });
+      const { savedKnowledgeFiles, errors: kbErrors } = saveTrainingCorrectionsToKnowledgeBase(payload, { jobId: currentJob.id });
+      const allErrors = [...hitlErrors, ...kbErrors];
       await markJobExecuted(currentJob.id, {
         action: 'training_brief_saved',
-        noteId: note?.id || payload.noteId || null,
         stagedSlackCards,
         hitlSummary,
-        ...(hitlErrors.length ? { hitlErrors } : {}),
+        savedKnowledgeFiles,
+        ...(allErrors.length ? { hitlErrors: allErrors } : {}),
       });
       return;
     }
 
-    // 0c. L10 brief — save finalized brief to Turn90 Ops & Dual L10s.
+    // 0c. L10 brief — structured HITL: ToDos → tasks, outreach/check-ins → NEW needs_approval cards. No notes row.
     if (currentJob.job_type === 'l10_brief') {
-      const label = payload.l10Type === 'leadership' ? 'Leadership L10' : 'Program L10';
-      const note = await upsertBriefNote({
-        noteId: payload.noteId,
-        title: `${label} Pre-Meeting Brief — ${payload.briefDate || nowIso.slice(0, 10)}`,
-        content: currentJob.output_markdown,
-        folder: 'Turn90 Ops & Dual L10s',
-        source: 'l10_brief',
-      });
-      await markJobExecuted(currentJob.id, { action: 'l10_brief_saved', noteId: note?.id || null, l10Type: payload.l10Type });
+      const result = await processL10BriefApproval(currentJob);
+      await markJobExecuted(currentJob.id, result);
+      return;
+    }
+
+    // 0c2. Knowledge promotion — write file, commit locally in the target repo (no push), move note to "Promoted".
+    if (currentJob.job_type === 'knowledge_promote') {
+      const result = await executeKnowledgePromote(currentJob);
+      await markJobExecuted(currentJob.id, result);
       return;
     }
 

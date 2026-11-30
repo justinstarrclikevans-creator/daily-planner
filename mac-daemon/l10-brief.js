@@ -5,7 +5,7 @@ require('dotenv').config({ path: path.join(__dirname, '.env') });
 const { supabase } = require('./supabase');
 const { callGeminiWithRetry } = require('./gemini-helper');
 const { getRecentSlackMessages } = require('./slack');
-const { getL10AgendaNote, insertNote, todayEastern, L10_FOLDER } = require('./vault-notes');
+const { getL10AgendaNote, todayEastern } = require('./vault-notes');
 const { extractTrainingBriefPayload, stripOuterMarkdownFence } = require('./training-brief');
 
 const L10_SCOPES = {
@@ -50,16 +50,177 @@ async function fetchOpenTasks(limit = 60) {
     }));
 }
 
+// Training briefs live exclusively in agent_jobs (no longer in notes) — pull the latest few from there.
 async function fetchRecentTrainingHighlights() {
     if (!supabase) return [];
     const { data, error } = await supabase
-        .from('notes')
-        .select('title, content, updated_at')
-        .eq('folder', 'Training (Turn90 & SYNAPSE)')
+        .from('agent_jobs')
+        .select('title, output_markdown, updated_at, status')
+        .eq('job_type', 'training_brief')
+        .in('status', ['needs_approval', 'approved', 'executed'])
         .order('updated_at', { ascending: false })
         .limit(3);
     if (error) return [];
-    return (data || []).map((n) => ({ title: n.title, updated: n.updated_at, content: String(n.content || '').slice(0, 3500) }));
+    return (data || []).map((j) => ({
+        title: j.title,
+        updated: j.updated_at,
+        content: String(j.output_markdown || '').slice(0, 3500),
+    }));
+}
+
+// ---------------------------------------------------------------------------
+// Structured HITL items parsed from the brief markdown (also mirrored in render-webapp/src/lib/l10-hitl.ts)
+// ---------------------------------------------------------------------------
+
+const BULLET_RE = /^(\s*)(?:[-*+]|\d+[.)])\s+(.*)$/;
+
+function cleanItemText(text) {
+    return String(text || '')
+        .replace(/^\[[ xX]\]\s+/, '')
+        .replace(/\s+/g, ' ')
+        .trim();
+}
+
+/** Split markdown into { heading, lines } blocks keyed by `##` headings. */
+function splitSections(markdown) {
+    const sections = [];
+    let current = null;
+    for (const line of String(markdown || '').split('\n')) {
+        const h = line.match(/^##\s+(.+?)\s*#*\s*$/);
+        if (h && !line.startsWith('###')) {
+            current = { heading: h[1].trim(), lines: [] };
+            sections.push(current);
+        } else if (current) {
+            current.lines.push(line);
+        }
+    }
+    return sections;
+}
+
+function findSection(sections, re) {
+    return sections.find((s) => re.test(s.heading)) || null;
+}
+
+/** Top-level bullets (nested bullets are folded into their parent's text). */
+function topLevelBullets(lines) {
+    const out = [];
+    let baseIndent = null;
+    for (const line of lines || []) {
+        const m = line.match(BULLET_RE);
+        if (!m) continue;
+        const indent = m[1].replace(/\t/g, '    ').length;
+        const text = cleanItemText(m[2]);
+        if (!text) continue;
+        if (baseIndent === null || indent <= baseIndent) {
+            baseIndent = baseIndent === null ? indent : Math.min(baseIndent, indent);
+            out.push(text);
+        } else if (out.length) {
+            out[out.length - 1] = `${out[out.length - 1]} — ${text}`;
+        }
+    }
+    return out;
+}
+
+function stripMd(text) {
+    return String(text || '').replace(/\*\*|__|`/g, '').trim();
+}
+
+/** Open loops: supports `### Person` sub-headings, `- **#person:** text`, `- Person: text`, and nested bullets. */
+function parseOpenLoops(lines) {
+    const loops = [];
+    let headingPerson = '';
+    let bulletPerson = '';
+    let baseIndent = null;
+    for (const line of lines || []) {
+        const sub = line.match(/^#{3,6}\s+(.+?)\s*$/);
+        if (sub) {
+            headingPerson = stripMd(sub[1]).replace(/^#/, '').replace(/:$/, '').trim();
+            bulletPerson = '';
+            baseIndent = null;
+            continue;
+        }
+        const m = line.match(BULLET_RE);
+        if (!m) continue;
+        const indent = m[1].replace(/\t/g, '    ').length;
+        if (baseIndent === null) baseIndent = indent;
+        const raw = cleanItemText(m[2]);
+        if (!raw) continue;
+        const labeled = raw.match(/^(?:\*\*|__)?#?([A-Za-z][A-Za-z .'/-]{0,40}?)(?::\s*(?:\*\*|__)|(?:\*\*|__)\s*:|:)\s*(.*)$/);
+        if (indent <= baseIndent && labeled) {
+            const person = labeled[1].trim();
+            const rest = stripMd(labeled[2]);
+            if (rest) {
+                loops.push({ person, text: rest });
+                bulletPerson = '';
+            } else {
+                bulletPerson = person; // e.g. "- **#matt:**" followed by nested bullets
+            }
+            continue;
+        }
+        if (indent > baseIndent && bulletPerson) {
+            loops.push({ person: bulletPerson, text: stripMd(raw) });
+            continue;
+        }
+        if (indent > baseIndent && loops.length) {
+            const last = loops[loops.length - 1];
+            last.text = `${last.text} — ${stripMd(raw)}`;
+            continue;
+        }
+        loops.push({ person: headingPerson || bulletPerson || '', text: stripMd(raw) });
+    }
+    return loops.filter((l) => l.text);
+}
+
+function makeId(prefix, idx) {
+    return `${prefix}-${idx + 1}`;
+}
+
+/**
+ * Build output_payload.l10HitlItems from a generated L10 brief.
+ * Default decisions: idsIssues → keep, suggestedTodos → add_todo, openLoops → keep_open, rocksHeadlines → acknowledge.
+ */
+function buildL10HitlItems(markdown, l10Type = 'program') {
+    const sections = splitSections(markdown);
+    const ids = findSection(sections, /\bIDS\b|Issues to/i);
+    const todosSection = findSection(sections, /To-?Dos?|Headlines/i);
+    const loops = findSection(sections, /Open Loops/i);
+    const rocks =
+        l10Type === 'leadership'
+            ? findSection(sections, /Rocks/i)
+            : findSection(sections, /Rocks/i) || findSection(sections, /Scorecard/i);
+
+    const idsIssues = topLevelBullets(ids?.lines).map(stripMd).filter(Boolean).map((text, i) => ({ id: makeId('ids', i), text, decision: 'keep', note: '' }));
+
+    const suggestedTodos = [];
+    const rocksHeadlines = [];
+    for (const raw of topLevelBullets(todosSection?.lines)) {
+        const plain = stripMd(raw);
+        const headline = plain.match(/^Headline\s*[:\-—]\s*(.*)$/i);
+        if (headline) {
+            rocksHeadlines.push(headline[1].trim() || plain);
+            continue;
+        }
+        const todo = plain.match(/^To-?Do\s*[:\-—]\s*(.*)$/i);
+        suggestedTodos.push(todo ? todo[1].trim() || plain : plain);
+    }
+    if (rocks && rocks !== todosSection) rocksHeadlines.unshift(...topLevelBullets(rocks.lines).map(stripMd));
+
+    return {
+        idsIssues,
+        suggestedTodos: suggestedTodos
+            .filter(Boolean)
+            .map((text, i) => ({ id: makeId('todo', i), text, decision: 'add_todo', note: '' })),
+        openLoops: parseOpenLoops(loops?.lines).map((l, i) => ({
+            id: makeId('loop', i),
+            person: l.person,
+            text: l.text,
+            decision: 'keep_open',
+            note: '',
+        })),
+        rocksHeadlines: rocksHeadlines
+            .filter(Boolean)
+            .map((text, i) => ({ id: makeId('rock', i), text, decision: 'acknowledge', note: '' })),
+    };
 }
 
 async function generateL10Brief(l10Type = 'program') {
@@ -98,6 +259,7 @@ FORMAT:
 ## Open Loops by Person
 ## Issues to IDS (Identify, Discuss, Solve)
 ## Suggested Headlines / To-Dos
+(In this last section, start every bullet with either "Headline:" or "To-Do:". Write each To-Do as one concrete action Justin can add to his task list. Under Open Loops by Person, start each bullet with the person's name followed by a colon.)
 
 RUNNING AGENDA NOTE ("${agendaNote?.title || 'none yet'}"):
 ${String(agendaNote?.content || '(empty)').slice(0, 12000)}
@@ -125,12 +287,8 @@ ${type === 'program' ? `RECENT TRAINING / SUPERVISION HIGHLIGHTS:\n${JSON.string
     markdown = stripOuterMarkdownFence(markdown);
     markdown = markdown.replace(/!+(?=\s|$)/g, '.');
 
-    const note = await insertNote({
-        title: `${cfg.label} Pre-Meeting Brief — ${dateStr}`,
-        content: markdown,
-        folder: L10_FOLDER,
-        source: 'l10_brief',
-    });
+    // Briefs live exclusively in agent_jobs — no notes row is written here.
+    const l10HitlItems = buildL10HitlItems(markdown, type);
 
     return {
         output_markdown: markdown,
@@ -138,7 +296,7 @@ ${type === 'program' ? `RECENT TRAINING / SUPERVISION HIGHLIGHTS:\n${JSON.string
             l10Type: type,
             briefDate: dateStr,
             agendaNoteId: agendaNote?.id || null,
-            noteId: note?.id || null,
+            l10HitlItems,
             sourceCounts: {
                 openTasks: openTasks.length,
                 slackMessages: slackDigest.length,
@@ -148,4 +306,4 @@ ${type === 'program' ? `RECENT TRAINING / SUPERVISION HIGHLIGHTS:\n${JSON.string
     };
 }
 
-module.exports = { generateL10Brief, L10_SCOPES };
+module.exports = { generateL10Brief, buildL10HitlItems, L10_SCOPES };

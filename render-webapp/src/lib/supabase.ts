@@ -329,7 +329,8 @@ export type AgentJobType =
   | 'slack_message'
   | 'code_change'
   | 'training_brief'
-  | 'l10_brief';
+  | 'l10_brief'
+  | 'knowledge_promote';
 
 export type CodeChangeRepo = 'todo' | 'turn90' | 'synapse' | 'liturgy' | 'resource';
 export type CodeChangeExecutionMode = 'antigravity_claude' | 'claude_direct';
@@ -373,6 +374,57 @@ export type TrainingBriefHitlItem = {
   nextSessionRecommendations?: string;
   decision: TrainingBriefHitlDecision | null;
   supervisorCorrection: string;
+  /** When true (override / flag_retrain only), the verbatim correction is saved to Training-Agent daily-briefs/. */
+  saveToKnowledgeBase?: boolean;
+};
+
+/** Structured Human-in-the-Loop decisions for l10_brief jobs (output_payload.l10HitlItems). */
+export type L10HitlDecision = {
+  idsIssues: 'keep' | 'defer' | 'drop';
+  suggestedTodos: 'add_todo' | 'stage_outreach' | 'skip';
+  openLoops: 'stage_checkin' | 'resolved' | 'keep_open';
+  rocksHeadlines: 'acknowledge' | 'add_correction';
+};
+
+export type L10HitlListKey = keyof L10HitlDecision;
+
+export type L10HitlItem<K extends L10HitlListKey = L10HitlListKey> = {
+  id: string;
+  text: string;
+  decision: L10HitlDecision[K];
+  note: string;
+  /** openLoops only. */
+  person?: string;
+};
+
+export type L10HitlItems = {
+  idsIssues: L10HitlItem<'idsIssues'>[];
+  suggestedTodos: L10HitlItem<'suggestedTodos'>[];
+  openLoops: (L10HitlItem<'openLoops'> & { person: string })[];
+  rocksHeadlines: L10HitlItem<'rocksHeadlines'>[];
+};
+
+export type L10BriefPayload = {
+  l10Type?: 'program' | 'leadership';
+  briefDate?: string;
+  agendaNoteId?: string | null;
+  sourceCounts?: Record<string, number>;
+  l10HitlItems?: L10HitlItems;
+};
+
+export type KnowledgePromoteMode = 'resource' | 'skill';
+export type KnowledgeTargetRepo = 'Training-Agent' | 'Turn90' | 'SYNAPSE App' | 'Assistant';
+
+/** output_payload for knowledge_promote jobs (Notes → Knowledge Base graduation). */
+export type KnowledgePromotePayload = {
+  noteId: string;
+  noteTitle: string;
+  mode: KnowledgePromoteMode;
+  targetRepo: KnowledgeTargetRepo;
+  /** Filled in by the daemon when the draft is staged for approval. */
+  slug?: string;
+  targetPath?: string;
+  draftedContent?: string;
 };
 
 export type AgentJobStatus =

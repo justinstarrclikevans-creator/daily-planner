@@ -7,7 +7,7 @@ require('dotenv').config({ path: path.join(__dirname, '.env') });
 
 const { Type } = require('@google/genai');
 const { callGeminiWithRetry } = require('./gemini-helper');
-const { insertNote, ensureDir, todayEastern, TRAINER_DAILY_BRIEFS_DIR } = require('./vault-notes');
+const { ensureDir, todayEastern, TRAINER_DAILY_BRIEFS_DIR } = require('./vault-notes');
 
 const SQLITE_DB_PATH = '/Users/justinevans/Desktop/Turn90/docs/lscmi/audio-interview-app/data/app_database.sqlite';
 const DROPBOX_FEEDBACK_DIR = '/Users/justinevans/Library/CloudStorage/Dropbox/Classroom Feedback';
@@ -410,12 +410,7 @@ ${JSON.stringify(caseCache)}
         console.error('[Training Brief] Failed writing markdown file:', e.message);
     }
 
-    const note = await insertNote({
-        title: `Daily Training Brief — ${dateStr}`,
-        content: briefMarkdown,
-        folder: TRAINING_FOLDER,
-        source: 'training_brief',
-    });
+    // Briefs live exclusively in agent_jobs — no notes row is written here.
 
     return {
         output_markdown: briefMarkdown,
@@ -425,7 +420,6 @@ ${JSON.stringify(caseCache)}
             classroomWindow: classroom.windowLabel,
             caseManagementWindow: caseMgmt.windowLabel,
             filePath,
-            noteId: note?.id || null,
             proposedSlackCheckins,
             classroomHitlItems,
             cmHitlItems,

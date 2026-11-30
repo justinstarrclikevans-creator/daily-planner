@@ -8,13 +8,18 @@ import {
   AgentVenture,
   LeadRecord,
   Project,
+  L10HitlItems,
   RerunCoworkerConfig,
   TrainingBriefHitlItem,
 } from '@/lib/supabase';
+import { getL10HitlItems } from '@/lib/l10-hitl';
 import FormattedDocument from './FormattedDocument';
 import TrainingBriefHitlPanel from './TrainingBriefHitlPanel';
+import L10BriefHitlPanel from './L10BriefHitlPanel';
 import {
   AlertTriangle,
+  Archive,
+  BookMarked,
   Bot,
   CalendarClock,
   Check,
@@ -46,7 +51,10 @@ import {
   Zap,
 } from 'lucide-react';
 
-type SubTabId = 'needs_you' | 'ventures' | 'activity' | 'connections';
+type SubTabId = 'needs_you' | 'briefs' | 'ventures' | 'activity' | 'connections';
+
+const BRIEF_JOB_TYPES = ['training_brief', 'l10_brief'];
+const ARCHIVED_BRIEF_STATUSES = ['executed', 'rejected'];
 
 type AICeoWorkspaceProps = {
   ventures: AgentVenture[];
@@ -209,6 +217,7 @@ export default function AICeoWorkspace({
 
   const tabRefs = useRef<Record<SubTabId, HTMLButtonElement | null>>({
     needs_you: null,
+    briefs: null,
     ventures: null,
     activity: null,
     connections: null,
@@ -265,6 +274,9 @@ export default function AICeoWorkspace({
   const [expandedNeedsBriefIds, setExpandedNeedsBriefIds] = useState<Record<string, boolean>>({});
   const [expandedActivityJobId, setExpandedActivityJobId] = useState<string | null>(null);
   const [activityFilter, setActivityFilter] = useState<'all' | 'active' | 'executed' | 'failed' | 'rejected'>('all');
+  const [briefsFilter, setBriefsFilter] = useState<'active' | 'archived'>('active');
+  const [expandedBriefTabIds, setExpandedBriefTabIds] = useState<Record<string, boolean>>({});
+  const payloadPersistTimers = useRef<Record<string, ReturnType<typeof setTimeout>>>({});
 
   // Connections / Rerun Coworker Form State
   const [defaultRerunUrl, setDefaultRerunUrl] = useState(settings.default_rerun_webhook_url || '');
@@ -299,6 +311,23 @@ export default function AICeoWorkspace({
 
   const needsYouJobs = useMemo(
     () => jobs.filter((j) => j.status === 'needs_approval' || j.status === 'failed'),
+    [jobs]
+  );
+
+  const briefJobs = useMemo(
+    () =>
+      jobs
+        .filter((j) => BRIEF_JOB_TYPES.includes(j.job_type))
+        .filter((j) =>
+          briefsFilter === 'archived'
+            ? ARCHIVED_BRIEF_STATUSES.includes(j.status)
+            : !ARCHIVED_BRIEF_STATUSES.includes(j.status)
+        ),
+    [jobs, briefsFilter]
+  );
+
+  const activeBriefCount = useMemo(
+    () => jobs.filter((j) => BRIEF_JOB_TYPES.includes(j.job_type) && !ARCHIVED_BRIEF_STATUSES.includes(j.status)).length,
     [jobs]
   );
 
@@ -357,6 +386,7 @@ export default function AICeoWorkspace({
   // Accessible Tablist Keyboard Handler (roving tabindex + selection follows focus + scrollIntoView)
   const subTabs: { id: SubTabId; label: string; count?: number }[] = [
     { id: 'needs_you', label: 'Needs You', count: needsYouJobs.length },
+    { id: 'briefs', label: 'Briefs', count: activeBriefCount },
     { id: 'ventures', label: 'Ventures', count: ventures.length },
     { id: 'activity', label: 'Activity & Queue', count: activeQueueCount },
     { id: 'connections', label: 'Connections' },
@@ -397,6 +427,36 @@ export default function AICeoWorkspace({
   const getPayloadForJob = (job: AgentJob) => {
     return payloadDrafts[job.id] || job.output_payload || {};
   };
+
+  // Persist HITL edits to agent_jobs.output_payload (debounced) so decisions survive reloads / other devices
+  // before Justin taps Approve. Only while the job is still awaiting review.
+  const persistJobPayload = (job: AgentJob, nextPayload: Record<string, any>) => {
+    if (job.status !== 'needs_approval') return;
+    const timers = payloadPersistTimers.current;
+    if (timers[job.id]) clearTimeout(timers[job.id]);
+    timers[job.id] = setTimeout(async () => {
+      delete timers[job.id];
+      try {
+        const res = await fetch('/api/agents/jobs', {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ id: job.id, outputPayload: nextPayload }),
+        });
+        if (!res.ok) showStatus('Could not save brief decisions — they will still apply when you approve.');
+      } catch {
+        showStatus('Could not save brief decisions — they will still apply when you approve.');
+      }
+    }, 700);
+  };
+
+  const updateJobPayloadDraft = (job: AgentJob, patch: Record<string, any>) => {
+    const nextPayload = { ...getPayloadForJob(job), ...patch };
+    setPayloadDrafts((prev) => ({ ...prev, [job.id]: nextPayload }));
+    persistJobPayload(job, nextPayload);
+  };
+
+  const getL10ItemsForJob = (job: AgentJob): L10HitlItems =>
+    getL10HitlItems(getPayloadForJob(job), markdownDrafts[job.id] ?? job.output_markdown ?? '');
 
   const getSlackDraftForJob = (job: AgentJob) => {
     if (slackDrafts[job.id]) return slackDrafts[job.id];
@@ -670,13 +730,39 @@ export default function AICeoWorkspace({
         const validDecisions = ['approve', 'override', 'flag_retrain'];
         for (const key of ['classroomHitlItems', 'cmHitlItems'] as const) {
           if (Array.isArray(nextPayload[key])) {
-            nextPayload[key] = (nextPayload[key] as TrainingBriefHitlItem[]).map((item) => ({
-              ...item,
-              decision: item.decision && validDecisions.includes(item.decision) ? item.decision : null,
-              supervisorCorrection: String(item.supervisorCorrection || '').trim(),
-            }));
+            nextPayload[key] = (nextPayload[key] as TrainingBriefHitlItem[]).map((item) => {
+              const decision = item.decision && validDecisions.includes(item.decision) ? item.decision : null;
+              return {
+                ...item,
+                decision,
+                supervisorCorrection: String(item.supervisorCorrection || '').trim(),
+                saveToKnowledgeBase:
+                  item.saveToKnowledgeBase === true && (decision === 'override' || decision === 'flag_retrain'),
+              };
+            });
           }
         }
+      }
+
+      if (job.job_type === 'l10_brief') {
+        const l10Items = getL10HitlItems(nextPayload, nextMarkdown || '');
+        if (l10Items.rocksHeadlines.some((i) => i.decision === 'add_correction' && !i.note.trim())) {
+          showStatus('Add the correction text for each "Add Correction" rock/headline before approving.');
+          setBusyJobIds((prev) => ({ ...prev, [job.id]: false }));
+          return;
+        }
+        nextPayload.l10HitlItems = {
+          idsIssues: l10Items.idsIssues.map((i) => ({ ...i, note: i.note.trim() })),
+          suggestedTodos: l10Items.suggestedTodos.map((i) => ({ ...i, note: i.note.trim() })),
+          openLoops: l10Items.openLoops.map((i) => ({ ...i, note: i.note.trim() })),
+          rocksHeadlines: l10Items.rocksHeadlines.map((i) => ({ ...i, note: i.note.trim() })),
+        };
+      }
+
+      const pendingTimer = payloadPersistTimers.current[job.id];
+      if (pendingTimer) {
+        clearTimeout(pendingTimer);
+        delete payloadPersistTimers.current[job.id];
       }
 
       const selectedRerunUrl = rerunDispatchByJob[job.id];
@@ -711,10 +797,14 @@ export default function AICeoWorkspace({
           ? `Approved — sending Slack DM to ${nextPayload.recipientName} now.`
           : job.job_type === 'code_change'
           ? `Approved — committing "${job.title}" now.`
+          : job.job_type === 'l10_brief'
+          ? `Approved — creating checked to-dos and staging outreach cards for "${job.title}".`
+          : job.job_type === 'knowledge_promote'
+          ? `Approved — writing and committing "${job.title}" to the knowledge base.`
           : `Approved "${job.title}" — executing in background.`
       );
       await onRefresh();
-      if (job.job_type === 'plan_venture' && onTasksRefresh) {
+      if ((job.job_type === 'plan_venture' || job.job_type === 'l10_brief') && onTasksRefresh) {
         setTimeout(() => onTasksRefresh(), 2500);
       }
     } finally {
@@ -1455,6 +1545,7 @@ export default function AICeoWorkspace({
                 const isCodeChange = job.job_type === 'code_change';
                 const isTrainingBrief = job.job_type === 'training_brief';
                 const isL10Brief = job.job_type === 'l10_brief';
+                const isKnowledgePromote = job.job_type === 'knowledge_promote';
 
                 return (
                   <article
@@ -1499,6 +1590,14 @@ export default function AICeoWorkspace({
                             <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-amber-500/15 text-amber-200 text-[10px] font-semibold">
                               <CalendarClock className="h-2.5 w-2.5" />
                               <span>{payload.l10Type === 'leadership' ? 'Leadership L10 (Wed 12:00)' : 'Program L10 (Tue)'}</span>
+                            </span>
+                          )}
+                          {isKnowledgePromote && (
+                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-teal-500/20 text-teal-300 text-[10px] font-semibold">
+                              <BookMarked className="h-2.5 w-2.5" />
+                              <span>
+                                Knowledge {payload.mode === 'skill' ? 'Skill' : 'Resource'} → {payload.targetRepo || 'Training-Agent'}
+                              </span>
                             </span>
                           )}
                           {venture && (
@@ -1965,12 +2064,17 @@ export default function AICeoWorkspace({
                             : []
                         }
                         cmItems={Array.isArray(payload.cmHitlItems) ? (payload.cmHitlItems as TrainingBriefHitlItem[]) : []}
-                        onChange={(listKey, nextItems) =>
-                          setPayloadDrafts((prev) => ({
-                            ...prev,
-                            [job.id]: { ...(prev[job.id] || job.output_payload || {}), [listKey]: nextItems },
-                          }))
-                        }
+                        onChange={(listKey, nextItems) => updateJobPayloadDraft(job, { [listKey]: nextItems })}
+                      />
+                    )}
+
+                    {/* L10 Brief: structured HITL decisions (IDS, To-Dos, Open Loops, Rocks & Headlines) */}
+                    {isL10Brief && (
+                      <L10BriefHitlPanel
+                        jobId={job.id}
+                        items={getL10ItemsForJob(job)}
+                        readOnly={isFailed}
+                        onChange={(next) => updateJobPayloadDraft(job, { l10HitlItems: next })}
                       />
                     )}
 
@@ -1994,10 +2098,7 @@ export default function AICeoWorkspace({
                                     onChange={(e) => {
                                       const next = [...payload.proposedSlackCheckins];
                                       next[idx] = { ...c, selected: e.target.checked };
-                                      setPayloadDrafts((prev) => ({
-                                        ...prev,
-                                        [job.id]: { ...payload, proposedSlackCheckins: next },
-                                      }));
+                                      updateJobPayloadDraft(job, { proposedSlackCheckins: next });
                                     }}
                                     className="mt-0.5 h-4 w-4 accent-fuchsia-500 shrink-0"
                                   />
@@ -2063,7 +2164,7 @@ export default function AICeoWorkspace({
 
                     {/* Action Footer */}
                     <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 pt-1 border-t border-white/[0.06]">
-                      {!emailMode && !slackMode && !isCodeChange && coworkers.length > 0 ? (
+                      {!emailMode && !slackMode && !isCodeChange && !isTrainingBrief && !isL10Brief && !isKnowledgePromote && coworkers.length > 0 ? (
                         <div className="flex items-center gap-2">
                           <label
                             htmlFor={`rerun-dispatch-${job.id}`}
@@ -2101,9 +2202,11 @@ export default function AICeoWorkspace({
                             : isCodeChange
                             ? 'Approving commits only the files listed above.'
                             : isTrainingBrief
-                            ? 'Approving saves the brief + stages checked Slack check-ins as separate approval cards.'
+                            ? 'Approving archives the brief, applies HITL decisions + stages checked Slack check-ins as separate approval cards.'
                             : isL10Brief
-                            ? 'Approving saves the brief to Turn90 Ops & Dual L10s.'
+                            ? 'Approving archives the brief, adds checked to-dos + stages outreach/check-ins as separate approval cards.'
+                            : isKnowledgePromote
+                            ? 'Approving writes the file and commits it locally in the target repo (no push).'
                             : job.job_type === 'plan_venture'
                             ? 'Approving creates checked tasks + starts checked agents.'
                             : job.job_type === 'lead_search'
@@ -2159,6 +2262,8 @@ export default function AICeoWorkspace({
                                 ? 'Approve & Commit'
                                 : isTrainingBrief || isL10Brief
                                 ? 'Approve & Save Brief'
+                                : isKnowledgePromote
+                                ? 'Approve & Commit to Knowledge Base'
                                 : job.job_type === 'plan_venture'
                                 ? 'Approve & Launch AI Team'
                                 : job.job_type === 'lead_search'
@@ -2172,6 +2277,215 @@ export default function AICeoWorkspace({
                   </article>
                 );
               })
+            )}
+          </div>
+        </div>
+
+        {/* TAB 1b: BRIEFS (Training + L10 — live only in agent_jobs, never in Notes) */}
+        <div
+          role="tabpanel"
+          aria-labelledby="aiceo-tab-briefs"
+          hidden={activeSubTab !== 'briefs'}
+        >
+          <div className="p-4 md:p-5 space-y-3">
+            <div className="flex items-center justify-between gap-2 flex-wrap">
+              <h2 className="text-xs font-bold uppercase tracking-wider text-slate-400">
+                Training &amp; L10 Briefs ({briefJobs.length})
+              </h2>
+              <div role="group" aria-label="Brief filter" className="flex items-center gap-1">
+                {(
+                  [
+                    { id: 'active', label: 'Active' },
+                    { id: 'archived', label: 'Archived' },
+                  ] as const
+                ).map((f) => (
+                  <button
+                    key={f.id}
+                    type="button"
+                    aria-pressed={briefsFilter === f.id}
+                    onClick={() => setBriefsFilter(f.id)}
+                    className={`inline-flex items-center gap-1 min-h-[32px] px-2.5 py-1 rounded-lg text-xs font-medium ${
+                      briefsFilter === f.id ? 'bg-indigo-600 text-white' : 'bg-white/[0.05] text-slate-400 hover:text-white'
+                    }`}
+                  >
+                    {f.id === 'archived' && <Archive className="h-3 w-3" aria-hidden="true" />}
+                    <span>{f.label}</span>
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {briefJobs.length === 0 ? (
+              <div className="rounded-xl border border-dashed border-white/[0.08] p-6 text-center text-xs text-slate-500">
+                {briefsFilter === 'active'
+                  ? 'No active briefs. Daily Training and L10 briefs land here when generated.'
+                  : 'No archived briefs yet. Approved and dismissed briefs appear here.'}
+              </div>
+            ) : (
+              <div className="space-y-3">
+                {briefJobs.map((job) => {
+                  const isTraining = job.job_type === 'training_brief';
+                  const payload = getPayloadForJob(job);
+                  const res = job.execution_result || {};
+                  const isBusy = Boolean(busyJobIds[job.id]);
+                  const canReview = job.status === 'needs_approval';
+                  const isPending = job.status === 'queued' || job.status === 'running' || job.status === 'approved';
+                  const expanded = expandedBriefTabIds[job.id] === true;
+                  const regionId = `briefs-tab-md-${job.id}`;
+                  return (
+                    <article key={job.id} className="rounded-2xl bg-[#151820] border border-white/[0.08] p-4 space-y-3">
+                      <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-2">
+                        <div className="space-y-1 min-w-0">
+                          <div className="flex items-center gap-2 flex-wrap">
+                            {isTraining ? (
+                              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-500/20 text-emerald-300 text-[10px] font-semibold">
+                                <GraduationCap className="h-2.5 w-2.5" />
+                                <span>Training Brief{payload.briefDate ? ` · ${payload.briefDate}` : ''}</span>
+                              </span>
+                            ) : (
+                              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-amber-500/15 text-amber-200 text-[10px] font-semibold">
+                                <CalendarClock className="h-2.5 w-2.5" />
+                                <span>
+                                  {payload.l10Type === 'leadership' ? 'Leadership L10' : 'Program L10'}
+                                  {payload.briefDate ? ` · ${payload.briefDate}` : ''}
+                                </span>
+                              </span>
+                            )}
+                            <span
+                              className={`px-2 py-0.5 rounded-md text-[10px] font-semibold ${
+                                job.status === 'executed'
+                                  ? 'bg-emerald-500/20 text-emerald-300'
+                                  : job.status === 'needs_approval'
+                                  ? 'bg-amber-500/20 text-amber-300'
+                                  : job.status === 'failed'
+                                  ? 'bg-rose-500/20 text-rose-300'
+                                  : 'bg-white/[0.06] text-slate-400'
+                              }`}
+                            >
+                              {job.status === 'needs_approval'
+                                ? 'Needs You'
+                                : job.status === 'executed'
+                                ? 'Approved'
+                                : job.status === 'rejected'
+                                ? 'Dismissed'
+                                : job.status}
+                            </span>
+                            <span className="text-[10px] text-slate-500">{formatRelativeTime(job.updated_at || job.created_at)}</span>
+                          </div>
+                          <h3 className="text-sm font-bold text-white break-words">{job.title}</h3>
+                        </div>
+                        {job.output_markdown?.trim() && (
+                          <button
+                            type="button"
+                            aria-expanded={expanded}
+                            aria-controls={regionId}
+                            onClick={() => setExpandedBriefTabIds((prev) => ({ ...prev, [job.id]: !expanded }))}
+                            className="inline-flex items-center gap-1 min-h-[32px] px-2.5 py-1 rounded-lg bg-indigo-500/15 hover:bg-indigo-500/25 text-xs font-semibold text-indigo-200 shrink-0"
+                          >
+                            <FileText className="h-3 w-3" aria-hidden="true" />
+                            <span>{expanded ? 'Hide Brief' : 'Read Brief'}</span>
+                          </button>
+                        )}
+                      </div>
+
+                      {job.execution_error && (
+                        <p className="text-[11px] text-rose-300 font-mono break-all">{job.execution_error}</p>
+                      )}
+
+                      {expanded && (
+                        <div id={regionId} className="rounded-xl bg-[#111318] border border-white/[0.06] p-4 sm:p-6">
+                          <FormattedDocument content={job.output_markdown} />
+                        </div>
+                      )}
+
+                      {isTraining && canReview && (
+                        <TrainingBriefHitlPanel
+                          jobId={`briefs-${job.id}`}
+                          classroomItems={Array.isArray(payload.classroomHitlItems) ? (payload.classroomHitlItems as TrainingBriefHitlItem[]) : []}
+                          cmItems={Array.isArray(payload.cmHitlItems) ? (payload.cmHitlItems as TrainingBriefHitlItem[]) : []}
+                          onChange={(listKey, nextItems) => updateJobPayloadDraft(job, { [listKey]: nextItems })}
+                        />
+                      )}
+
+                      {!isTraining && !isPending && (
+                        <L10BriefHitlPanel
+                          jobId={`briefs-${job.id}`}
+                          items={
+                            res.action === 'l10_brief_processed'
+                              ? getL10HitlItems(
+                                  {
+                                    l10HitlItems: {
+                                      idsIssues: res.idsIssues,
+                                      suggestedTodos: res.suggestedTodos || payload.l10HitlItems?.suggestedTodos,
+                                      openLoops: res.openLoops,
+                                      rocksHeadlines: res.rocksHeadlines,
+                                    },
+                                  },
+                                  job.output_markdown || ''
+                                )
+                              : getL10ItemsForJob(job)
+                          }
+                          readOnly={!canReview}
+                          onChange={(next) => updateJobPayloadDraft(job, { l10HitlItems: next })}
+                        />
+                      )}
+
+                      {job.status === 'executed' && (
+                        <p className="text-[11px] text-emerald-300">
+                          {isTraining
+                            ? `Reviewed ${res.hitlSummary?.reviewedCount || 0} item(s), ${res.hitlSummary?.overridesApplied || 0} override(s) applied, ${
+                                res.stagedSlackCards || 0
+                              } Slack check-in(s) staged${
+                                Array.isArray(res.savedKnowledgeFiles) && res.savedKnowledgeFiles.length
+                                  ? `, corrections saved to ${res.savedKnowledgeFiles.join(', ')}`
+                                  : ''
+                              }.`
+                            : res.action === 'l10_brief_processed'
+                            ? `Created ${(res.createdTodos || []).length} to-do(s) and staged ${(res.stagedCards || []).length} approval card(s).`
+                            : 'Approved.'}
+                        </p>
+                      )}
+
+                      {(canReview || job.status === 'failed') && (
+                        <div className="flex items-center justify-end gap-2 pt-1 border-t border-white/[0.06]">
+                          {canReview ? (
+                            <>
+                              <button
+                                type="button"
+                                disabled={isBusy}
+                                onClick={() => handleRejectJob(job)}
+                                className="inline-flex items-center gap-1 min-h-[32px] px-2.5 py-1.5 rounded-lg bg-white/[0.05] hover:bg-rose-500/20 text-xs text-slate-400 hover:text-rose-300 disabled:opacity-50"
+                              >
+                                <Trash2 className="h-3 w-3" />
+                                <span>Dismiss</span>
+                              </button>
+                              <button
+                                type="button"
+                                disabled={isBusy}
+                                onClick={() => handleApproveJob(job)}
+                                className="inline-flex items-center gap-1.5 min-h-[32px] px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-xs font-bold text-white disabled:opacity-50"
+                              >
+                                <Check className="h-3.5 w-3.5" />
+                                <span>{isBusy ? 'Submitting...' : 'Approve & Save Brief'}</span>
+                              </button>
+                            </>
+                          ) : (
+                            <button
+                              type="button"
+                              disabled={isBusy}
+                              onClick={() => handleRetryJob(job, 'execute')}
+                              className="inline-flex items-center gap-1.5 min-h-[32px] px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-xs font-bold text-white disabled:opacity-50"
+                            >
+                              <RefreshCw className="h-3.5 w-3.5" />
+                              <span>Retry Execution</span>
+                            </button>
+                          )}
+                        </div>
+                      )}
+                    </article>
+                  );
+                })}
+              </div>
             )}
           </div>
         </div>
@@ -2804,6 +3118,18 @@ export default function AICeoWorkspace({
                         {resMeta.action === 'leads_saved_and_queued' && (
                           <p className="text-[11px] text-emerald-300">
                             Saved leads to Notes and queued {resMeta.outreachJobsQueued || 0} email drafts.
+                          </p>
+                        )}
+                        {resMeta.action === 'l10_brief_processed' && (
+                          <p className="text-[11px] text-emerald-300">
+                            Created {(resMeta.createdTodos || []).length} to-do(s), staged {(resMeta.stagedCards || []).length}{' '}
+                            approval card(s).
+                          </p>
+                        )}
+                        {resMeta.action === 'knowledge_promoted' && (
+                          <p className="text-[11px] text-teal-300 break-all">
+                            Promoted to {resMeta.targetPath}
+                            {resMeta.commit?.committed ? ' (committed locally)' : resMeta.commit?.skipped ? ` (not committed: ${resMeta.commit.skipped})` : ''}
                           </p>
                         )}
                         {resMeta.action === 'rerun_webhook_triggered' && (

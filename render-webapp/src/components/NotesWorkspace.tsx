@@ -1,7 +1,14 @@
 'use client';
 
 import React, { useMemo, useState, useEffect, useCallback } from 'react';
-import { CANONICAL_NOTE_FOLDERS, Note, supabase } from '@/lib/supabase';
+import {
+  CANONICAL_NOTE_FOLDERS,
+  KnowledgePromoteMode,
+  KnowledgePromotePayload,
+  KnowledgeTargetRepo,
+  Note,
+  supabase,
+} from '@/lib/supabase';
 import {
   FileText,
   Plus,
@@ -14,8 +21,40 @@ import {
   ArrowLeft,
   BookOpen,
   Pencil,
+  GraduationCap,
+  ChevronDown,
+  ChevronRight,
 } from 'lucide-react';
 import FormattedDocument, { stripMarkdownForPreview } from './FormattedDocument';
+
+type NoteGroupId = 'all' | 'personal' | 'candidates' | 'archived_briefs' | 'promoted';
+
+const KNOWLEDGE_CANDIDATE_FOLDERS = ['Training (Turn90 & SYNAPSE)', 'Knowledge Base', 'Later'];
+const ARCHIVED_BRIEFS_FOLDER = 'Archived Briefs';
+const PROMOTED_FOLDER = 'Promoted';
+
+const NOTE_GROUPS: { id: NoteGroupId; label: string }[] = [
+  { id: 'all', label: 'All' },
+  { id: 'personal', label: 'Personal Vault' },
+  { id: 'candidates', label: 'Knowledge Candidates' },
+  { id: 'archived_briefs', label: 'Archived Briefs' },
+  { id: 'promoted', label: 'Promoted' },
+];
+
+function groupForFolder(folder: string): Exclude<NoteGroupId, 'all'> {
+  const f = folder || 'Notes';
+  if (KNOWLEDGE_CANDIDATE_FOLDERS.includes(f)) return 'candidates';
+  if (f === ARCHIVED_BRIEFS_FOLDER) return 'archived_briefs';
+  if (f === PROMOTED_FOLDER) return 'promoted';
+  return 'personal';
+}
+
+const KNOWLEDGE_TARGET_REPOS: { value: KnowledgeTargetRepo; label: string }[] = [
+  { value: 'Training-Agent', label: 'Training-Agent (clinical & SYNAPSE coaching)' },
+  { value: 'Turn90', label: 'Turn90' },
+  { value: 'SYNAPSE App', label: 'SYNAPSE App' },
+  { value: 'Assistant', label: 'Assistant' },
+];
 
 type NotesWorkspaceProps = {
   notes: Note[];
@@ -44,6 +83,14 @@ export default function NotesWorkspace({
   const [saveMessage, setSaveMessage] = useState<string | null>(null);
   const [isCreating, setIsCreating] = useState(false);
   const [viewMode, setViewMode] = useState<'read' | 'edit'>('read');
+  const [selectedGroup, setSelectedGroup] = useState<NoteGroupId>('all');
+
+  // Graduate to Knowledge Base panel
+  const [graduateOpen, setGraduateOpen] = useState(false);
+  const [promoteMode, setPromoteMode] = useState<KnowledgePromoteMode>('resource');
+  const [promoteRepo, setPromoteRepo] = useState<KnowledgeTargetRepo>('Training-Agent');
+  const [isStagingPromotion, setIsStagingPromotion] = useState(false);
+  const [promoteMessage, setPromoteMessage] = useState<{ ok: boolean; text: string } | null>(null);
 
   // The 7 canonical "One Brain" folders are always visible (in order), followed by any other folders in use.
   const folders = useMemo(() => {
@@ -51,7 +98,15 @@ export default function NotesWorkspace({
     for (const n of notes) {
       if (n.folder) set.add(n.folder);
     }
-    return Array.from(set);
+    const all = Array.from(set);
+    if (selectedGroup === 'all') return all;
+    return all.filter((f) => f === 'All' || groupForFolder(f) === selectedGroup);
+  }, [notes, selectedGroup]);
+
+  const groupCounts = useMemo(() => {
+    const counts: Record<NoteGroupId, number> = { all: notes.length, personal: 0, candidates: 0, archived_briefs: 0, promoted: 0 };
+    for (const n of notes) counts[groupForFolder(n.folder)]++;
+    return counts;
   }, [notes]);
 
   const folderCounts = useMemo(() => {
@@ -66,6 +121,7 @@ export default function NotesWorkspace({
   const filteredNotes = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     return notes.filter((n) => {
+      if (selectedGroup !== 'all' && groupForFolder(n.folder) !== selectedGroup) return false;
       if (selectedFolder !== 'All' && n.folder !== selectedFolder) return false;
       if (!q) return true;
       return (
@@ -74,7 +130,7 @@ export default function NotesWorkspace({
         n.folder.toLowerCase().includes(q)
       );
     });
-  }, [notes, searchQuery, selectedFolder]);
+  }, [notes, searchQuery, selectedFolder, selectedGroup]);
 
   const selectedNote = useMemo(
     () => notes.find((n) => n.id === selectedNoteId) || null,
@@ -101,6 +157,7 @@ export default function NotesWorkspace({
       setDraftFolder(selectedNote.folder || 'Notes');
       setDraftContent(selectedNote.content || '');
       setSaveMessage(null);
+      setPromoteMessage(null);
       setViewMode((selectedNote.content || '').trim() ? 'read' : 'edit');
     } else {
       setDraftTitle('');
@@ -238,6 +295,52 @@ export default function NotesWorkspace({
     await handleSaveNote(nextContent);
   };
 
+  const handleStagePromotion = async () => {
+    if (!selectedNote || isStagingPromotion) return;
+    if (!draftContent.trim()) {
+      setPromoteMessage({ ok: false, text: 'This note is empty — add content before promoting it.' });
+      return;
+    }
+    setIsStagingPromotion(true);
+    setPromoteMessage(null);
+    try {
+      // Make sure the daemon drafts from the latest text.
+      if (isDirty) await handleSaveNote();
+      const title = draftTitle.trim() || selectedNote.title || 'Untitled Note';
+      const outputPayload: KnowledgePromotePayload = {
+        noteId: selectedNote.id,
+        noteTitle: title,
+        mode: promoteMode,
+        targetRepo: promoteRepo,
+      };
+      const res = await fetch('/api/agents/jobs', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          agentRole: 'ceo',
+          jobType: 'knowledge_promote',
+          status: 'queued',
+          title: `Graduate "${title}" → ${promoteRepo} ${promoteMode === 'skill' ? 'skill' : 'resource'}`,
+          prompt: `Promote note "${title}" to the ${promoteRepo} knowledge base as a ${promoteMode}.`,
+          outputPayload,
+        }),
+      });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok || !json.success) {
+        setPromoteMessage({ ok: false, text: `Could not stage promotion: ${json.error || `HTTP ${res.status}`}` });
+        return;
+      }
+      setPromoteMessage({
+        ok: true,
+        text: 'Staged. The draft will appear in AI CEO → Needs You for 1-tap approval.',
+      });
+    } catch (err: any) {
+      setPromoteMessage({ ok: false, text: `Could not stage promotion: ${err?.message || String(err)}` });
+    } finally {
+      setIsStagingPromotion(false);
+    }
+  };
+
   const handleDeleteNote = async (id: string) => {
     const target = notes.find((n) => n.id === id);
     if (!target) return;
@@ -324,6 +427,35 @@ export default function NotesWorkspace({
             mobileShowEditor ? 'hidden xl:flex' : 'flex'
           } w-full xl:w-80 min-h-0 border-r border-white/[0.06] flex-col bg-[#13161E] shrink-0`}
         >
+          <div
+            role="group"
+            aria-label="Note groups"
+            className="px-2.5 pt-2.5 pb-1.5 flex items-center gap-1.5 overflow-x-auto"
+          >
+            {NOTE_GROUPS.map((g) => {
+              const active = selectedGroup === g.id;
+              return (
+                <button
+                  key={g.id}
+                  type="button"
+                  aria-pressed={active}
+                  onClick={() => {
+                    setSelectedGroup(g.id);
+                    setSelectedFolder('All');
+                  }}
+                  className={`inline-flex items-center gap-1 min-h-[30px] px-2.5 py-1 rounded-full text-[11px] font-semibold whitespace-nowrap border transition-colors ${
+                    active
+                      ? 'bg-indigo-600 border-indigo-500 text-white'
+                      : 'bg-white/[0.04] border-white/[0.08] text-slate-300 hover:bg-white/[0.08]'
+                  }`}
+                >
+                  <span>{g.label}</span>
+                  <span className={`text-[10px] ${active ? 'text-indigo-100' : 'text-slate-500'}`}>{groupCounts[g.id]}</span>
+                </button>
+              );
+            })}
+          </div>
+
           {folders.length > 1 && (
             <div className="p-2.5 border-b border-white/[0.06] flex items-center gap-1.5 overflow-x-auto">
               {folders.map((folder) => (
@@ -511,6 +643,97 @@ export default function NotesWorkspace({
                   </button>
                 </div>
               </div>
+
+              {/* Graduate to Knowledge Base */}
+              <section className="px-3 xl:px-6 py-2 border-b border-white/[0.06] bg-[#13161E] shrink-0">
+                <button
+                  type="button"
+                  aria-expanded={graduateOpen}
+                  aria-controls="graduate-kb-panel"
+                  onClick={() => setGraduateOpen((v) => !v)}
+                  className="w-full flex items-center justify-between gap-2 min-h-[32px] text-left"
+                >
+                  <span className="inline-flex items-center gap-2 text-[11px] font-semibold uppercase tracking-wider text-slate-300">
+                    <GraduationCap className="h-3.5 w-3.5 text-teal-400" aria-hidden="true" />
+                    Graduate to Knowledge Base
+                    {selectedNote.folder === PROMOTED_FOLDER && (
+                      <span className="normal-case tracking-normal font-medium text-teal-300">· already promoted</span>
+                    )}
+                  </span>
+                  {graduateOpen ? (
+                    <ChevronDown className="h-3.5 w-3.5 text-slate-400" aria-hidden="true" />
+                  ) : (
+                    <ChevronRight className="h-3.5 w-3.5 text-slate-400" aria-hidden="true" />
+                  )}
+                </button>
+                {graduateOpen && (
+                  <div id="graduate-kb-panel" className="mt-2 mb-1 rounded-xl bg-[#1B1E26] border border-white/[0.06] p-3 space-y-3">
+                    <fieldset className="space-y-1.5">
+                      <legend className="text-[11px] font-semibold text-slate-400">Mode</legend>
+                      <div className="flex flex-wrap gap-1.5">
+                        {(
+                          [
+                            { value: 'resource', label: 'Resource (references/*.md, verbatim)' },
+                            { value: 'skill', label: 'Skill (SKILL.md)' },
+                          ] as const
+                        ).map((m) => (
+                          <button
+                            key={m.value}
+                            type="button"
+                            aria-pressed={promoteMode === m.value}
+                            onClick={() => setPromoteMode(m.value)}
+                            className={`min-h-[30px] px-2.5 py-1 rounded-lg border text-[11px] font-semibold transition-colors ${
+                              promoteMode === m.value
+                                ? 'bg-teal-600 border-teal-500 text-white'
+                                : 'bg-white/[0.04] border-white/[0.08] text-slate-300 hover:bg-white/[0.09]'
+                            }`}
+                          >
+                            {m.label}
+                          </button>
+                        ))}
+                      </div>
+                    </fieldset>
+                    <div className="flex flex-col gap-1">
+                      <label htmlFor="graduate-target-repo" className="text-[11px] font-semibold text-slate-400">
+                        Target repo
+                      </label>
+                      <select
+                        id="graduate-target-repo"
+                        value={promoteRepo}
+                        onChange={(e) => setPromoteRepo(e.target.value as KnowledgeTargetRepo)}
+                        className="w-full sm:w-auto bg-[#111318] border border-white/[0.08] rounded-lg px-2.5 py-1.5 text-base sm:text-xs text-slate-200 focus:outline-none focus:border-teal-500"
+                      >
+                        {KNOWLEDGE_TARGET_REPOS.map((r) => (
+                          <option key={r.value} value={r.value}>
+                            {r.label}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <div className="flex flex-col sm:flex-row sm:items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={handleStagePromotion}
+                        disabled={isStagingPromotion}
+                        className="inline-flex items-center justify-center gap-1.5 min-h-[32px] px-3.5 py-1.5 rounded-lg bg-teal-600 hover:bg-teal-500 text-white text-xs font-semibold disabled:opacity-50"
+                      >
+                        <GraduationCap className="h-3.5 w-3.5" aria-hidden="true" />
+                        <span>{isStagingPromotion ? 'Staging...' : 'Stage Promotion (Needs You)'}</span>
+                      </button>
+                      <p className="text-[11px] text-slate-500">
+                        Wording is kept verbatim. Nothing is written until you approve the draft.
+                      </p>
+                    </div>
+                    <div role="status" aria-live="polite">
+                      {promoteMessage && (
+                        <p className={`text-[11px] ${promoteMessage.ok ? 'text-emerald-400' : 'text-rose-400'}`}>
+                          {promoteMessage.text}
+                        </p>
+                      )}
+                    </div>
+                  </div>
+                )}
+              </section>
 
               {viewMode === 'read' ? (
                 <div className="flex-1 min-h-0 bg-[#141821]/60 px-5 sm:px-8 py-5 sm:py-7 overflow-y-auto">
