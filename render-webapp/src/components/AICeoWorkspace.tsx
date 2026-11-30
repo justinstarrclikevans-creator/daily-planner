@@ -6,6 +6,7 @@ import {
   AgentJobType,
   AgentSettings,
   AgentVenture,
+  CreditEstimate,
   LeadRecord,
   Project,
   L10HitlItems,
@@ -24,7 +25,10 @@ import {
   CalendarClock,
   Check,
   CheckCircle2,
+  ChevronDown,
+  ChevronRight,
   Clock,
+  Coins,
   Code2,
   Copy,
   ExternalLink,
@@ -43,6 +47,7 @@ import {
   RotateCcw,
   Search,
   Send,
+  Smartphone,
   Sparkles,
   Trash2,
   Users,
@@ -51,7 +56,8 @@ import {
   Zap,
 } from 'lucide-react';
 
-type SubTabId = 'needs_you' | 'briefs' | 'ventures' | 'activity' | 'connections';
+type SubTabId = 'needs_you' | 'briefs' | 'more';
+type MoreSectionId = 'ventures' | 'history' | 'settings';
 
 const BRIEF_JOB_TYPES = ['training_brief', 'l10_brief'];
 const ARCHIVED_BRIEF_STATUSES = ['executed', 'rejected'];
@@ -111,6 +117,7 @@ create table if not exists public.agent_settings (
     auto_send_on_approve boolean not null default true,
     daemon_heartbeat_at timestamptz,
     daemon_capabilities jsonb not null default '{}'::jsonb,
+    sms_nudges_enabled boolean not null default true,
     updated_at timestamptz not null default now()
 );
 
@@ -134,7 +141,8 @@ create policy "Allow all operations for anon/authenticated" on public.agent_jobs
 drop policy if exists "Allow all operations for anon/authenticated" on public.agent_settings;
 create policy "Allow all operations for anon/authenticated" on public.agent_settings for all using (true) with check (true);
 
-insert into public.agent_settings (id) values ('default') on conflict (id) do nothing;`;
+insert into public.agent_settings (id) values ('default') on conflict (id) do nothing;
+alter table public.agent_settings add column if not exists sms_nudges_enabled boolean not null default true;`;
 
 const AUTO_TRIGGER_OPTIONS: { id: AgentJobType; label: string }[] = [
   { id: 'plan_venture', label: 'AI CEO Plan' },
@@ -199,6 +207,166 @@ function isSlackJob(job: AgentJob): boolean {
   return job.job_type === 'slack_message' || Boolean(job.output_payload?.isSlack);
 }
 
+const JOB_TYPE_LABELS: Record<string, string> = {
+  plan_venture: 'Venture Plan',
+  market_research: 'Research',
+  lead_search: 'Leads',
+  email_outreach: 'Email',
+  content_draft: 'Content',
+  task_assist: 'Task Assist',
+  rerun_coworker: 'Rerun',
+  slack_message: 'Slack',
+  code_change: 'Build',
+  training_brief: 'Training Brief',
+  l10_brief: 'L10 Brief',
+  knowledge_promote: 'Knowledge',
+};
+
+const JOB_TYPE_PILL_CLASSES: Record<string, string> = {
+  code_change: 'bg-sky-500/20 text-sky-300',
+  slack_message: 'bg-fuchsia-500/20 text-fuchsia-300',
+  email_outreach: 'bg-emerald-500/15 text-emerald-300',
+  training_brief: 'bg-emerald-500/20 text-emerald-300',
+  l10_brief: 'bg-amber-500/15 text-amber-200',
+  knowledge_promote: 'bg-teal-500/20 text-teal-300',
+};
+
+function getJobTypeLabel(job: AgentJob): string {
+  if (isSlackJob(job)) return 'Slack';
+  if (isEmailJob(job)) return 'Email';
+  return JOB_TYPE_LABELS[job.job_type] || ROLE_LABELS[job.agent_role] || job.job_type;
+}
+
+function truncateLine(text: string, max = 140): string {
+  const t = String(text || '').replace(/\s+/g, ' ').trim();
+  return t.length > max ? `${t.slice(0, max - 1)}…` : t;
+}
+
+/** First meaningful prose line of a markdown body (skips headings, rules, tables and quotes). */
+function firstMarkdownLine(md: string): string {
+  const lines = String(md || '').split('\n');
+  for (const raw of lines) {
+    const line = raw.trim();
+    if (!line || /^(#|---|\||```|>|_Tap)/.test(line)) continue;
+    const clean = line
+      .replace(/\*\*|__|`/g, '')
+      .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
+      .replace(/^[-*•]\s+/, '')
+      .trim();
+    if (clean) return clean;
+  }
+  return '';
+}
+
+/** Calm 1-line summary shown on every Needs You card (details stay collapsed). */
+function getJobSummary(job: AgentJob, payload: Record<string, any>): string {
+  if (job.status === 'failed') return truncateLine(`Failed: ${job.execution_error || 'Unknown error'}`);
+  if (payload.skippedPolicy && job.job_type === 'lead_search') {
+    return truncateLine(`${(payload.leads || []).length} prospects saved for reference · ${payload.skippedPolicy}`);
+  }
+  if (isSlackJob(job)) {
+    return truncateLine(`To ${payload.recipientName || payload.recipientQuery || 'staff'}: ${payload.messageText || ''}`);
+  }
+  if (isEmailJob(job)) {
+    return truncateLine(`To ${payload.toName || payload.to || '—'} · ${payload.subject || job.title}`);
+  }
+  switch (job.job_type) {
+    case 'code_change': {
+      const repo = CODE_REPO_LABELS[payload.targetRepo] || 'ToDo Webapp';
+      const files = Array.isArray(payload.changedFiles) ? payload.changedFiles.length : null;
+      const mode = payload.executionMode === 'claude_direct' ? 'Direct Claude Code' : 'Antigravity → Claude Code';
+      return truncateLine(
+        `${repo} · ${mode}${files === null ? '' : ` · ${files} file${files === 1 ? '' : 's'} changed`}${payload.claudeTimedOut ? ' · timed out' : ''}`
+      );
+    }
+    case 'training_brief': {
+      const c = Array.isArray(payload.classroomHitlItems) ? payload.classroomHitlItems.length : 0;
+      const cm = Array.isArray(payload.cmHitlItems) ? payload.cmHitlItems.length : 0;
+      return `${c} classroom + ${cm} case-management reviews${payload.briefDate ? ` · ${payload.briefDate}` : ''}`;
+    }
+    case 'l10_brief':
+      return payload.l10Type === 'leadership' ? 'Leadership L10 (Wed 12:00) pre-meeting brief' : 'Program L10 (Tue) pre-meeting brief';
+    case 'plan_venture':
+      return `${(payload.humanTasks || []).length} to-dos · ${(payload.recommendedAgentJobs || []).length} agent jobs ready to launch`;
+    case 'lead_search':
+      return truncateLine(`${(payload.leads || []).length} prospects for "${payload.query || job.title}"`);
+    case 'knowledge_promote':
+      return truncateLine(
+        `${payload.mode === 'skill' ? 'Skill' : 'Resource'} → ${payload.targetRepo || 'Training-Agent'}${payload.targetPath ? ` · ${payload.targetPath}` : ''}`
+      );
+    default:
+      return truncateLine(firstMarkdownLine(job.output_markdown) || job.prompt || '');
+  }
+}
+
+const CREDIT_TIER_CLASSES: Record<string, string> = {
+  Low: 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30',
+  Medium: 'bg-amber-500/15 text-amber-200 border-amber-500/30',
+  High: 'bg-rose-500/15 text-rose-300 border-rose-500/30',
+};
+
+function CreditEstimateBadge({ estimate }: { estimate?: CreditEstimate | null }) {
+  if (!estimate || !estimate.tier) return null;
+  return (
+    <span
+      title={estimate.summary}
+      className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md border text-[10px] font-semibold ${
+        CREDIT_TIER_CLASSES[estimate.tier] || CREDIT_TIER_CLASSES.Medium
+      }`}
+    >
+      <Coins className="h-2.5 w-2.5" aria-hidden="true" />
+      <span>
+        Est. Credits / Cost: {estimate.tier} · {estimate.estimatedCostUsd}
+      </span>
+      <span className="sr-only">
+        {' '}
+        ({estimate.estimatedTokens} via {estimate.runner})
+      </span>
+    </span>
+  );
+}
+
+type MoreSectionProps = {
+  id: MoreSectionId;
+  title: string;
+  icon: React.ReactNode;
+  badge?: React.ReactNode;
+  open: boolean;
+  onToggle: () => void;
+  children: React.ReactNode;
+};
+
+function MoreSection({ id, title, icon, badge, open, onToggle, children }: MoreSectionProps) {
+  const regionId = `aiceo-more-${id}`;
+  return (
+    <section className="rounded-2xl bg-[#151820]/60 border border-white/[0.08]">
+      <h2 className="m-0">
+        <button
+          type="button"
+          aria-expanded={open}
+          aria-controls={regionId}
+          onClick={onToggle}
+          className="w-full flex items-center justify-between gap-2 px-4 py-3 text-left text-sm font-bold text-white hover:bg-white/[0.03] rounded-2xl"
+        >
+          <span className="flex items-center gap-2">
+            {icon}
+            <span>{title}</span>
+            {badge}
+          </span>
+          {open ? (
+            <ChevronDown className="h-4 w-4 text-slate-400" aria-hidden="true" />
+          ) : (
+            <ChevronRight className="h-4 w-4 text-slate-400" aria-hidden="true" />
+          )}
+        </button>
+      </h2>
+      <div id={regionId} hidden={!open} className="border-t border-white/[0.06]">
+        {children}
+      </div>
+    </section>
+  );
+}
+
 export default function AICeoWorkspace({
   ventures,
   jobs,
@@ -218,9 +386,7 @@ export default function AICeoWorkspace({
   const tabRefs = useRef<Record<SubTabId, HTMLButtonElement | null>>({
     needs_you: null,
     briefs: null,
-    ventures: null,
-    activity: null,
-    connections: null,
+    more: null,
   });
 
   // Launch Venture Form State
@@ -272,6 +438,13 @@ export default function AICeoWorkspace({
 
   // Activity Filter State
   const [expandedNeedsBriefIds, setExpandedNeedsBriefIds] = useState<Record<string, boolean>>({});
+  const [expandedDetailIds, setExpandedDetailIds] = useState<Record<string, boolean>>({});
+  const [openMoreSections, setOpenMoreSections] = useState<Record<MoreSectionId, boolean>>({
+    ventures: false,
+    history: false,
+    settings: false,
+  });
+  const [isSavingSmsToggle, setIsSavingSmsToggle] = useState(false);
   const [expandedActivityJobId, setExpandedActivityJobId] = useState<string | null>(null);
   const [activityFilter, setActivityFilter] = useState<'all' | 'active' | 'executed' | 'failed' | 'rejected'>('all');
   const [briefsFilter, setBriefsFilter] = useState<'active' | 'archived'>('active');
@@ -387,9 +560,7 @@ export default function AICeoWorkspace({
   const subTabs: { id: SubTabId; label: string; count?: number }[] = [
     { id: 'needs_you', label: 'Needs You', count: needsYouJobs.length },
     { id: 'briefs', label: 'Briefs', count: activeBriefCount },
-    { id: 'ventures', label: 'Ventures', count: ventures.length },
-    { id: 'activity', label: 'Activity & Queue', count: activeQueueCount },
-    { id: 'connections', label: 'Connections' },
+    { id: 'more', label: 'More' },
   ];
 
   const selectSubTab = (tabId: SubTabId, focusTab = false) => {
@@ -398,6 +569,41 @@ export default function AICeoWorkspace({
     if (el) {
       el.scrollIntoView({ block: 'nearest', inline: 'nearest' });
       if (focusTab) el.focus();
+    }
+  };
+
+  /** Jump to the More tab with one collapsible section opened (Projects, History, Settings). */
+  const openMoreSection = (section: MoreSectionId) => {
+    setOpenMoreSections((prev) => ({ ...prev, [section]: true }));
+    selectSubTab('more');
+  };
+
+  const toggleMoreSection = (section: MoreSectionId) => {
+    setOpenMoreSections((prev) => ({ ...prev, [section]: !prev[section] }));
+  };
+
+  const smsNudgesEnabled = settings.sms_nudges_enabled !== false;
+
+  const handleToggleSmsNudges = async () => {
+    const next = !smsNudgesEnabled;
+    setIsSavingSmsToggle(true);
+    try {
+      const res = await fetch('/api/agents/settings', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ sms_nudges_enabled: next }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        showStatus(`Could not update SMS nudges: ${data.error || res.statusText}`);
+        return;
+      }
+      showStatus(next ? 'Important To-Do SMS nudges turned on.' : 'Important To-Do SMS nudges paused.');
+      await onRefresh();
+    } catch (err: any) {
+      showStatus(`Could not update SMS nudges: ${err?.message || String(err)}`);
+    } finally {
+      setIsSavingSmsToggle(false);
     }
   };
 
@@ -681,7 +887,7 @@ export default function AICeoWorkspace({
         `Launched "${resolvedName}" — AI CEO is building the strategy and task plan now.`
       );
       await onRefresh();
-      selectSubTab('activity');
+      openMoreSection('history');
     } catch (err: any) {
       showStatus(`Failed to launch venture: ${err?.message || String(err)}`);
     } finally {
@@ -1515,7 +1721,7 @@ export default function AICeoWorkspace({
                 <div className="pt-1 flex items-center justify-center gap-2">
                   <button
                     type="button"
-                    onClick={() => selectSubTab('ventures')}
+                    onClick={() => openMoreSection('ventures')}
                     className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-xs font-semibold text-white"
                   >
                     <Rocket className="h-3.5 w-3.5" />
@@ -1523,7 +1729,7 @@ export default function AICeoWorkspace({
                   </button>
                   <button
                     type="button"
-                    onClick={() => selectSubTab('connections')}
+                    onClick={() => openMoreSection('settings')}
                     className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-white/[0.06] hover:bg-white/[0.1] text-xs font-medium text-slate-200"
                   >
                     <Webhook className="h-3.5 w-3.5" />
@@ -1546,6 +1752,9 @@ export default function AICeoWorkspace({
                 const isTrainingBrief = job.job_type === 'training_brief';
                 const isL10Brief = job.job_type === 'l10_brief';
                 const isKnowledgePromote = job.job_type === 'knowledge_promote';
+                const summaryLine = getJobSummary(job, payload);
+                const detailsOpen = Boolean(expandedDetailIds[job.id]);
+                const detailsRegionId = `job-details-${job.id}`;
 
                 return (
                   <article
@@ -1556,69 +1765,34 @@ export default function AICeoWorkspace({
                         : 'bg-[#151820] border-white/[0.08]'
                     }`}
                   >
-                    {/* Card Header */}
+                    {/* Card Header: Title + Type pill + 1-line summary + credit badge (always visible) */}
                     <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-2">
                       <div className="space-y-1 min-w-0">
                         <div className="flex items-center gap-2 flex-wrap">
-                          <span className="px-2 py-0.5 rounded-md bg-indigo-500/20 text-indigo-300 text-[10px] font-bold uppercase tracking-wider">
-                            {ROLE_LABELS[job.agent_role] || job.agent_role}
+                          <span
+                            className={`px-2 py-0.5 rounded-md text-[10px] font-bold uppercase tracking-wider ${
+                              JOB_TYPE_PILL_CLASSES[job.job_type] || 'bg-indigo-500/20 text-indigo-300'
+                            }`}
+                          >
+                            {getJobTypeLabel(job)}
                           </span>
-                          {slackMode && (
-                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-fuchsia-500/20 text-fuchsia-300 text-[10px] font-semibold">
-                              <MessageSquare className="h-2.5 w-2.5" />
-                              <span>1-Tap Staff Slack</span>
+                          {isFailed && (
+                            <span className="px-2 py-0.5 rounded-md text-[10px] font-semibold bg-rose-500/20 text-rose-300">
+                              Failed — Action Needed
                             </span>
                           )}
-                          {isCodeChange && (
-                            <>
-                              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-sky-500/20 text-sky-300 text-[10px] font-semibold">
-                                <GitBranch className="h-2.5 w-2.5" />
-                                <span>{CODE_REPO_LABELS[payload.targetRepo] || payload.targetRepo || 'ToDo App'}</span>
-                              </span>
-                              <span className="px-2 py-0.5 rounded-md bg-violet-500/20 text-violet-300 text-[10px] font-semibold">
-                                {payload.executionMode === 'claude_direct' ? 'Direct Claude' : 'Antigravity → Claude Code'}
-                              </span>
-                            </>
-                          )}
-                          {isTrainingBrief && (
-                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-500/20 text-emerald-300 text-[10px] font-semibold">
-                              <GraduationCap className="h-2.5 w-2.5" />
-                              <span>Training Brief{payload.briefDate ? ` · ${payload.briefDate}` : ''}</span>
-                            </span>
-                          )}
-                          {isL10Brief && (
-                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-amber-500/15 text-amber-200 text-[10px] font-semibold">
-                              <CalendarClock className="h-2.5 w-2.5" />
-                              <span>{payload.l10Type === 'leadership' ? 'Leadership L10 (Wed 12:00)' : 'Program L10 (Tue)'}</span>
-                            </span>
-                          )}
-                          {isKnowledgePromote && (
-                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-teal-500/20 text-teal-300 text-[10px] font-semibold">
-                              <BookMarked className="h-2.5 w-2.5" />
-                              <span>
-                                Knowledge {payload.mode === 'skill' ? 'Skill' : 'Resource'} → {payload.targetRepo || 'Training-Agent'}
-                              </span>
-                            </span>
-                          )}
+                          {isCodeChange && <CreditEstimateBadge estimate={payload.creditEstimate as CreditEstimate | undefined} />}
                           {venture && (
-                            <span className="px-2 py-0.5 rounded-md bg-white/[0.06] text-slate-300 text-[10px] font-medium">
+                            <span className="px-2 py-0.5 rounded-md bg-white/[0.06] text-slate-400 text-[10px] font-medium">
                               {venture.name}
                             </span>
                           )}
-                          <span
-                            className={`px-2 py-0.5 rounded-md text-[10px] font-semibold ${
-                              isFailed
-                                ? 'bg-rose-500/20 text-rose-300'
-                                : 'bg-amber-500/20 text-amber-300'
-                            }`}
-                          >
-                            {isFailed ? 'Failed — Action Needed' : 'Needs You'}
-                          </span>
                           <span className="text-[10px] text-slate-500">
                             {formatRelativeTime(job.updated_at || job.created_at)}
                           </span>
                         </div>
                         <h2 className="text-sm font-bold text-white break-words">{job.title}</h2>
+                        {summaryLine && <p className="text-xs text-slate-400 break-words">{summaryLine}</p>}
                       </div>
 
                       <div className="flex items-center gap-1.5 shrink-0">
@@ -1652,10 +1826,11 @@ export default function AICeoWorkspace({
                           type="button"
                           onClick={() => handleRejectJob(job)}
                           disabled={isBusy}
+                          aria-label={`Dismiss ${job.title}`}
                           className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-white/[0.05] hover:bg-rose-500/20 text-xs text-slate-400 hover:text-rose-300"
                         >
                           <Trash2 className="h-3 w-3" />
-                          <span>Reject</span>
+                          <span>Dismiss</span>
                         </button>
                       </div>
                     </div>
@@ -1843,7 +2018,81 @@ export default function AICeoWorkspace({
                           className="w-full bg-[#111318] border border-white/[0.08] rounded-xl p-3 text-base sm:text-xs font-mono text-slate-100 focus:outline-none focus:border-indigo-500"
                         />
                       </div>
-                    ) : isTrainingBrief || isL10Brief ? (
+                    ) : null}
+
+                    {/* Training Brief: Human-in-the-Loop review of classroom coaching + CM feedback */}
+                    {isTrainingBrief && (
+                      <TrainingBriefHitlPanel
+                        jobId={job.id}
+                        classroomItems={
+                          Array.isArray(payload.classroomHitlItems)
+                            ? (payload.classroomHitlItems as TrainingBriefHitlItem[])
+                            : []
+                        }
+                        cmItems={Array.isArray(payload.cmHitlItems) ? (payload.cmHitlItems as TrainingBriefHitlItem[]) : []}
+                        onChange={(listKey, nextItems) => updateJobPayloadDraft(job, { [listKey]: nextItems })}
+                      />
+                    )}
+
+                    {/* L10 Brief: structured HITL decisions (IDS, To-Dos, Open Loops, Rocks & Headlines) */}
+                    {isL10Brief && (
+                      <L10BriefHitlPanel
+                        jobId={job.id}
+                        items={getL10ItemsForJob(job)}
+                        readOnly={isFailed}
+                        onChange={(next) => updateJobPayloadDraft(job, { l10HitlItems: next })}
+                      />
+                    )}
+
+                    {/* Training Brief: optional 1-tap Slack coaching check-ins */}
+                    {isTrainingBrief &&
+                      Array.isArray(payload.proposedSlackCheckins) &&
+                      payload.proposedSlackCheckins.length > 0 && (
+                        <fieldset className="rounded-xl bg-[#111318] border border-white/[0.06] p-3 space-y-2">
+                          <legend className="px-1 text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+                            Optional Staff Slack Check-ins (each becomes its own 1-tap approval card)
+                          </legend>
+                          {(payload.proposedSlackCheckins as { recipientName: string; messageText: string; selected?: boolean }[]).map(
+                            (c, idx) => {
+                              const cid = `checkin-${job.id}-${idx}`;
+                              return (
+                                <div key={cid} className="flex items-start gap-2">
+                                  <input
+                                    id={cid}
+                                    type="checkbox"
+                                    checked={c.selected === true}
+                                    onChange={(e) => {
+                                      const next = [...payload.proposedSlackCheckins];
+                                      next[idx] = { ...c, selected: e.target.checked };
+                                      updateJobPayloadDraft(job, { proposedSlackCheckins: next });
+                                    }}
+                                    className="mt-0.5 h-4 w-4 accent-fuchsia-500 shrink-0"
+                                  />
+                                  <label htmlFor={cid} className="text-xs text-slate-200 cursor-pointer">
+                                    <span className="text-fuchsia-300 font-semibold mr-1">{c.recipientName}:</span>
+                                    <span>{c.messageText}</span>
+                                  </label>
+                                </div>
+                              );
+                            }
+                          )}
+                        </fieldset>
+                      )}
+
+                    {/* Progressive disclosure: full body, checklists, diff, raw prompt & payload */}
+                    <div>
+                      <button
+                        type="button"
+                        aria-expanded={detailsOpen}
+                        aria-controls={detailsRegionId}
+                        onClick={() => setExpandedDetailIds((prev) => ({ ...prev, [job.id]: !detailsOpen }))}
+                        className="inline-flex items-center gap-1 min-h-[32px] px-2.5 py-1 rounded-lg bg-white/[0.04] hover:bg-white/[0.08] text-xs font-medium text-slate-300"
+                      >
+                        {detailsOpen ? <ChevronDown className="h-3.5 w-3.5" aria-hidden="true" /> : <ChevronRight className="h-3.5 w-3.5" aria-hidden="true" />}
+                        <span>{detailsOpen ? 'Hide details' : 'Show details'}</span>
+                      </button>
+                      <div id={detailsRegionId} hidden={!detailsOpen} className="mt-3 space-y-3.5">
+                        {!emailMode && !slackMode && !isEditing && (isTrainingBrief || isL10Brief ? (
                       (() => {
                         const briefExpanded = expandedNeedsBriefIds[job.id] !== false;
                         const briefRegionId = `needs-brief-${job.id}`;
@@ -1883,7 +2132,7 @@ export default function AICeoWorkspace({
                           content={markdownDrafts[job.id] || job.output_markdown || '_No content generated yet._'}
                         />
                       </div>
-                    )}
+                    ))}
 
                     {/* Plan Venture Interactive Checklists */}
                     {job.job_type === 'plan_venture' && (
@@ -2054,64 +2303,27 @@ export default function AICeoWorkspace({
                       </div>
                     )}
 
-                    {/* Training Brief: Human-in-the-Loop review of classroom coaching + CM feedback */}
-                    {isTrainingBrief && (
-                      <TrainingBriefHitlPanel
-                        jobId={job.id}
-                        classroomItems={
-                          Array.isArray(payload.classroomHitlItems)
-                            ? (payload.classroomHitlItems as TrainingBriefHitlItem[])
-                            : []
-                        }
-                        cmItems={Array.isArray(payload.cmHitlItems) ? (payload.cmHitlItems as TrainingBriefHitlItem[]) : []}
-                        onChange={(listKey, nextItems) => updateJobPayloadDraft(job, { [listKey]: nextItems })}
-                      />
-                    )}
-
-                    {/* L10 Brief: structured HITL decisions (IDS, To-Dos, Open Loops, Rocks & Headlines) */}
-                    {isL10Brief && (
-                      <L10BriefHitlPanel
-                        jobId={job.id}
-                        items={getL10ItemsForJob(job)}
-                        readOnly={isFailed}
-                        onChange={(next) => updateJobPayloadDraft(job, { l10HitlItems: next })}
-                      />
-                    )}
-
-                    {/* Training Brief: optional 1-tap Slack coaching check-ins */}
-                    {isTrainingBrief &&
-                      Array.isArray(payload.proposedSlackCheckins) &&
-                      payload.proposedSlackCheckins.length > 0 && (
-                        <fieldset className="rounded-xl bg-[#111318] border border-white/[0.06] p-3 space-y-2">
-                          <legend className="px-1 text-[11px] font-semibold uppercase tracking-wider text-slate-400">
-                            Optional Staff Slack Check-ins (each becomes its own 1-tap approval card)
-                          </legend>
-                          {(payload.proposedSlackCheckins as { recipientName: string; messageText: string; selected?: boolean }[]).map(
-                            (c, idx) => {
-                              const cid = `checkin-${job.id}-${idx}`;
-                              return (
-                                <div key={cid} className="flex items-start gap-2">
-                                  <input
-                                    id={cid}
-                                    type="checkbox"
-                                    checked={c.selected === true}
-                                    onChange={(e) => {
-                                      const next = [...payload.proposedSlackCheckins];
-                                      next[idx] = { ...c, selected: e.target.checked };
-                                      updateJobPayloadDraft(job, { proposedSlackCheckins: next });
-                                    }}
-                                    className="mt-0.5 h-4 w-4 accent-fuchsia-500 shrink-0"
-                                  />
-                                  <label htmlFor={cid} className="text-xs text-slate-200 cursor-pointer">
-                                    <span className="text-fuchsia-300 font-semibold mr-1">{c.recipientName}:</span>
-                                    <span>{c.messageText}</span>
-                                  </label>
-                                </div>
-                              );
-                            }
-                          )}
-                        </fieldset>
-                      )}
+                        {isCodeChange && payload.creditEstimate?.summary && (
+                          <p className="text-[11px] text-slate-400">
+                            <span className="font-semibold text-slate-300">Est. Credits / Cost:</span> {String(payload.creditEstimate.summary)}
+                          </p>
+                        )}
+                        {job.prompt && (
+                          <div className="space-y-1">
+                            <h3 className="text-[11px] font-semibold uppercase tracking-wider text-slate-500">Raw prompt</h3>
+                            <pre className="max-h-48 overflow-auto rounded-lg bg-black/30 p-2 text-[11px] font-mono text-slate-300 whitespace-pre-wrap break-words">
+                              {job.prompt}
+                            </pre>
+                          </div>
+                        )}
+                        <div className="space-y-1">
+                          <h3 className="text-[11px] font-semibold uppercase tracking-wider text-slate-500">Payload JSON</h3>
+                          <pre className="max-h-64 overflow-auto rounded-lg bg-black/30 p-2 text-[11px] font-mono text-slate-400 whitespace-pre-wrap break-all">
+                            {JSON.stringify(payload, null, 2)}
+                          </pre>
+                        </div>
+                      </div>
+                    </div>
 
                     {/* Inline Revision Form */}
                     {revisingJobId === job.id && (
@@ -2196,7 +2408,7 @@ export default function AICeoWorkspace({
                           {emailMode
                             ? caps.gmailSendReady
                               ? 'Approving triggers immediate Gmail send.'
-                              : 'Requires Gmail send OAuth (see Connections tab).'
+                              : 'Requires Gmail send OAuth (see More → Settings & Connections).'
                             : slackMode
                             ? 'Nothing is sent until you tap Approve.'
                             : isCodeChange
@@ -2490,12 +2702,25 @@ export default function AICeoWorkspace({
           </div>
         </div>
 
-        {/* TAB 2: VENTURES */}
+        {/* TAB 3: MORE — collapsible Projects / Ventures, Recent History, Settings & Connections */}
         <div
           role="tabpanel"
-          aria-labelledby="aiceo-tab-ventures"
-          hidden={activeSubTab !== 'ventures'}
+          aria-labelledby="aiceo-tab-more"
+          hidden={activeSubTab !== 'more'}
         >
+          <div className="p-4 md:p-5 space-y-3">
+            <MoreSection
+              id="ventures"
+              title="Projects & Ventures"
+              icon={<Rocket className="h-4 w-4 text-indigo-400" aria-hidden="true" />}
+              badge={
+                <span className="px-1.5 py-0.5 rounded-full text-[10px] font-bold bg-white/[0.08] text-slate-300">
+                  {ventures.length}
+                </span>
+              }
+              open={openMoreSections.ventures}
+              onToggle={() => toggleMoreSection('ventures')}
+            >
           <div className="p-4 md:p-5 space-y-5">
             {/* Launch New Venture Form */}
             <form
@@ -3010,14 +3235,22 @@ export default function AICeoWorkspace({
               )}
             </div>
           </div>
-        </div>
+            </MoreSection>
 
-        {/* TAB 3: ACTIVITY & QUEUE */}
-        <div
-          role="tabpanel"
-          aria-labelledby="aiceo-tab-activity"
-          hidden={activeSubTab !== 'activity'}
-        >
+            <MoreSection
+              id="history"
+              title="Recent History"
+              icon={<Clock className="h-4 w-4 text-sky-400" aria-hidden="true" />}
+              badge={
+                activeQueueCount > 0 ? (
+                  <span className="px-1.5 py-0.5 rounded-full text-[10px] font-bold bg-sky-500/20 text-sky-300">
+                    {activeQueueCount} running
+                  </span>
+                ) : undefined
+              }
+              open={openMoreSections.history}
+              onToggle={() => toggleMoreSection('history')}
+            >
           <div className="p-4 md:p-5 space-y-3">
             <div className="flex items-center justify-between gap-2 flex-wrap">
               <h2 className="text-xs font-bold uppercase tracking-wider text-slate-400">
@@ -3203,15 +3436,50 @@ export default function AICeoWorkspace({
               </div>
             )}
           </div>
-        </div>
+            </MoreSection>
 
-        {/* TAB 4: CONNECTIONS (GMAIL, LEADOCEAN, RERUN) */}
-        <div
-          role="tabpanel"
-          aria-labelledby="aiceo-tab-connections"
-          hidden={activeSubTab !== 'connections'}
-        >
+            <MoreSection
+              id="settings"
+              title="Settings & Connections"
+              icon={<Webhook className="h-4 w-4 text-violet-400" aria-hidden="true" />}
+              open={openMoreSections.settings}
+              onToggle={() => toggleMoreSection('settings')}
+            >
           <div className="p-4 md:p-5 space-y-5">
+            {/* Important To-Do SMS Nudges toggle (mac-daemon/todo-nudger.js) */}
+            <section className="rounded-2xl bg-[#151820] border border-white/[0.08] p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="min-w-0">
+                <h3 id="sms-nudges-label" className="text-sm font-bold text-white flex items-center gap-2">
+                  <Smartphone className="h-4 w-4 text-emerald-400" aria-hidden="true" />
+                  <span>Important To-Do SMS Nudges</span>
+                </h3>
+                <p id="sms-nudges-desc" className="text-xs text-slate-400 mt-0.5">
+                  A calm text with your top 1–3 urgent to-dos (high priority, due today, or overdue) every 30 min, 8:30 AM–8:00 PM ET.
+                  Max one nudge per task per day and at least 2 hours between texts.
+                </p>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={smsNudgesEnabled}
+                aria-labelledby="sms-nudges-label"
+                aria-describedby="sms-nudges-desc"
+                disabled={isSavingSmsToggle}
+                onClick={handleToggleSmsNudges}
+                className={`relative shrink-0 inline-flex h-7 w-12 items-center rounded-full transition-colors disabled:opacity-50 ${
+                  smsNudgesEnabled ? 'bg-emerald-500' : 'bg-white/[0.15]'
+                }`}
+              >
+                <span className="sr-only">{smsNudgesEnabled ? 'On' : 'Off'}</span>
+                <span
+                  aria-hidden="true"
+                  className={`inline-block h-5 w-5 transform rounded-full bg-white shadow transition-transform ${
+                    smsNudgesEnabled ? 'translate-x-6' : 'translate-x-1'
+                  }`}
+                />
+              </button>
+            </section>
+
             {/* Gmail & LeadOcean Status Cards */}
             <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
               <section className="rounded-2xl bg-[#151820] border border-white/[0.08] p-4 space-y-2.5">
@@ -3623,6 +3891,8 @@ export default function AICeoWorkspace({
                 )}
               </form>
             </div>
+          </div>
+            </MoreSection>
           </div>
         </div>
       </div>

@@ -11,6 +11,7 @@ const DEFAULT_SETTINGS = {
   auto_send_on_approve: true,
   daemon_heartbeat_at: null,
   daemon_capabilities: {},
+  sms_nudges_enabled: true,
 };
 
 export async function GET() {
@@ -59,6 +60,9 @@ export async function PATCH(req: NextRequest) {
     if (body.auto_send_on_approve !== undefined || body.autoSendOnApprove !== undefined) {
       payload.auto_send_on_approve = Boolean(body.auto_send_on_approve ?? body.autoSendOnApprove);
     }
+    if (body.sms_nudges_enabled !== undefined || body.smsNudgesEnabled !== undefined) {
+      payload.sms_nudges_enabled = Boolean(body.sms_nudges_enabled ?? body.smsNudgesEnabled);
+    }
 
     const res = await supabaseFetch('/agent_settings?on_conflict=id', {
       method: 'POST',
@@ -70,10 +74,13 @@ export async function PATCH(req: NextRequest) {
 
     if (!res || !res.ok) {
       const errText = res ? await res.text() : 'Supabase unreachable';
+      const missingColumn = /sms_nudges_enabled/.test(errText);
       return NextResponse.json(
         {
-          error: errText,
-          needsMigration: res ? isMissingRelationResponse(res.status, errText) : false,
+          error: missingColumn
+            ? 'Run once in Supabase SQL Editor: alter table public.agent_settings add column if not exists sms_nudges_enabled boolean not null default true;'
+            : errText,
+          needsMigration: res ? isMissingRelationResponse(res.status, errText) || missingColumn : false,
         },
         { status: res?.status || 502 }
       );

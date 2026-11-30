@@ -138,6 +138,67 @@ async function spawnAntigravityQaReview(job, repoLabel, diffStat, summary) {
     return { ok: res.ok, output: res.stdout.slice(0, 2000), error: res.ok ? null : (res.stderr || res.error || '').slice(0, 500) };
 }
 
+// ---------------------------------------------------------------------------
+// Credit / cost estimates for AI Builder jobs (shown on the Needs You card
+// before Justin taps Approve). Heuristic only — based on spec complexity,
+// target repo, how many files are (or will likely be) touched, and the runner.
+// ---------------------------------------------------------------------------
+const REPO_SIZE_WEIGHT = { todo: 1.2, turn90: 1.4, synapse: 1.2, liturgy: 1.0, resource: 1.0 };
+const COMPLEX_HINTS = /\b(refactor|redesign|rewrite|migrat\w*|architect\w*|overhaul|schema|database|auth|integrat\w*|pipeline|across|every|end[- ]to[- ]end)\b/gi;
+
+function fmtTokens(n) {
+    return n >= 1000 ? `${Math.round(n / 1000)}k` : String(Math.round(n));
+}
+
+function fmtUsd(n) {
+    return `$${n.toFixed(2)}`;
+}
+
+/**
+ * Estimate token / dollar cost for a code_change job.
+ * @param {object} job agent_jobs row (title, prompt, output_payload)
+ * @param {{ changedFiles?: string[] }} [opts] actual files touched (post-run refinement)
+ * @returns {{ tier: 'Low'|'Medium'|'High', estimatedTokens: string, estimatedCostUsd: string, runner: 'Claude Code'|'Gemini', summary: string }}
+ */
+function estimateCodeChangeCredits(job, opts = {}) {
+    const payload = (job && job.output_payload) || {};
+    const spec = String(payload.verbatimSpec || (job && job.prompt) || (job && job.title) || '');
+    const words = spec.split(/\s+/).filter(Boolean).length;
+    const complexHits = (spec.match(COMPLEX_HINTS) || []).length;
+    const repoKey = REPO_MAP[payload.targetRepo] ? payload.targetRepo : 'todo';
+    const mode = payload.executionMode === 'claude_direct' ? 'claude_direct' : 'antigravity_claude';
+    const runner = payload.runner === 'Gemini' ? 'Gemini' : 'Claude Code';
+
+    const knownFiles = Array.isArray(opts.changedFiles) ? opts.changedFiles.length : null;
+    const fileMentions = (spec.match(/[\w./-]+\.(js|ts|tsx|jsx|sql|md|json|css|swift|py)\b/g) || []).length;
+    const fileCount = knownFiles !== null
+        ? knownFiles
+        : Math.max(1, Math.min(12, fileMentions || Math.ceil(words / 60) + complexHits));
+
+    // Score drives the tier: spec length + complexity keywords + files + repo size + orchestration overhead.
+    let score = words / 40 + complexHits * 1.5 + fileCount * 0.8;
+    score *= REPO_SIZE_WEIGHT[repoKey] || 1;
+    if (mode === 'antigravity_claude') score += 1;
+    const tier = score < 3 ? 'Low' : score < 7 ? 'Medium' : 'High';
+
+    const TOKEN_RANGES = { Low: [15000, 40000], Medium: [40000, 120000], High: [120000, 350000] };
+    // Blended $/1M tokens (mostly cached input + some output). Gemini flash is far cheaper.
+    const usdPerM = runner === 'Gemini' ? 0.6 : 6;
+    const [lo, hi] = TOKEN_RANGES[tier];
+    const framingUsd = mode === 'antigravity_claude' && runner === 'Claude Code' ? 0.01 : 0;
+    const costLo = (lo / 1e6) * usdPerM + framingUsd;
+    const costHi = (hi / 1e6) * usdPerM + framingUsd;
+
+    const estimatedTokens = `~${fmtTokens(lo)}–${fmtTokens(hi)} tokens`;
+    const estimatedCostUsd = `~${fmtUsd(costLo)}–${fmtUsd(costHi)}`;
+    const fileLabel = knownFiles !== null
+        ? `${fileCount} file${fileCount === 1 ? '' : 's'} changed`
+        : `~${fileCount} file${fileCount === 1 ? '' : 's'} likely`;
+    const summary = `${tier} · ${estimatedTokens} · ${estimatedCostUsd} via ${runner}${mode === 'antigravity_claude' ? ' (+ Antigravity framing)' : ''} · ${fileLabel} in ${REPO_LABELS[repoKey]}`;
+
+    return { tier, estimatedTokens, estimatedCostUsd, runner, summary };
+}
+
 /**
  * Run a queued `code_change` job with headless Claude Code. Returns { output_markdown, output_payload }
  * so the job lands in "Needs You" (needs_approval). No commits happen here.
@@ -197,8 +258,10 @@ async function runCodeChangeJob(job) {
     }
 
     const timedOut = claudeRes.killed;
+    const creditEstimate = estimateCodeChangeCredits(job, { changedFiles });
     const output_markdown = [
         `### AI Builder — ${label}`,
+        `**Est. Credits / Cost:** ${creditEstimate.summary}`,
         `**Mode:** ${executionMode === 'claude_direct' ? 'Direct Claude Code' : 'Antigravity → Claude Code'} · **Repo:** \`${dir}\``,
         timedOut ? '\n> Claude Code hit the 8-minute timeout; review partial changes carefully.' : '',
         !claudeRes.ok && !timedOut ? `\n> Claude Code exited with an error: ${(claudeRes.error || '').slice(0, 300)}` : '',
@@ -228,6 +291,7 @@ async function runCodeChangeJob(job) {
             claudeTimedOut: timedOut,
             antigravityQa,
             pushOnApprove: payload.pushOnApprove === true,
+            creditEstimate,
         },
     };
 }
@@ -267,4 +331,5 @@ module.exports = {
     isAntigravityApiReady,
     runCodeChangeJob,
     approveCodeChangeJob,
+    estimateCodeChangeCredits,
 };

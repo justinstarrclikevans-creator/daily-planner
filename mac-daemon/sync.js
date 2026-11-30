@@ -12,6 +12,7 @@ const crypto = require('crypto');
 const { getRecentLetterlyNotes } = require('./letterly');
 const { processLetterlyNotes, getProcessedIds } = require('./letterly-router');
 const { todayEastern } = require('./vault-notes');
+const { runTodoNudge } = require('./todo-nudger');
 
 const STATE_FILE = path.join(__dirname, 'state.json');
 
@@ -47,6 +48,10 @@ function saveState(state) {
             if (ids.size > 0) state.processedLetterlyNoteIds = Array.from(ids).slice(-2000);
             if ((onDisk.lastLetterlySync || 0) > (state.lastLetterlySync || 0)) {
                 state.lastLetterlySync = onDisk.lastLetterlySync;
+            }
+            // todo-nudger.js owns `todoNudges`; never let a stale in-memory copy roll back its anti-spam log.
+            if (onDisk.todoNudges && ((onDisk.todoNudges.lastSentAt || 0) >= ((state.todoNudges || {}).lastSentAt || 0))) {
+                state.todoNudges = onDisk.todoNudges;
             }
         }
     } catch (e) {}
@@ -630,11 +635,16 @@ cron.schedule('15 12 * * 2', () => queueL10Brief('program'), { timezone: 'Americ
 // Leadership L10 Brief — Wednesdays 11:00 AM Eastern (1 hr before 12:00–13:30 Leadership L10)
 cron.schedule('0 11 * * 3', () => queueL10Brief('leadership'), { timezone: 'America/New_York' });
 
+// Important To-Do SMS nudges — every 30 min, 8:30 AM–8:00 PM Eastern (window enforced in todo-nudger.js;
+// toggle via agent_settings.sms_nudges_enabled; max 1 nudge/task/day + 2h minimum gap between texts)
+cron.schedule('*/30 8-20 * * *', () => runTodoNudge(), { timezone: 'America/New_York' });
+
 console.log("Sync daemon started (v2 1-Minute Live Reminder Sync + Hourly Slack/Email AI Extraction).");
 console.log("- Syncing active Apple Reminders and web completions every 1 minute");
 console.log("- Checking Emails and Slack & Huddle Summaries once an hour");
 console.log("- Routing Letterly voice notes (verbatim 5-lane router) every 15 minutes");
 console.log("- Training Brief weekdays 7:30 ET · Program L10 brief Tue 12:15 ET · Leadership L10 brief Wed 11:00 ET");
+console.log("- Important To-Do SMS nudges every 30 min, 8:30 AM–8:00 PM ET (toggle in AI CEO → More → Settings)");
 
 try {
     const { startAgentWorker } = require('./agent-worker');

@@ -333,6 +333,17 @@ export type AgentJobType =
   | 'knowledge_promote';
 
 export type CodeChangeRepo = 'todo' | 'turn90' | 'synapse' | 'liturgy' | 'resource';
+
+/** output_payload.creditEstimate on code_change / build jobs (mac-daemon/code-runner.js). */
+export type CreditEstimate = {
+  tier: 'Low' | 'Medium' | 'High';
+  /** e.g. "~25k–50k tokens" */
+  estimatedTokens: string;
+  /** e.g. "~$0.15–$0.35" */
+  estimatedCostUsd: string;
+  runner: 'Claude Code' | 'Gemini';
+  summary: string;
+};
 export type CodeChangeExecutionMode = 'antigravity_claude' | 'claude_direct';
 
 export type SlackMessagePayload = {
@@ -462,6 +473,8 @@ export type AgentSettings = {
   rerun_coworkers: RerunCoworkerConfig[];
   default_from_email: string;
   auto_send_on_approve: boolean;
+  /** Important To-Do SMS/iMessage nudges from mac-daemon/todo-nudger.js (default true). */
+  sms_nudges_enabled?: boolean;
   daemon_heartbeat_at?: string | null;
   daemon_capabilities?: DaemonCapabilities;
   updated_at?: string;

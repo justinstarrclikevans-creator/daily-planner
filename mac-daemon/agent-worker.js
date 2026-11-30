@@ -12,7 +12,7 @@ const { resolveSlackRecipient, sendSlackMessageToRecipient } = require('./slack'
 const { generateDailyTrainingBrief } = require('./training-brief');
 const { generateL10Brief, buildL10HitlItems, L10_SCOPES } = require('./l10-brief');
 const { handleKnowledgePromoteDraft, executeKnowledgePromote, fixSttSpellings } = require('./knowledge-promote');
-const { runCodeChangeJob, approveCodeChangeJob } = require('./code-runner');
+const { runCodeChangeJob, approveCodeChangeJob, estimateCodeChangeCredits } = require('./code-runner');
 const { execFileSync } = require('child_process');
 const { todayEastern, TRAINER_DAILY_BRIEFS_DIR } = require('./vault-notes');
 
@@ -219,6 +219,73 @@ function buildFeedbackSection(job) {
   return `\n\nREVISION FEEDBACK FROM HUMAN FOUNDER (HIGHEST PRIORITY — APPLY THESE CHANGES):\n${job.revision_feedback.trim()}\n`;
 }
 
+// ---------------------------------------------------------------------------
+// 843FC policy: NEVER generate, queue, or suggest cold outreach emails for 843FC.
+// Warm / requested sample messages (Slack DMs, follow-up replies, partner check-ins)
+// are still drafted as needs_approval cards for 1-click approval.
+// ---------------------------------------------------------------------------
+const FC843_PATTERN = /\b843\s*-?\s*fc\b/i;
+const FC843_SKIP_NOTE = '843FC cold emails disabled';
+const COLD_EMAIL_JOB_TYPES = new Set(['lead_search', 'email_outreach']);
+
+function mentions843fc(...values) {
+  return values.some((v) => {
+    if (!v) return false;
+    const text = typeof v === 'string' ? v : JSON.stringify(v);
+    return FC843_PATTERN.test(text);
+  });
+}
+
+function is843fcJob(job, venture, project = null) {
+  const payload = job?.output_payload || {};
+  return mentions843fc(
+    job?.title,
+    job?.prompt,
+    payload.ventureName,
+    payload.company,
+    payload.folder,
+    venture?.name,
+    venture?.slug,
+    venture?.idea_prompt,
+    venture?.target_audience,
+    project?.name
+  );
+}
+
+/** Warm = explicitly requested reply / follow-up / partner check-in (not prospecting a stranger). */
+function isWarmOutreach(job) {
+  const payload = job?.output_payload || {};
+  return payload.isWarm === true || payload.outreachKind === 'warm' || payload.outreachKind === 'follow_up';
+}
+
+/**
+ * True when this job would generate, queue or send a COLD outreach email for 843FC.
+ * lead_search (prospecting → cold drafts) and non-warm email_outreach are blocked.
+ */
+function is843fcColdEmailBlocked(job, venture, project = null) {
+  if (!job || !COLD_EMAIL_JOB_TYPES.has(job.job_type)) return false;
+  if (job.job_type === 'email_outreach' && isWarmOutreach(job)) return false;
+  return is843fcJob(job, venture, project);
+}
+
+function build843fcPolicySection() {
+  return '\n\nHARD POLICY: NEVER generate, queue, or suggest cold outreach emails (prospecting strangers, lead lists → emails) for 843FC (also written "843 FC" / "843fc"). For 843FC, only propose warm, requested messages — Slack DMs, follow-up replies, partner check-ins — which Justin approves with 1 click.\n';
+}
+
+async function markJobSkippedByPolicy(job, extra = {}) {
+  const nowIso = new Date().toISOString();
+  console.log(`[Agent Worker] Policy skip (${FC843_SKIP_NOTE}): "${job.title}"`);
+  await supabase
+    .from('agent_jobs')
+    .update({
+      status: 'rejected',
+      execution_error: '',
+      execution_result: { action: 'skipped_by_policy', skippedPolicy: FC843_SKIP_NOTE, ...extra },
+      updated_at: nowIso,
+    })
+    .eq('id', job.id);
+}
+
 async function handlePlanVenture(job, venture) {
   const ventureName = venture?.name || job.title || 'New Venture';
   const ideaPrompt = venture?.idea_prompt || job.prompt || job.title;
@@ -231,7 +298,7 @@ Venture Name: ${ventureName}
 Idea / Goal: ${ideaPrompt}
 Target Audience Hint: ${targetAudience || 'Not specified — infer the highest-leverage ICP'}
 LeadOcean ICP Query Hint: ${icpQuery || 'Not specified'}
-${buildFeedbackSection(job)}
+${buildFeedbackSection(job)}${build843fcPolicySection()}
 
 Return ONLY valid JSON matching this exact structure (no prose outside JSON):
 {
@@ -313,6 +380,11 @@ Provide 3-5 realistic humanTasks and 2-3 recommendedAgentJobs.`;
         },
       ];
 
+  const blocks843fcCold = is843fcJob(job, venture);
+  const filteredAgentJobs = blocks843fcCold
+    ? recommendedAgentJobs.filter((j) => !COLD_EMAIL_JOB_TYPES.has(j.jobType))
+    : recommendedAgentJobs;
+
   if (venture?.id) {
     await supabase
       .from('agent_ventures')
@@ -330,9 +402,12 @@ Provide 3-5 realistic humanTasks and 2-3 recommendedAgentJobs.`;
     output_markdown: strategyMarkdown,
     output_payload: {
       humanTasks,
-      recommendedAgentJobs,
+      recommendedAgentJobs: filteredAgentJobs,
       icpQuery: resolvedIcp,
       targetAudience: resolvedAudience,
+      ...(blocks843fcCold && filteredAgentJobs.length !== recommendedAgentJobs.length
+        ? { skippedPolicy: FC843_SKIP_NOTE }
+        : {}),
     },
   };
 }
@@ -494,8 +569,9 @@ async function handleEmailOutreach(job, venture) {
   const title = String(existing.title || '').trim();
   const linkedinUrl = String(existing.linkedinUrl || '').trim();
 
+  const warm = isWarmOutreach(job);
   const prompt = `You are a top-performing B2B Outreach Copywriter writing on behalf of Justin Evans.
-Write a crisp, human, high-reply-rate cold outreach email (under 135 words, plain text, no hype, no exclamation points).
+Write a crisp, human, high-reply-rate ${warm ? 'warm follow-up / check-in email to someone Justin already knows or who asked to hear from him' : 'cold outreach email'} (under 135 words, plain text, no hype, no exclamation points).${build843fcPolicySection()}
 
 Venture Context: ${venture ? `${venture.name} — ${venture.idea_prompt}` : 'Personal/Business Outreach'}
 Recipient Name: ${toName || 'Unknown'}
@@ -543,7 +619,7 @@ Venture: ${venture ? `${venture.name} — ${venture.idea_prompt}` : 'General'}
 Target Audience: ${venture?.target_audience || 'General professionals'}
 Assignment: ${job.title}
 Instructions: ${job.prompt || job.title}
-${buildFeedbackSection(job)}
+${buildFeedbackSection(job)}${build843fcPolicySection()}
 
 Write a ready-to-publish Markdown draft (include suggested headline, hook/meta description if relevant, clear sections, and a concise CTA). Avoid generic AI fluff.`;
 
@@ -572,7 +648,7 @@ Task Notes/Context: ${taskDesc}
 ${projectContext}
 ${venture ? `Venture Context: ${venture.name} — ${venture.idea_prompt}` : ''}
 Additional Instructions: ${job.prompt || ''}
-${buildFeedbackSection(job)}
+${buildFeedbackSection(job)}${build843fcPolicySection()}
 
 Decide if this task is primarily sending an email ("isEmail": true) or producing a research/plan/draft deliverable ("isEmail": false).
 Return ONLY valid JSON:
@@ -1089,10 +1165,28 @@ async function processQueuedJob(job) {
     const currentJob = claimed[0];
     console.log(`[Agent Worker] Running ${currentJob.agent_role}/${currentJob.job_type}: "${currentJob.title}"`);
 
-    const [venture, settings] = await Promise.all([
+    const [venture, settings, project] = await Promise.all([
       getVentureById(currentJob.venture_id),
       getAgentSettings(),
+      getProjectById(currentJob.project_id),
     ]);
+
+    // 843FC: never generate cold outreach emails. Lead searches still run (research only),
+    // but nothing is pre-selected and approval will not queue cold email drafts.
+    if (currentJob.job_type === 'email_outreach' && is843fcColdEmailBlocked(currentJob, venture, project)) {
+      await markJobSkippedByPolicy(currentJob, { to: currentJob.output_payload?.to || '' });
+      return;
+    }
+
+    // AI Builder: attach a pre-run credit estimate so the card shows cost while Claude Code runs.
+    if (currentJob.job_type === 'code_change' && !currentJob.output_payload?.creditEstimate) {
+      const creditEstimate = estimateCodeChangeCredits(currentJob);
+      currentJob.output_payload = { ...(currentJob.output_payload || {}), creditEstimate };
+      await supabase
+        .from('agent_jobs')
+        .update({ output_payload: currentJob.output_payload, updated_at: new Date().toISOString() })
+        .eq('id', currentJob.id);
+    }
 
     let result;
     switch (currentJob.job_type) {
@@ -1104,6 +1198,11 @@ async function processQueuedJob(job) {
         break;
       case 'lead_search':
         result = await handleLeadSearch(currentJob, venture);
+        if (is843fcColdEmailBlocked(currentJob, venture, project)) {
+          const leads = (result.output_payload?.leads || []).map((l) => ({ ...l, selected: false }));
+          result.output_payload = { ...result.output_payload, leads, skippedPolicy: FC843_SKIP_NOTE };
+          result.output_markdown = `> **Policy:** ${FC843_SKIP_NOTE}. Approving saves this list to Notes only — no cold emails will be drafted. Warm check-ins can be staged as 1-tap Slack/email cards.\n\n${result.output_markdown}`;
+        }
         break;
       case 'email_outreach':
         result = await handleEmailOutreach(currentJob, venture);
@@ -1138,6 +1237,12 @@ async function processQueuedJob(job) {
         break;
       case 'code_change':
         result = await runCodeChangeJob(currentJob);
+        if (!result.output_payload?.creditEstimate) {
+          result.output_payload = {
+            ...(result.output_payload || {}),
+            creditEstimate: estimateCodeChangeCredits({ ...currentJob, output_payload: result.output_payload }),
+          };
+        }
         break;
       default:
         result = await handleMarketResearch(currentJob, venture);
@@ -1353,6 +1458,12 @@ async function executeApprovedJob(job) {
       return;
     }
 
+    // 1a. 843FC policy: never send cold outreach emails, even if a legacy draft was approved.
+    if (currentJob.job_type === 'email_outreach' && is843fcColdEmailBlocked(currentJob, venture, project)) {
+      await markJobSkippedByPolicy(currentJob, { to: payload.to || '' });
+      return;
+    }
+
     // 1. Auto-send email immediately upon approval
     if (
       currentJob.job_type === 'email_outreach' ||
@@ -1420,9 +1531,14 @@ async function executeApprovedJob(job) {
       const humanTasks = Array.isArray(payload.humanTasks)
         ? payload.humanTasks.filter((t) => t && t.title && t.selected !== false)
         : [];
-      const nextJobs = Array.isArray(payload.recommendedAgentJobs)
+      const selectedJobs = Array.isArray(payload.recommendedAgentJobs)
         ? payload.recommendedAgentJobs.filter((j) => j && j.title && j.selected !== false)
         : [];
+      const venture843fc = is843fcJob(currentJob, venture, project);
+      const nextJobs = venture843fc
+        ? selectedJobs.filter((j) => !COLD_EMAIL_JOB_TYPES.has(j.jobType))
+        : selectedJobs;
+      const planSkippedPolicy = nextJobs.length !== selectedJobs.length ? FC843_SKIP_NOTE : null;
 
       let createdTaskCount = 0;
       if (humanTasks.length > 0) {
@@ -1455,6 +1571,13 @@ async function executeApprovedJob(job) {
           title: j.title,
           prompt: j.prompt || venture?.idea_prompt || '',
           status: 'queued',
+          ...(j.jobType === 'code_change'
+            ? {
+                output_payload: {
+                  creditEstimate: estimateCodeChangeCredits({ title: j.title, prompt: j.prompt, output_payload: {} }),
+                },
+              }
+            : {}),
           created_at: nowIso,
           updated_at: nowIso,
         }));
@@ -1482,6 +1605,7 @@ async function executeApprovedJob(job) {
             queuedJobCount,
             noteId: savedNote?.id || null,
             rerunDispatches,
+            ...(planSkippedPolicy ? { skippedPolicy: planSkippedPolicy } : {}),
           },
           updated_at: nowIso,
         })
@@ -1492,9 +1616,12 @@ async function executeApprovedJob(job) {
     // 3. Lead Search: save lead table note + queue personalized email_outreach drafts for selected leads with email
     if (currentJob.job_type === 'lead_search') {
       const leads = Array.isArray(payload.leads) ? payload.leads : [];
-      const selectedWithEmail = leads
-        .filter((l) => l && l.selected !== false && l.email && String(l.email).includes('@'))
-        .slice(0, 5);
+      const leadSkippedPolicy = is843fcColdEmailBlocked(currentJob, venture, project) ? FC843_SKIP_NOTE : null;
+      const selectedWithEmail = leadSkippedPolicy
+        ? []
+        : leads
+            .filter((l) => l && l.selected !== false && l.email && String(l.email).includes('@'))
+            .slice(0, 5);
 
       const savedNote = await saveDeliverableNote({
         title: `${venture?.name || 'Prospecting'} — Leads (${payload.query || ''})`,
@@ -1540,6 +1667,7 @@ async function executeApprovedJob(job) {
             noteId: savedNote?.id || null,
             outreachJobsQueued: draftedCount,
             rerunDispatches,
+            ...(leadSkippedPolicy ? { skippedPolicy: leadSkippedPolicy } : {}),
           },
           updated_at: nowIso,
         })
@@ -1786,4 +1914,6 @@ module.exports = {
   startAgentWorker,
   drainAgentJobs,
   updateDaemonHeartbeat,
+  getAgentSettings,
+  is843fcColdEmailBlocked,
 };

@@ -260,8 +260,12 @@ create table if not exists public.agent_settings (
     auto_send_on_approve boolean not null default true,
     daemon_heartbeat_at timestamptz,
     daemon_capabilities jsonb not null default '{}'::jsonb,
+    sms_nudges_enabled boolean not null default true,
     updated_at timestamptz not null default now()
 );
+
+-- Important To-Do SMS nudges toggle (read by mac-daemon/todo-nudger.js)
+alter table public.agent_settings add column if not exists sms_nudges_enabled boolean not null default true;
 
 create index if not exists idx_agent_jobs_status on public.agent_jobs(status);
 create index if not exists idx_agent_jobs_venture_id on public.agent_jobs(venture_id);
