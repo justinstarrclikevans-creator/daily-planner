@@ -280,14 +280,6 @@
     "appleReminderId": "42F3821A-A390-49F6-8DB8-CB5EC35AFDB0"
   },
   {
-    "title": "Get a list of commands from my todo project.",
-    "notes": "",
-    "listName": "General",
-    "priority": "none",
-    "dueDate": null,
-    "appleReminderId": "BFB995EA-1822-4D91-9A4D-D49B13F9C725"
-  },
-  {
     "title": "Send me texts to nudge me or remind me of important todos",
     "notes": "",
     "listName": "General",
