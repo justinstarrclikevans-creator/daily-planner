@@ -15,6 +15,16 @@ const { detectRecurringIssues, prependRecurringIssuesSection } = require('./brie
 const SQLITE_DB_PATH = '/Users/justinevans/Desktop/Turn90/docs/lscmi/audio-interview-app/data/app_database.sqlite';
 const DROPBOX_FEEDBACK_DIR = '/Users/justinevans/Library/CloudStorage/Dropbox/Classroom Feedback';
 const CASE_FEEDBACK_CACHE = '/Users/justinevans/Desktop/Turn90/pipelines/supervision-report/case_feedback_cache.json';
+const ACTIVE_BRIEFCASE_REPORT_PATH = '/Users/justinevans/Desktop/Turn90/pipelines/supervision-report/reports/Active_Briefcase_Report_Latest.md';
+
+function readBriefcasePacingFlags() {
+    try {
+        if (!fs.existsSync(ACTIVE_BRIEFCASE_REPORT_PATH)) return '';
+        return fs.readFileSync(ACTIVE_BRIEFCASE_REPORT_PATH, 'utf8').slice(0, 6000);
+    } catch {
+        return '';
+    }
+}
 const TRAINING_FOLDER = 'Training (Turn90 & SYNAPSE)';
 
 const MAX_FIELD_CHARS = 2500;
@@ -41,7 +51,7 @@ function sqliteJson(sql) {
 }
 
 // Canonical Turn90 classroom centers (Reentry Navigation has no classroom evaluations).
-const CLASSROOM_CENTERS = ['Charleston', 'Columbia', 'Spartanburg', 'Prison Program'];
+const CLASSROOM_CENTERS = ['Charleston', 'Columbia', 'Spartanburg'];
 const CENTER_ALIASES = {
     Charleston: ['charleston', 'chs', 'chas'],
     Columbia: ['columbia', 'col', 'cola'],
@@ -421,6 +431,9 @@ ${JSON.stringify(caseMgmt.rows)}
 
 CASE FEEDBACK CACHE (Apricot/Briefcase notes, newest ${caseCache.length}):
 ${JSON.stringify(caseCache)}
+
+ACTIVE BRIEFCASE PACING REPORT (explicitly flag active First Shift participants NOT on pace to finish Briefcase by Week 4, AND active First Shift participants in Week 5+ who have 100% completed Briefcase):
+${readBriefcasePacingFlags() || '(not available)'}
 `;
     }
     return `You are the Turn90 & SYNAPSE training lead writing Justin Evans's Daily Classroom & Case Management Training Brief for ${dateStr}.
@@ -451,6 +464,9 @@ ${JSON.stringify(dropbox)}
 
 CASE FEEDBACK CACHE (Apricot/Briefcase notes, newest ${caseCache.length}):
 ${JSON.stringify(caseCache)}
+
+ACTIVE BRIEFCASE PACING REPORT (explicitly flag active First Shift participants NOT on pace to finish Briefcase by Week 4, AND active First Shift participants in Week 5+ who have 100% completed Briefcase):
+${readBriefcasePacingFlags() || '(not available)'}
 `;
 }
 

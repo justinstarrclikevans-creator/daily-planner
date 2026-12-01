@@ -148,7 +148,7 @@ async function queueScheduledJob({ jobType, title, prompt, outputPayload = {}, d
     }
 }
 
-const CLASSROOM_BRIEF_CENTERS = ['Charleston', 'Columbia', 'Spartanburg', 'Prison Program'];
+const CLASSROOM_BRIEF_CENTERS = ['Charleston', 'Columbia', 'Spartanburg'];
 
 /** Daily HITL briefs: one classroom brief per center + one case management brief (all needs_approval drafts). */
 async function queueDailyTrainingBrief() {

@@ -231,27 +231,21 @@ async function executeKnowledgePromote(job) {
 
     const commit = commitKnowledgeFile({ repoRoot: target.repoRoot, targetPath, slug: slug || path.basename(targetPath, '.md') });
 
-    let noteUpdated = false;
+    let noteDeleted = false;
+    let noteTitle = payload.noteTitle || null;
     if (supabase && noteId) {
         const note = await fetchNote(noteId).catch(() => null);
-        if (note) {
-            const footer = `\n\n---\nPromoted to: ${targetPath}`;
-            const content = String(note.content || '').includes(`Promoted to: ${targetPath}`)
-                ? note.content
-                : `${String(note.content || '').replace(/\s+$/, '')}${footer}`;
-            const { error } = await supabase
-                .from('notes')
-                .update({ folder: PROMOTED_FOLDER, content, updated_at: new Date().toISOString() })
-                .eq('id', noteId);
-            noteUpdated = !error;
-        }
+        if (note?.title) noteTitle = note.title;
+        const { error } = await supabase.from('notes').delete().eq('id', noteId);
+        noteDeleted = !error;
     }
 
     return {
         action: 'knowledge_promoted',
         targetPath,
         noteId: noteId || null,
-        noteUpdated,
+        noteTitle,
+        noteDeleted,
         commit,
     };
 }

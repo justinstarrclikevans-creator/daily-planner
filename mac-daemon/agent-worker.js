@@ -9,6 +9,7 @@ const { isLeadOceanConfigured, searchPeople, enrichPerson } = require('./leadoce
 const { isRerunMcpConfigured, triggerRerunWebhook, callRerunMcpTool } = require('./rerun');
 const fs = require('fs');
 const { resolveSlackRecipient, sendSlackMessageToRecipient } = require('./slack');
+const { addReminder } = require('./reminders');
 const { generateDailyTrainingBrief } = require('./training-brief');
 const { generateL10Brief, buildL10HitlItems, L10_SCOPES } = require('./l10-brief');
 const { handleKnowledgePromoteDraft, executeKnowledgePromote, fixSttSpellings } = require('./knowledge-promote');
@@ -321,12 +322,6 @@ Return ONLY valid JSON matching this exact structure (no prose outside JSON):
       "prompt": "Research top 5 competitors, pricing benchmarks, and SEO angles for ${ventureName}: ${ideaPrompt}"
     },
     {
-      "agentRole": "leads",
-      "jobType": "lead_search",
-      "title": "Prospect List (LeadOcean) for ${ventureName}",
-      "prompt": "Find 8 high-fit decision makers matching the ICP for ${ventureName}"
-    },
-    {
       "agentRole": "content",
       "jobType": "content_draft",
       "title": "Launch Landing Copy & Outreach Playbook for ${ventureName}",
@@ -335,7 +330,7 @@ Return ONLY valid JSON matching this exact structure (no prose outside JSON):
   ]
 }
 
-Provide 3-5 realistic humanTasks and 2-3 recommendedAgentJobs.`;
+Provide 3-5 realistic humanTasks and 1-2 recommendedAgentJobs. NEVER propose or queue lead_search jobs unless Justin explicitly asks to search for leads.`;
 
   const rawText = await generateTextWithGemini(prompt, { useSearch: true, temperature: 0.35 });
   const parsed = parseJsonFromGemini(rawText);
@@ -369,13 +364,6 @@ Provide 3-5 realistic humanTasks and 2-3 recommendedAgentJobs.`;
           jobType: 'market_research',
           title: `Competitor & Market Brief: ${ventureName}`,
           prompt: `Research competitors, pricing, and messaging angles for ${ventureName}: ${ideaPrompt}`,
-          selected: true,
-        },
-        {
-          agentRole: 'leads',
-          jobType: 'lead_search',
-          title: `LeadOcean Prospect Search: ${resolvedIcp}`,
-          prompt: resolvedIcp,
           selected: true,
         },
       ];
@@ -1032,6 +1020,16 @@ function guessL10Recipient(text, l10Type) {
   return people.find((p) => lower.includes(` ${p} `) || lower.includes(` #${p} `)) || '';
 }
 
+function splitAtomicTodoLines(text) {
+  const raw = String(text || '').replace(/\r\n/g, '\n').trim();
+  if (!raw) return [];
+  const parts = raw
+    .split(/\n+|(?:\s*;\s*)/)
+    .map((line) => line.replace(/^\s*(?:[-*•]+|\d+[.)])\s+/, '').replace(/!+/g, '').replace(/\s+/g, ' ').trim())
+    .filter(Boolean);
+  return Array.from(new Set(parts));
+}
+
 /** Approved l10_brief: create ToDos, stage outreach/check-in approval cards, record every decision. */
 async function processL10BriefApproval(job) {
   const payload = job.output_payload || {};
@@ -1046,38 +1044,46 @@ async function processL10BriefApproval(job) {
   const errors = [];
   const shortId = String(job.id).slice(0, 8);
 
-  // 1. ToDos → Supabase tasks (daily-planner-sync mirrors them to Apple Reminders). Idempotent via ref marker.
+  // 1. ToDos → Individual Supabase tasks + individual Apple Reminders (never one long note). Idempotent via ref marker.
   const createdTodos = [];
   for (const item of items.suggestedTodos.filter((i) => i.decision === 'add_todo')) {
-    const ref = `ref ${shortId}-${item.id}`;
-    const title = item.text.replace(/!+/g, '').replace(/\s+/g, ' ').trim().slice(0, 240);
-    const { data: existing } = await supabase
-      .from('tasks')
-      .select('id')
-      .eq('source', 'l10_brief')
-      .ilike('description', `%${ref}%`)
-      .limit(1);
-    if (Array.isArray(existing) && existing.length) {
-      createdTodos.push({ itemId: item.id, taskId: existing[0].id, title, existing: true });
-      continue;
+    const atomicTitles = splitAtomicTodoLines(item.text);
+    for (let idx = 0; idx < atomicTitles.length; idx++) {
+      const title = atomicTitles[idx].slice(0, 240);
+      const ref = atomicTitles.length === 1 ? `ref ${shortId}-${item.id}` : `ref ${shortId}-${item.id}-${idx + 1}`;
+      const { data: existing } = await supabase
+        .from('tasks')
+        .select('id')
+        .eq('source', 'l10_brief')
+        .ilike('description', `%${ref}%`)
+        .limit(1);
+      if (Array.isArray(existing) && existing.length) {
+        createdTodos.push({ itemId: item.id, taskId: existing[0].id, title, existing: true });
+        continue;
+      }
+      const nowIso = new Date().toISOString();
+      const description = `${item.note ? `${item.note}\n\n` : ''}(from ${label} brief ${briefDate} · ${ref})\n\n[⏱ 15m]`;
+      const row = {
+        id: crypto.randomUUID(),
+        title,
+        description,
+        list_name: 'Personal',
+        status: 'pending',
+        source: 'l10_brief',
+        estimated_minutes: 15,
+        in_play_queue: false,
+        subtasks: [],
+        created_at: nowIso,
+        updated_at: nowIso,
+      };
+      const { error } = await supabase.from('tasks').insert([row]);
+      if (error) {
+        errors.push(`todo "${title}": ${error.message}`);
+      } else {
+        await addReminder('General', title, description, 'none').catch(() => false);
+        createdTodos.push({ itemId: item.id, taskId: row.id, title });
+      }
     }
-    const nowIso = new Date().toISOString();
-    const row = {
-      id: crypto.randomUUID(),
-      title,
-      description: `${item.note ? `${item.note}\n\n` : ''}(from ${label} brief ${briefDate} · ${ref})\n\n[⏱ 15m]`,
-      list_name: 'Personal',
-      status: 'pending',
-      source: 'l10_brief',
-      estimated_minutes: 15,
-      in_play_queue: false,
-      subtasks: [],
-      created_at: nowIso,
-      updated_at: nowIso,
-    };
-    const { error } = await supabase.from('tasks').insert([row]);
-    if (error) errors.push(`todo "${title}": ${error.message}`);
-    else createdTodos.push({ itemId: item.id, taskId: row.id, title });
   }
 
   // 2. Outreach / check-ins → NEW needs_approval Slack cards (never sent here). Idempotent per source item.
@@ -1196,7 +1202,22 @@ async function processQueuedJob(job) {
       case 'market_research':
         result = await handleMarketResearch(currentJob, venture);
         break;
-      case 'lead_search':
+      case 'lead_search': {
+        const promptLower = String(currentJob.prompt || '').toLowerCase();
+        const explicitLeadRequest =
+          currentJob.output_payload?.explicitLeadRequest === true ||
+          /\b(lead|leads|prospect|prospects|leadocean|find\s+\d+\s+|search\s+for\s+leads)\b/i.test(promptLower);
+        if (!explicitLeadRequest || currentJob.output_payload?.fromVenturePlan === true) {
+          await supabase
+            .from('agent_jobs')
+            .update({
+              status: 'rejected',
+              execution_result: { skippedPolicy: 'Lead searches only run when explicitly requested by Justin.' },
+              updated_at: new Date().toISOString(),
+            })
+            .eq('id', currentJob.id);
+          return;
+        }
         result = await handleLeadSearch(currentJob, venture);
         if (is843fcColdEmailBlocked(currentJob, venture, project)) {
           const leads = (result.output_payload?.leads || []).map((l) => ({ ...l, selected: false }));
@@ -1204,6 +1225,7 @@ async function processQueuedJob(job) {
           result.output_markdown = `> **Policy:** ${FC843_SKIP_NOTE}. Approving saves this list to Notes only — no cold emails will be drafted. Warm check-ins can be staged as 1-tap Slack/email cards.\n\n${result.output_markdown}`;
         }
         break;
+      }
       case 'email_outreach':
         result = await handleEmailOutreach(currentJob, venture);
         break;

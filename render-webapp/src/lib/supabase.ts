@@ -401,7 +401,7 @@ export type RecurringIssue = {
 
 export type BriefScope = 'classroom_center' | 'case_management' | 'program_archive' | 'combined';
 
-export const CLASSROOM_BRIEF_CENTERS = ['Charleston', 'Columbia', 'Spartanburg', 'Prison Program'] as const;
+export const CLASSROOM_BRIEF_CENTERS = ['Charleston', 'Columbia', 'Spartanburg'] as const;
 export type ClassroomBriefCenter = (typeof CLASSROOM_BRIEF_CENTERS)[number];
 
 /** output_payload for training_brief jobs. */

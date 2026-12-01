@@ -224,6 +224,18 @@ function buildL10HitlItems(markdown, l10Type = 'program') {
     };
 }
 
+const ACTIVE_BRIEFCASE_REPORT_PATH = '/Users/justinevans/Desktop/Turn90/pipelines/supervision-report/reports/Active_Briefcase_Report_Latest.md';
+
+function readActiveBriefcaseReportSnippet() {
+    try {
+        if (!fs.existsSync(ACTIVE_BRIEFCASE_REPORT_PATH)) return '';
+        const text = fs.readFileSync(ACTIVE_BRIEFCASE_REPORT_PATH, 'utf8');
+        return text.slice(0, 8000);
+    } catch {
+        return '';
+    }
+}
+
 async function generateL10Brief(l10Type = 'program', { currentJobId = null } = {}) {
     const type = l10Type === 'leadership' ? 'leadership' : 'program';
     const cfg = L10_SCOPES[type];
@@ -236,6 +248,7 @@ async function generateL10Brief(l10Type = 'program', { currentJobId = null } = {
         getRecentSlackMessages(sevenDaysAgo).catch(() => []),
         type === 'program' ? fetchRecentTrainingHighlights().catch(() => []) : Promise.resolve([]),
     ]);
+    const briefcaseReport = type === 'program' ? readActiveBriefcaseReportSnippet() : '';
 
     const slackDigest = (slackMessages || [])
         .sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0))
@@ -271,7 +284,7 @@ ${JSON.stringify(openTasks)}
 RECENT SLACK & HUDDLE HIGHLIGHTS (last 7 days):
 ${JSON.stringify(slackDigest)}
 
-${type === 'program' ? `RECENT TRAINING / SUPERVISION HIGHLIGHTS:\n${JSON.stringify(trainingHighlights)}` : ''}
+${type === 'program' ? `RECENT TRAINING / SUPERVISION HIGHLIGHTS:\n${JSON.stringify(trainingHighlights)}\n\nACTIVE BRIEFCASE PACING REPORT (flag anyone not on pace to finish Briefcase by Week 4, AND flag active First Shift participants in Week 5+ who have 100% completed Briefcase):\n${briefcaseReport || '(not generated yet)'}` : ''}
 `;
 
     const response = await callGeminiWithRetry({
