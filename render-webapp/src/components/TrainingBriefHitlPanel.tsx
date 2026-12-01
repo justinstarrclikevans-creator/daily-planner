@@ -1,16 +1,40 @@
 'use client';
 
 import React, { useState } from 'react';
-import { Check, ChevronDown, ChevronRight, Flag, Pencil, ShieldCheck } from 'lucide-react';
-import { TrainingBriefHitlDecision, TrainingBriefHitlItem } from '@/lib/supabase';
+import {
+  AlertTriangle,
+  Check,
+  ChevronDown,
+  ChevronRight,
+  Flag,
+  Loader2,
+  MessageSquare,
+  Pencil,
+  RotateCcw,
+  Send,
+  ShieldCheck,
+} from 'lucide-react';
+import {
+  HitlQaEntry,
+  TrainingBriefHitlDecision,
+  TrainingBriefHitlItem,
+  TrainingBriefHitlListKey as HitlListKey,
+} from '@/lib/supabase';
 
-type HitlListKey = 'classroomHitlItems' | 'cmHitlItems';
+type AskQuestionFn = (
+  listKey: HitlListKey,
+  itemIdx: number,
+  question: string,
+  opts?: { fallbackOnly?: boolean; entryId?: string }
+) => Promise<void>;
 
 type Props = {
   jobId: string;
   classroomItems: TrainingBriefHitlItem[];
   cmItems: TrainingBriefHitlItem[];
   onChange: (listKey: HitlListKey, nextItems: TrainingBriefHitlItem[]) => void;
+  onAskQuestion?: AskQuestionFn;
+  daemonOnline?: boolean;
 };
 
 const DECISIONS: { value: TrainingBriefHitlDecision; label: string; icon: React.ReactNode; active: string }[] = [
@@ -34,18 +58,218 @@ const DECISIONS: { value: TrainingBriefHitlDecision; label: string; icon: React.
   },
 ];
 
+function QaEntryView({
+  qa,
+  onFallback,
+  onRetry,
+}: {
+  qa: HitlQaEntry;
+  onFallback?: () => Promise<void>;
+  onRetry?: () => Promise<void>;
+}) {
+  const [busy, setBusy] = useState(false);
+  const run = async (fn?: () => Promise<void>) => {
+    if (!fn || busy) return;
+    setBusy(true);
+    try {
+      await fn();
+    } catch {
+      // Error surfaced by the workspace status banner / entry state.
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <li className="rounded-md bg-black/25 border border-white/[0.05] p-2 space-y-1.5">
+      <div className="text-[11px] font-semibold text-slate-100 whitespace-pre-wrap">Q: {qa.question}</div>
+
+      {qa.status === 'pending' && (
+        <div className="flex flex-wrap items-center gap-2 text-[11px] text-slate-400" role="status" aria-live="polite">
+          <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
+          <span>Checking full session transcript…</span>
+          {onFallback && (
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => run(onFallback)}
+              className="min-h-[26px] px-2 py-0.5 rounded-md border border-amber-500/30 text-amber-300 hover:bg-amber-500/10 disabled:opacity-50"
+            >
+              {busy ? 'Answering…' : 'Use quick summary instead'}
+            </button>
+          )}
+        </div>
+      )}
+
+      {qa.status === 'answered' && (
+        <>
+          <span
+            className={`inline-block px-1.5 py-0.5 rounded text-[10px] font-semibold ${
+              qa.source === 'full_transcript'
+                ? 'bg-emerald-500/15 text-emerald-300'
+                : 'bg-amber-500/15 text-amber-300'
+            }`}
+          >
+            {qa.source === 'full_transcript' ? 'Full Transcript' : 'Summary Fallback'}
+          </span>
+          <div className="text-[11px] text-slate-300 whitespace-pre-wrap">{qa.answer}</div>
+        </>
+      )}
+
+      {qa.status === 'error' && (
+        <div className="flex flex-wrap items-center gap-2 text-[11px] text-rose-300" role="alert">
+          <AlertTriangle className="h-3 w-3" aria-hidden="true" />
+          <span>{qa.error || 'Could not answer this question.'}</span>
+          {onRetry && (
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => run(onRetry)}
+              className="inline-flex items-center gap-1 min-h-[26px] px-2 py-0.5 rounded-md border border-white/[0.1] text-slate-200 hover:bg-white/[0.06] disabled:opacity-50"
+            >
+              <RotateCcw className="h-3 w-3" aria-hidden="true" />
+              {busy ? 'Retrying…' : 'Retry'}
+            </button>
+          )}
+        </div>
+      )}
+    </li>
+  );
+}
+
+function HitlQaSection({
+  baseId,
+  item,
+  idx,
+  listKey,
+  onAskQuestion,
+  daemonOnline,
+}: {
+  baseId: string;
+  item: TrainingBriefHitlItem;
+  idx: number;
+  listKey: HitlListKey;
+  onAskQuestion: AskQuestionFn;
+  daemonOnline?: boolean;
+}) {
+  const thread = Array.isArray(item.qaThread) ? item.qaThread : [];
+  const [open, setOpen] = useState(thread.length > 0);
+  const [draft, setDraft] = useState('');
+  const [submitting, setSubmitting] = useState(false);
+  const [seenCount, setSeenCount] = useState(thread.length);
+  // Auto-expand when new entries arrive (e.g. a question asked from another device).
+  if (thread.length !== seenCount) {
+    setSeenCount(thread.length);
+    if (thread.length > seenCount) setOpen(true);
+  }
+  const expanded = open;
+
+  const submit = async () => {
+    const q = draft.trim();
+    if (!q || submitting) return;
+    setSubmitting(true);
+    try {
+      await onAskQuestion(listKey, idx, q);
+      setDraft('');
+    } catch {
+      // Keep the typed question so Justin can resend; the workspace shows the error banner.
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  return (
+    <div className="space-y-2">
+      <button
+        type="button"
+        aria-expanded={expanded}
+        aria-controls={`${baseId}-qa`}
+        onClick={() => setOpen((v) => !v)}
+        className="inline-flex items-center gap-1 text-[11px] text-indigo-300 hover:text-indigo-200"
+      >
+        <MessageSquare className="h-3 w-3" aria-hidden="true" />
+        <span>Ask a question</span>
+        {thread.length > 0 && (
+          <span className="ml-0.5 px-1.5 rounded-full bg-indigo-500/20 text-indigo-200 text-[10px] font-semibold">
+            {thread.length}
+          </span>
+        )}
+      </button>
+
+      {expanded && (
+        <div id={`${baseId}-qa`} className="space-y-2">
+          {thread.length > 0 && (
+            <ul className="space-y-1.5">
+              {thread.map((qa) => (
+                <QaEntryView
+                  key={qa.id}
+                  qa={qa}
+                  onFallback={
+                    qa.id.startsWith('tmp-')
+                      ? undefined
+                      : () => onAskQuestion(listKey, idx, qa.question, { fallbackOnly: true, entryId: qa.id })
+                  }
+                  onRetry={() => onAskQuestion(listKey, idx, qa.question, { fallbackOnly: true, entryId: qa.id })}
+                />
+              ))}
+            </ul>
+          )}
+          <div className="flex gap-1.5">
+            <label htmlFor={`${baseId}-qa-input`} className="sr-only">
+              Ask a clarifying question about this session
+            </label>
+            <input
+              id={`${baseId}-qa-input`}
+              type="text"
+              value={draft}
+              disabled={submitting}
+              onChange={(e) => setDraft(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+                  e.preventDefault();
+                  submit();
+                }
+              }}
+              placeholder="Ask about a [MM:SS] quote, facilitator move, or participant response…"
+              className="flex-1 min-w-0 bg-[#111318] border border-white/[0.08] rounded-lg px-3 py-1.5 text-base sm:text-xs text-white focus:outline-none focus:border-indigo-400 disabled:opacity-60"
+            />
+            <button
+              type="button"
+              onClick={submit}
+              disabled={submitting || !draft.trim()}
+              className="inline-flex items-center gap-1 min-h-[30px] px-2.5 py-1 rounded-lg bg-indigo-600 border border-indigo-500 text-white text-[11px] font-semibold hover:bg-indigo-500 disabled:opacity-50"
+            >
+              {submitting ? <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" /> : <Send className="h-3 w-3" aria-hidden="true" />}
+              <span>Ask</span>
+            </button>
+          </div>
+          {daemonOnline === false && (
+            <p className="text-[10px] text-amber-400/80">
+              Mac daemon offline — answers will use the stored summary, not the full transcript.
+            </p>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
 function HitlItemCard({
   jobId,
   item,
   idx,
   listKey,
   onUpdate,
+  onAskQuestion,
+  daemonOnline,
 }: {
   jobId: string;
   item: TrainingBriefHitlItem;
   idx: number;
   listKey: HitlListKey;
   onUpdate: (patch: Partial<TrainingBriefHitlItem>) => void;
+  onAskQuestion?: AskQuestionFn;
+  daemonOnline?: boolean;
 }) {
   const isClassroom = listKey === 'classroomHitlItems';
   const [previewOpen, setPreviewOpen] = useState(false);
@@ -103,6 +327,17 @@ function HitlItemCard({
           </>
         )}
       </div>
+
+      {onAskQuestion && (
+        <HitlQaSection
+          baseId={baseId}
+          item={item}
+          idx={idx}
+          listKey={listKey}
+          onAskQuestion={onAskQuestion}
+          daemonOnline={daemonOnline}
+        />
+      )}
 
       <div role="group" aria-label="Supervisor decision" className="flex flex-wrap gap-1.5">
         {DECISIONS.map((d) => {
@@ -185,7 +420,14 @@ function HitlItemCard({
   );
 }
 
-export default function TrainingBriefHitlPanel({ jobId, classroomItems, cmItems, onChange }: Props) {
+export default function TrainingBriefHitlPanel({
+  jobId,
+  classroomItems,
+  cmItems,
+  onChange,
+  onAskQuestion,
+  daemonOnline,
+}: Props) {
   const [open, setOpen] = useState(true);
   const total = classroomItems.length + cmItems.length;
   if (total === 0) return null;
@@ -201,6 +443,8 @@ export default function TrainingBriefHitlPanel({ jobId, classroomItems, cmItems,
           item={item}
           idx={idx}
           listKey={listKey}
+          onAskQuestion={onAskQuestion}
+          daemonOnline={daemonOnline}
           onUpdate={(patch) => {
             const next = [...items];
             next[idx] = { ...item, ...patch };

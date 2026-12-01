@@ -12,11 +12,14 @@ import {
   L10HitlItems,
   RerunCoworkerConfig,
   TrainingBriefHitlItem,
+  TrainingBriefHitlListKey,
+  HitlQaEntry,
   RecurringIssue,
   BriefScope,
   CLASSROOM_BRIEF_CENTERS,
 } from '@/lib/supabase';
 import { getL10HitlItems } from '@/lib/l10-hitl';
+import { hasPendingQa, mergePayloadQaThreads } from '@/lib/hitl-qa';
 import FormattedDocument from './FormattedDocument';
 import TrainingBriefHitlPanel from './TrainingBriefHitlPanel';
 import L10BriefHitlPanel from './L10BriefHitlPanel';
@@ -757,6 +760,151 @@ export default function AICeoWorkspace({
     const nextPayload = { ...getPayloadForJob(job), ...patch };
     setPayloadDrafts((prev) => ({ ...prev, [job.id]: nextPayload }));
     persistJobPayload(job, nextPayload);
+  };
+
+  // ── HITL Clarification Q&A ────────────────────────────────────────────────
+  const qaPollTimers = useRef<Record<string, ReturnType<typeof setInterval>>>({});
+
+  useEffect(() => {
+    const timers = qaPollTimers.current;
+    return () => {
+      Object.values(timers).forEach((t) => clearInterval(t));
+    };
+  }, []);
+
+  // State-merge fix: when jobs refresh (Realtime / polling), fold server qaThread answers into any local draft by
+  // qa.id so daemon answers render immediately without overwriting unsaved HITL decisions/notes.
+  useEffect(() => {
+    setPayloadDrafts((prev) => {
+      let changed = false;
+      const next = { ...prev };
+      for (const job of jobs) {
+        const draft = prev[job.id];
+        if (!draft || job.job_type !== 'training_brief') continue;
+        const merged = mergePayloadQaThreads(draft, job.output_payload);
+        if (merged !== draft) {
+          next[job.id] = merged;
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, [jobs]);
+
+  /** Apply `mutate` to one item's qaThread inside payloadDrafts[jobId] (creating the draft from the server payload). */
+  const updateDraftQaThread = (
+    job: AgentJob,
+    listKey: TrainingBriefHitlListKey,
+    itemIdx: number,
+    mutate: (thread: HitlQaEntry[]) => HitlQaEntry[],
+    serverPayload?: Record<string, any> | null
+  ) => {
+    setPayloadDrafts((prev) => {
+      const base = prev[job.id] || job.output_payload || {};
+      const items = Array.isArray(base[listKey]) ? [...(base[listKey] as TrainingBriefHitlItem[])] : [];
+      const item = items[itemIdx];
+      if (!item) return prev;
+      items[itemIdx] = { ...item, qaThread: mutate(Array.isArray(item.qaThread) ? item.qaThread : []) };
+      const nextDraft = { ...base, [listKey]: items };
+      return { ...prev, [job.id]: serverPayload ? mergePayloadQaThreads(nextDraft, serverPayload) : nextDraft };
+    });
+  };
+
+  const mergeServerJobIntoDraft = (jobId: string, serverPayload: Record<string, any> | null | undefined) => {
+    if (!serverPayload) return;
+    setPayloadDrafts((prev) => {
+      const draft = prev[jobId];
+      if (!draft) return prev;
+      const merged = mergePayloadQaThreads(draft, serverPayload);
+      return merged === draft ? prev : { ...prev, [jobId]: merged };
+    });
+  };
+
+  /** Poll one job every 2.5s (max 25s) while a daemon-queued question is pending — backup to Supabase Realtime. */
+  const startQaPoll = (jobId: string) => {
+    const timers = qaPollTimers.current;
+    if (timers[jobId]) clearInterval(timers[jobId]);
+    const startedAt = Date.now();
+    const stop = () => {
+      clearInterval(timers[jobId]);
+      delete timers[jobId];
+      onRefresh().catch(() => {});
+    };
+    timers[jobId] = setInterval(async () => {
+      if (Date.now() - startedAt > 25000) return stop();
+      try {
+        const res = await fetch(`/api/agents/jobs?id=${encodeURIComponent(jobId)}`, { cache: 'no-store' });
+        if (!res.ok) return;
+        const data = await res.json();
+        const serverJob = Array.isArray(data.jobs) ? data.jobs[0] : null;
+        if (!serverJob) return stop();
+        mergeServerJobIntoDraft(jobId, serverJob.output_payload);
+        if (!hasPendingQa(serverJob.output_payload)) stop();
+      } catch {
+        // transient — keep polling until the 25s window closes
+      }
+    }, 2500);
+  };
+
+  const askHitlQuestion = async (
+    job: AgentJob,
+    listKey: TrainingBriefHitlListKey,
+    itemIdx: number,
+    question: string,
+    opts: { fallbackOnly?: boolean; entryId?: string } = {}
+  ) => {
+    const tempId = opts.entryId ? null : `tmp-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    const nowIso = new Date().toISOString();
+    // Optimistic update: new pending bubble, or flip an existing entry back to pending for a summary retry.
+    updateDraftQaThread(job, listKey, itemIdx, (thread) =>
+      tempId
+        ? [...thread, { id: tempId, question: question.trim(), status: 'pending', askedAt: nowIso }]
+        : thread.map((qa) => (qa.id === opts.entryId ? { ...qa, status: 'pending', error: undefined } : qa))
+    );
+
+    let data: { entry?: HitlQaEntry; mode?: string; job?: AgentJob | null; error?: string } = {};
+    try {
+      const res = await fetch('/api/agents/hitl-ask', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ jobId: job.id, listKey, itemIdx, question, ...opts }),
+      });
+      data = await res.json().catch(() => ({}));
+      if (!res.ok && !data.entry) throw new Error(data.error || `HTTP ${res.status}`);
+    } catch (caught) {
+      const err = caught instanceof Error ? caught : new Error(String(caught));
+      // Roll back the optimistic change.
+      updateDraftQaThread(job, listKey, itemIdx, (thread) =>
+        tempId
+          ? thread.filter((qa) => qa.id !== tempId)
+          : thread.map((qa) =>
+              qa.id === opts.entryId ? { ...qa, status: 'error', error: err.message || 'Request failed' } : qa
+            )
+      );
+      showStatus(`Could not ask question: ${err.message}`);
+      throw err;
+    }
+
+    const entry = data.entry;
+    updateDraftQaThread(
+      job,
+      listKey,
+      itemIdx,
+      (thread) => {
+        const withoutTemp = tempId ? thread.filter((qa) => qa.id !== tempId) : thread;
+        if (!entry) return withoutTemp;
+        const pos = withoutTemp.findIndex((qa) => qa.id === entry.id);
+        if (pos === -1) return [...withoutTemp, entry];
+        const next = [...withoutTemp];
+        next[pos] = entry;
+        return next;
+      },
+      data.job?.output_payload
+    );
+
+    if (data.mode === 'daemon_queued') startQaPoll(job.id);
+    else onRefresh().catch(() => {});
+    if (entry?.status === 'error') showStatus(`Could not answer question: ${entry.error || 'unknown error'}`);
   };
 
   const getL10ItemsForJob = (job: AgentJob): L10HitlItems =>
@@ -2158,6 +2306,10 @@ export default function AICeoWorkspace({
                         }
                         cmItems={Array.isArray(payload.cmHitlItems) ? (payload.cmHitlItems as TrainingBriefHitlItem[]) : []}
                         onChange={(listKey, nextItems) => updateJobPayloadDraft(job, { [listKey]: nextItems })}
+                        daemonOnline={daemonOnline}
+                        onAskQuestion={(listKey, itemIdx, question, opts) =>
+                          askHitlQuestion(job, listKey, itemIdx, question, opts)
+                        }
                       />
                     )}
 
@@ -2825,6 +2977,10 @@ export default function AICeoWorkspace({
                           classroomItems={Array.isArray(payload.classroomHitlItems) ? (payload.classroomHitlItems as TrainingBriefHitlItem[]) : []}
                           cmItems={Array.isArray(payload.cmHitlItems) ? (payload.cmHitlItems as TrainingBriefHitlItem[]) : []}
                           onChange={(listKey, nextItems) => updateJobPayloadDraft(job, { [listKey]: nextItems })}
+                          daemonOnline={daemonOnline}
+                          onAskQuestion={(listKey, itemIdx, question, opts) =>
+                            askHitlQuestion(job, listKey, itemIdx, question, opts)
+                          }
                         />
                       )}
 

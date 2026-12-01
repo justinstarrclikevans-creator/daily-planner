@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { supabaseFetch, isMissingRelationResponse } from '@/lib/supabaseServer';
+import { HITL_LIST_KEYS, mergePayloadQaThreads, stripTempQaEntries } from '@/lib/hitl-qa';
 
 export const dynamic = 'force-dynamic';
 
@@ -8,8 +9,10 @@ export async function GET(req: NextRequest) {
     const { searchParams } = new URL(req.url);
     const ventureId = searchParams.get('ventureId');
     const status = searchParams.get('status');
+    const id = searchParams.get('id');
 
     const filters = ['select=*', 'order=created_at.desc', 'limit=100'];
+    if (id) filters.push(`id=eq.${encodeURIComponent(id)}`);
     if (ventureId) filters.push(`venture_id=eq.${encodeURIComponent(ventureId)}`);
     if (status) filters.push(`status=eq.${encodeURIComponent(status)}`);
 
@@ -191,7 +194,18 @@ export async function PATCH(req: NextRequest) {
       patch.output_markdown = String(body.outputMarkdown ?? body.output_markdown ?? '');
     }
     if (body.outputPayload !== undefined || body.output_payload !== undefined) {
-      patch.output_payload = body.outputPayload ?? body.output_payload ?? {};
+      let nextPayload = body.outputPayload ?? body.output_payload ?? {};
+      // HITL Q&A answers are written to output_payload by mac-daemon / hitl-ask while a client may still hold a stale
+      // draft. Merge stored qaThreads back in (by qa.id, answered/error beats pending) so a draft save never erases them.
+      if (nextPayload && HITL_LIST_KEYS.some((k) => Array.isArray(nextPayload[k]))) {
+        nextPayload = stripTempQaEntries(nextPayload);
+        const curRes = await supabaseFetch(`/agent_jobs?id=eq.${encodeURIComponent(id)}&select=output_payload&limit=1`);
+        if (curRes && curRes.ok) {
+          const rows = await curRes.json().catch(() => []);
+          nextPayload = mergePayloadQaThreads(nextPayload, rows?.[0]?.output_payload);
+        }
+      }
+      patch.output_payload = nextPayload;
     }
     if (body.revisionFeedback !== undefined || body.revision_feedback !== undefined) {
       patch.revision_feedback = String(body.revisionFeedback ?? body.revision_feedback ?? '');

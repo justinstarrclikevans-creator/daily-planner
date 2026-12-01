@@ -633,6 +633,7 @@ module.exports = {
     generateDailyTrainingBrief,
     extractTrainingBriefPayload,
     stripOuterMarkdownFence,
+    stripScores,
     TRAINING_FOLDER,
     CLASSROOM_CENTERS,
     _internals: {

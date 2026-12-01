@@ -11,6 +11,7 @@ const fs = require('fs');
 const { resolveSlackRecipient, sendSlackMessageToRecipient } = require('./slack');
 const { addReminder } = require('./reminders');
 const { generateDailyTrainingBrief } = require('./training-brief');
+const { drainPendingHitlQuestions } = require('./hitl-qa');
 const { generateL10Brief, buildL10HitlItems, L10_SCOPES } = require('./l10-brief');
 const { handleKnowledgePromoteDraft, executeKnowledgePromote, fixSttSpellings } = require('./knowledge-promote');
 const { runCodeChangeJob, approveCodeChangeJob, estimateCodeChangeCredits } = require('./code-runner');
@@ -1886,6 +1887,9 @@ async function drainAgentJobs() {
       }
       await processQueuedJob(job);
     }
+
+    // 3. Answer pending HITL clarification questions on training_brief cards (full-transcript path).
+    await drainPendingHitlQuestions();
   } catch (err) {
     if (isMissingTableError(err)) {
       logMissingSchemaOnce(err);
@@ -1923,6 +1927,9 @@ function startAgentWorker() {
         const nextStatus = payload?.new?.status;
         if (nextStatus === 'approved' || nextStatus === 'queued') {
           setTimeout(() => drainAgentJobs(), 150);
+        }
+        if (payload?.new?.job_type === 'training_brief') {
+          setTimeout(() => drainPendingHitlQuestions(), 150);
         }
       })
       .subscribe((status) => {

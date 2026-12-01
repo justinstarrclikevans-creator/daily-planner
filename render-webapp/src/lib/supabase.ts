@@ -367,6 +367,20 @@ export type ProposedSlackCheckin = {
 
 export type TrainingBriefHitlDecision = 'approve' | 'override' | 'flag_retrain';
 
+/** One clarifying question Justin asked on a HITL review card (output_payload[listKey][idx].qaThread). */
+export type HitlQaEntry = {
+  id: string;
+  question: string;
+  answer?: string;
+  status: 'pending' | 'answered' | 'error';
+  source?: 'full_transcript' | 'brief_summary_fallback';
+  askedAt: string;
+  answeredAt?: string;
+  error?: string;
+};
+
+export type TrainingBriefHitlListKey = 'classroomHitlItems' | 'cmHitlItems';
+
 /** Human-in-the-Loop review item for training_brief jobs (classroomHitlItems / cmHitlItems). */
 export type TrainingBriefHitlItem = {
   evalId: number;
@@ -387,6 +401,8 @@ export type TrainingBriefHitlItem = {
   supervisorCorrection: string;
   /** When true (override / flag_retrain only), the verbatim correction is saved to Training-Agent daily-briefs/. */
   saveToKnowledgeBase?: boolean;
+  /** Clarification Q&A thread — answered by mac-daemon (full transcript) or Render (summary fallback). */
+  qaThread?: HitlQaEntry[];
 };
 
 /** A flag that also appeared in prior briefs of the same scope (mac-daemon/brief-history.js). */
