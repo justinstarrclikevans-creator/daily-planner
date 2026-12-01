@@ -422,5 +422,13 @@
     "priority": "none",
     "dueDate": null,
     "appleReminderId": "FCD97E7A-EC92-4680-9A33-225A27F20FED"
+  },
+  {
+    "title": "Review and pay new charges on Miler Properties tenant ledger",
+    "notes": "Miler Properties posted new charges to your lease ledger updating your balance.",
+    "listName": "General",
+    "priority": "none",
+    "dueDate": null,
+    "appleReminderId": "DCABC37C-BA70-47BE-916B-6C6782BCFECF"
   }
 ]
