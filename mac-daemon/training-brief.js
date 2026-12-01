@@ -37,7 +37,8 @@ function clip(str, max = MAX_FIELD_CHARS) {
 function sqliteJson(sql) {
     if (!fs.existsSync(SQLITE_DB_PATH)) return [];
     try {
-        const out = execFileSync('sqlite3', ['-json', '-readonly', SQLITE_DB_PATH, sql], {
+        const py = 'import sqlite3, json, sys; conn = sqlite3.connect(sys.argv[1], timeout=5.0); conn.row_factory = sqlite3.Row; rows = [dict(r) for r in conn.execute(sys.argv[2])]; print(json.dumps(rows))';
+        const out = execFileSync('python3', ['-c', py, SQLITE_DB_PATH, sql], {
             encoding: 'utf8',
             maxBuffer: 64 * 1024 * 1024,
             timeout: 30000,
@@ -84,7 +85,7 @@ function fetchClassroomEvaluations(days, { center = null } = {}) {
     // Deliberately exclude every numeric score column — classroom scores are never shown.
     const cols = `id, location, session_title, facilitator_name, class_date, created_at, class_headcount,
         detected_session_type, summary_markdown, coaching_feedback`;
-    const statusFilter = `(status IS NULL OR status = 'published')`;
+    const statusFilter = `(status IS NULL OR status IN ('published', 'needs_review'))`;
     const windowSql = `date(COALESCE(class_date, created_at)) >= date('now', '-${Number(days)} days')`;
     let rows;
     let windowLabel = `last ${days} days`;
