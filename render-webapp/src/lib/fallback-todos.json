@@ -414,5 +414,13 @@
     "priority": "none",
     "dueDate": "2026-12-01T12:30:00Z",
     "appleReminderId": "CECAA3F7-00DC-4FA8-896B-51357FFEA5B5"
+  },
+  {
+    "title": "Review the ALA Green winter futsal schedule",
+    "notes": "Check the schedule link sent by team manager Autumn Fralix for the winter futsal season.",
+    "listName": "General",
+    "priority": "none",
+    "dueDate": null,
+    "appleReminderId": "FCD97E7A-EC92-4680-9A33-225A27F20FED"
   }
 ]
