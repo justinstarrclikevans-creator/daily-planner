@@ -99,15 +99,6 @@
     "calendarName": "justin@turnninety.com"
   },
   {
-    "id": "1jvsl19bn5o8ohc22quqqp9gg2",
-    "title": "L10 Meeting",
-    "start": "2026-12-03T08:00:00-05:00",
-    "end": "2026-12-03T17:30:00-05:00",
-    "durationMinutes": 570,
-    "location": "",
-    "calendarName": "justin@turnninety.com"
-  },
-  {
     "id": "_60s30c1j8gqk6b9p84s3ib9k6go4cb9o71248b9g61232da48l0j8c9h68",
     "title": "Boys dentist",
     "start": "2026-12-03T13:00:00-05:00",
@@ -130,6 +121,15 @@
     "title": "Recruitment / Community Engagement L10",
     "start": "2026-12-03T14:00:00-05:00",
     "end": "2026-12-03T15:00:00-05:00",
+    "durationMinutes": 60,
+    "location": "",
+    "calendarName": "justin@turnninety.com"
+  },
+  {
+    "id": "2gdg92eu67fancqpcq663pet8g",
+    "title": "Amy program meeting",
+    "start": "2026-12-03T08:30:00-05:00",
+    "end": "2026-12-03T09:30:00-05:00",
     "durationMinutes": 60,
     "location": "",
     "calendarName": "justin@turnninety.com"
