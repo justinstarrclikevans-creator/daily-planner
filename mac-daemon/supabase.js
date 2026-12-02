@@ -191,11 +191,20 @@ async function markTaskCompletedInSupabase(appleReminderId) {
 async function getCompletedTasksFromSupabase() {
     if (!supabase || supabaseDisabled) return [];
     try {
-        const { data, error } = await supabase
+        let { data, error } = await supabase
             .from('tasks')
             .select('id, title, apple_reminder_id, status')
             .eq('status', 'completed')
-            .limit(200);
+            .order('updated_at', { ascending: false })
+            .limit(1000);
+        if (error) {
+            ({ data, error } = await supabase
+                .from('tasks')
+                .select('id, title, apple_reminder_id, status')
+                .eq('status', 'completed')
+                .order('created_at', { ascending: false })
+                .limit(1000));
+        }
         if (error) return [];
         return (data || []).map(row => ({
             id: row.id,

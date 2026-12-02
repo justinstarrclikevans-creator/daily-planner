@@ -64,7 +64,7 @@ async function supabaseFetch(path: string, options: RequestInit = {}) {
     ...((options.headers as Record<string, string>) || {}),
   };
   const controller = new AbortController();
-  const timeoutId = setTimeout(() => controller.abort(), 2000);
+  const timeoutId = setTimeout(() => controller.abort(), 8000);
   try {
     const res = await fetch(url, { ...options, headers, signal: controller.signal });
     clearTimeout(timeoutId);
@@ -254,7 +254,7 @@ export async function PATCH(req: NextRequest) {
     if (updates.project_id !== undefined) dbPayload.project_id = updates.project_id;
     if (updates.projectId !== undefined) dbPayload.project_id = updates.projectId;
 
-    supabaseFetch(`/tasks?id=eq.${id}`, {
+    await supabaseFetch(`/tasks?id=eq.${id}`, {
       method: 'PATCH',
       body: JSON.stringify(dbPayload),
     }).catch(() => null);
@@ -347,7 +347,7 @@ export async function POST(req: NextRequest) {
       createdAt: new Date().toISOString(),
     };
 
-    supabaseFetch('/tasks', {
+    await supabaseFetch('/tasks', {
       method: 'POST',
       body: JSON.stringify({
         id: newTask.id,
@@ -356,12 +356,14 @@ export async function POST(req: NextRequest) {
         description: newTask.description,
         list_name: 'General',
         status: newTask.status,
+        source: body.source || 'web',
         due_date: newTask.dueDate,
         estimated_minutes: newTask.estimatedMinutes,
         priority: newTask.priority,
         in_play_queue: newTask.inPlayQueue,
         subtasks: newTask.subtasks,
         created_at: newTask.createdAt,
+        updated_at: newTask.createdAt,
       }),
     }).catch(() => null);
 
@@ -395,7 +397,7 @@ export async function DELETE(req: NextRequest) {
       return NextResponse.json({ success: true });
     }
 
-    supabaseFetch(`/tasks?id=eq.${id}`, {
+    await supabaseFetch(`/tasks?id=eq.${id}`, {
       method: 'DELETE',
     }).catch(() => null);
 

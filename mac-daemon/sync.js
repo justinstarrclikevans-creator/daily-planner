@@ -18,6 +18,9 @@ const STATE_FILE = path.join(__dirname, 'state.json');
 
 function normalizeTitle(str) {
     return (str || '')
+        .replace(/\[⏱\s*\d+m\]/gi, '')
+        .replace(/#\w[\w-]*/g, '')
+        .replace(/!+/g, '')
         .toLowerCase()
         .replace(/[^\w\s]/g, '')
         .replace(/\s+/g, ' ')
@@ -224,7 +227,15 @@ function queueL10Brief(l10Type) {
     });
 }
 
+let completionSyncRunning = false;
+let completionSyncQueued = false;
+
 async function syncWebCompletionsToAppleReminders() {
+    if (completionSyncRunning) {
+        completionSyncQueued = true;
+        return 0;
+    }
+    completionSyncRunning = true;
     try {
         const [supaCompleted, openReminders] = await Promise.all([
             getCompletedTasksFromSupabase(),
@@ -275,6 +286,65 @@ async function syncWebCompletionsToAppleReminders() {
         return completedCount;
     } catch (e) {
         console.error("[Two-Way Sync] Error syncing web completions to Apple Reminders:", e.message);
+        return 0;
+    } finally {
+        completionSyncRunning = false;
+        if (completionSyncQueued) {
+            completionSyncQueued = false;
+            setTimeout(() => syncWebCompletionsToAppleReminders(), 200);
+        }
+    }
+}
+
+async function syncAppleCompletionsToSupabase() {
+    if (!supabase) return 0;
+    try {
+        const [completedReminders, { data: pendingTasks, error }] = await Promise.all([
+            getRecentCompletedReminders(),
+            supabase.from('tasks').select('id, title, apple_reminder_id, created_at').eq('status', 'pending').limit(500)
+        ]);
+        if (error || !Array.isArray(pendingTasks) || pendingTasks.length === 0 || completedReminders.length === 0) {
+            return 0;
+        }
+
+        const completedById = new Map(completedReminders.map(r => [r.id, r]));
+        const completedByTitle = new Map();
+        for (const r of completedReminders) {
+            const norm = normalizeTitle(r.title);
+            if (!norm) continue;
+            const prev = completedByTitle.get(norm);
+            const rTime = r.completionDate ? new Date(r.completionDate).getTime() : 0;
+            const pTime = prev?.completionDate ? new Date(prev.completionDate).getTime() : 0;
+            if (!prev || rTime > pTime) completedByTitle.set(norm, r);
+        }
+
+        let updatedCount = 0;
+        const nowIso = new Date().toISOString();
+        for (const task of pendingTasks) {
+            let matched = false;
+            if (task.apple_reminder_id && completedById.has(task.apple_reminder_id)) {
+                matched = true;
+            } else if (!task.apple_reminder_id) {
+                const rem = completedByTitle.get(normalizeTitle(task.title));
+                const compMs = rem?.completionDate ? new Date(rem.completionDate).getTime() : 0;
+                const taskMs = task.created_at ? new Date(task.created_at).getTime() : 0;
+                if (rem && compMs > taskMs) matched = true;
+            }
+            if (!matched) continue;
+
+            const { error: updErr } = await supabase
+                .from('tasks')
+                .update({ status: 'completed', updated_at: nowIso })
+                .eq('id', task.id)
+                .eq('status', 'pending');
+            if (!updErr) {
+                updatedCount++;
+                console.log(`[Apple -> Web Sync] Marked completed in Supabase: "${task.title}"`);
+            }
+        }
+        return updatedCount;
+    } catch (e) {
+        console.error("[Apple -> Web Sync] Error:", e.message);
         return 0;
     }
 }
@@ -548,6 +618,7 @@ async function syncTwoWayCalendarWithSupabase(events = []) {
 async function runFastReminderSync() {
     try {
         await syncWebCompletionsToAppleReminders();
+        await syncAppleCompletionsToSupabase();
         const reminders = await getIncompleteReminders();
         const events = await getTodaysCalendarEvents().catch(() => []);
         await syncTwoWayCalendarWithSupabase(events);
@@ -561,15 +632,22 @@ async function syncAllRemindersToCloud(events = [], incomingReminders = null) {
     try {
         const reminders = incomingReminders || await getIncompleteReminders();
 
-        // 0. Sync any new incomplete Apple Reminders to Supabase (without overwriting existing tasks)
+        // 0. Sync any new incomplete Apple Reminders to Supabase & backfill missing apple_reminder_id
         if (supabase && reminders.length > 0) {
             try {
                 const { data: existingRows, error: fetchErr } = await supabase
                     .from('tasks')
-                    .select('apple_reminder_id, title');
+                    .select('id, apple_reminder_id, title, status');
                 if (!fetchErr && Array.isArray(existingRows)) {
                     const existingIds = new Set(existingRows.map(r => r.apple_reminder_id).filter(Boolean));
                     const existingTitles = new Set(existingRows.map(r => normalizeTitle(r.title)).filter(Boolean));
+                    const pendingByNormTitle = new Map();
+                    for (const row of existingRows) {
+                        if (row.status === 'pending' && !row.apple_reminder_id) {
+                            const norm = normalizeTitle(row.title);
+                            if (norm && !pendingByNormTitle.has(norm)) pendingByNormTitle.set(norm, row);
+                        }
+                    }
                     let insertedCount = 0;
 
                     for (const r of reminders) {
@@ -580,7 +658,19 @@ async function syncAllRemindersToCloud(events = [], incomingReminders = null) {
                             .replace(/\[⏱\s*\d+m\]/g, '')
                             .trim() || r.title;
                         const norm = normalizeTitle(cleanTitle);
-                        if (existingIds.has(r.id) || (norm && existingTitles.has(norm))) continue;
+                        if (existingIds.has(r.id)) continue;
+                        if (norm && existingTitles.has(norm)) {
+                            const pendingRow = pendingByNormTitle.get(norm);
+                            if (pendingRow) {
+                                await supabase
+                                    .from('tasks')
+                                    .update({ apple_reminder_id: r.id })
+                                    .eq('id', pendingRow.id)
+                                    .is('apple_reminder_id', null);
+                                existingIds.add(r.id);
+                            }
+                            continue;
+                        }
 
                         const saved = await syncTaskToSupabase({
                             id: r.id,
@@ -709,11 +799,32 @@ try {
     console.error("[Agent Worker] Non-fatal startup error:", err.message || err);
 }
 
+if (supabase) {
+    try {
+        supabase
+            .channel('tasks-completion-listener')
+            .on('postgres_changes', { event: 'UPDATE', schema: 'public', table: 'tasks' }, (payload) => {
+                if (payload?.new?.status === 'completed') {
+                    setTimeout(() => syncWebCompletionsToAppleReminders(), 250);
+                }
+            })
+            .subscribe((status) => {
+                if (status === 'SUBSCRIBED') {
+                    console.log('[Two-Way Sync] Realtime listener active for instant Apple Reminder completion.');
+                }
+            });
+    } catch (err) {
+        console.warn('[Two-Way Sync] Realtime listener unavailable, using 1-minute cron:', err?.message || err);
+    }
+    setTimeout(() => runFastReminderSync(), 1500);
+}
+
 module.exports = {
     runHourlySync,
     runLetterlySync,
     queueDailyTrainingBrief,
     queueL10Brief,
     runFastReminderSync,
-    syncWebCompletionsToAppleReminders
+    syncWebCompletionsToAppleReminders,
+    syncAppleCompletionsToSupabase
 };
