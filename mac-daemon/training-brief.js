@@ -374,7 +374,8 @@ const TRAINING_RESPONSE_SCHEMA = {
 const BASE_GROUNDING_RULES = `GROUNDING RULES (non-negotiable):
 - Use ONLY the source data below. Never invent sessions, people, quotes, or dates. When citing a session, use its actual sessionDate/location/facilitator.
 - NEVER include numeric scores, percentages, ratings or rankings for classroom facilitation. Describe quality qualitatively only.
-- Be specific and practical; reference what actually happened.`;
+- Be specific and practical; reference what actually happened.
+- PLAIN INFORMATION ONLY: Never output code blocks, backticks, JSON, database/table names, eval IDs, or file paths. Write in clear everyday English. This applies to the written brief and check-in text itself; the required structured response format is still used. Keep verbatim quotes with their [MM:SS] timestamps exactly as they appear in the source.`;
 
 /** Grounding rules + Justin's saved supervisor coaching rules (re-read on every brief so new rules apply immediately). */
 function groundingRules() {

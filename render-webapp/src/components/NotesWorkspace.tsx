@@ -27,9 +27,10 @@ import {
 } from 'lucide-react';
 import FormattedDocument, { stripMarkdownForPreview } from './FormattedDocument';
 
-type NoteGroupId = 'all' | 'personal' | 'candidates' | 'promoted';
+type NoteGroupId = 'personal' | 'training' | 'archived';
 
 const KNOWLEDGE_CANDIDATE_FOLDERS = ['Training (Turn90 & SYNAPSE)', 'Knowledge Base', 'Later'];
+const ARCHIVED_FOLDER_PATTERN = /archiv|reject|dismiss|skipped/i;
 const LEGACY_BRIEF_FOLDER = 'Archived Briefs';
 const LEGACY_BRIEF_SOURCES = ['training_brief', 'l10_brief'];
 const PROMOTED_FOLDER = 'Promoted';
@@ -39,17 +40,16 @@ function isLegacyBriefNote(n: Note): boolean {
   return n.folder === LEGACY_BRIEF_FOLDER || LEGACY_BRIEF_SOURCES.includes(String(n.source || ''));
 }
 
-const NOTE_GROUPS: { id: NoteGroupId; label: string }[] = [
-  { id: 'all', label: 'All' },
-  { id: 'personal', label: 'Personal Vault' },
-  { id: 'candidates', label: 'Knowledge Candidates' },
-  { id: 'promoted', label: 'Promoted' },
+const NOTE_GROUPS: { id: NoteGroupId; label: string; defaultOpen: boolean }[] = [
+  { id: 'personal', label: 'Personal Notes', defaultOpen: true },
+  { id: 'training', label: 'Training & AI Rules', defaultOpen: false },
+  { id: 'archived', label: 'Archived', defaultOpen: false },
 ];
 
-function groupForFolder(folder: string): Exclude<NoteGroupId, 'all'> {
+function groupForFolder(folder: string): NoteGroupId {
   const f = folder || 'Notes';
-  if (KNOWLEDGE_CANDIDATE_FOLDERS.includes(f)) return 'candidates';
-  if (f === PROMOTED_FOLDER) return 'promoted';
+  if (ARCHIVED_FOLDER_PATTERN.test(f)) return 'archived';
+  if (KNOWLEDGE_CANDIDATE_FOLDERS.includes(f) || f === PROMOTED_FOLDER) return 'training';
   return 'personal';
 }
 
@@ -89,9 +89,8 @@ export default function NotesWorkspace({
   const [saveMessage, setSaveMessage] = useState<string | null>(null);
   const [isCreating, setIsCreating] = useState(false);
   const [viewMode, setViewMode] = useState<'read' | 'edit'>('read');
-  const [selectedGroup, setSelectedGroup] = useState<NoteGroupId>('all');
 
-  // Graduate to Knowledge Base panel
+  // Save as Permanent AI Rule panel
   const [graduateOpen, setGraduateOpen] = useState(false);
   const [promoteMode, setPromoteMode] = useState<KnowledgePromoteMode>('resource');
   const [promoteRepo, setPromoteRepo] = useState<KnowledgeTargetRepo>('Training-Agent');
@@ -104,13 +103,21 @@ export default function NotesWorkspace({
     for (const n of notes) {
       if (n.folder) set.add(n.folder);
     }
-    const all = Array.from(set);
-    if (selectedGroup === 'all') return all;
-    return all.filter((f) => f === 'All' || groupForFolder(f) === selectedGroup);
-  }, [notes, selectedGroup]);
+    return Array.from(set);
+  }, [notes]);
+
+  // Folders bucketed into the 3 sidebar carets (Personal Notes / Training & AI Rules / Archived).
+  const foldersByGroup = useMemo(() => {
+    const groups: Record<NoteGroupId, string[]> = { personal: [], training: [], archived: [] };
+    for (const f of folders) {
+      if (f === 'All') continue;
+      groups[groupForFolder(f)].push(f);
+    }
+    return groups;
+  }, [folders]);
 
   const groupCounts = useMemo(() => {
-    const counts: Record<NoteGroupId, number> = { all: notes.length, personal: 0, candidates: 0, promoted: 0 };
+    const counts: Record<NoteGroupId, number> = { personal: 0, training: 0, archived: 0 };
     for (const n of notes) counts[groupForFolder(n.folder)]++;
     return counts;
   }, [notes]);
@@ -127,7 +134,6 @@ export default function NotesWorkspace({
   const filteredNotes = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     return notes.filter((n) => {
-      if (selectedGroup !== 'all' && groupForFolder(n.folder) !== selectedGroup) return false;
       if (selectedFolder !== 'All' && n.folder !== selectedFolder) return false;
       if (!q) return true;
       return (
@@ -136,7 +142,7 @@ export default function NotesWorkspace({
         n.folder.toLowerCase().includes(q)
       );
     });
-  }, [notes, searchQuery, selectedFolder, selectedGroup]);
+  }, [notes, searchQuery, selectedFolder]);
 
   const selectedNote = useMemo(
     () => notes.find((n) => n.id === selectedNoteId) || null,
@@ -304,7 +310,7 @@ export default function NotesWorkspace({
   const handleStagePromotion = async () => {
     if (!selectedNote || isStagingPromotion) return;
     if (!draftContent.trim()) {
-      setPromoteMessage({ ok: false, text: 'This note is empty — add content before promoting it.' });
+      setPromoteMessage({ ok: false, text: 'This note is empty — add content before saving it as a permanent AI rule.' });
       return;
     }
     setIsStagingPromotion(true);
@@ -326,22 +332,22 @@ export default function NotesWorkspace({
           agentRole: 'ceo',
           jobType: 'knowledge_promote',
           status: 'queued',
-          title: `Graduate "${title}" → ${promoteRepo} ${promoteMode === 'skill' ? 'skill' : 'resource'}`,
+          title: `Save as Permanent AI Rule: "${title}" → ${promoteRepo} ${promoteMode === 'skill' ? 'skill' : 'resource'}`,
           prompt: `Promote note "${title}" to the ${promoteRepo} knowledge base as a ${promoteMode}.`,
           outputPayload,
         }),
       });
       const json = await res.json().catch(() => ({}));
       if (!res.ok || !json.success) {
-        setPromoteMessage({ ok: false, text: `Could not stage promotion: ${json.error || `HTTP ${res.status}`}` });
+        setPromoteMessage({ ok: false, text: `Could not save as a permanent AI rule: ${json.error || `HTTP ${res.status}`}` });
         return;
       }
       setPromoteMessage({
         ok: true,
-        text: 'Staged. The draft will appear in AI CEO → Needs You for 1-tap approval.',
+        text: 'Sent. The draft will appear in Briefs & Approvals → Needs Your Review for approval, then it is saved to your AI Coach rules.',
       });
     } catch (err: any) {
-      setPromoteMessage({ ok: false, text: `Could not stage promotion: ${err?.message || String(err)}` });
+      setPromoteMessage({ ok: false, text: `Could not save as a permanent AI rule: ${err?.message || String(err)}` });
     } finally {
       setIsStagingPromotion(false);
     }
@@ -433,54 +439,71 @@ export default function NotesWorkspace({
             mobileShowEditor ? 'hidden xl:flex' : 'flex'
           } w-full xl:w-80 min-h-0 border-r border-white/[0.06] flex-col bg-[#13161E] shrink-0`}
         >
-          <div
-            role="group"
-            aria-label="Note groups"
-            className="px-2.5 pt-2.5 pb-1.5 flex items-center gap-1.5 overflow-x-auto"
+          <nav
+            aria-label="Note folders"
+            className="p-2 border-b border-white/[0.06] space-y-1 max-h-[45vh] overflow-y-auto shrink-0"
           >
+            <button
+              type="button"
+              aria-pressed={selectedFolder === 'All'}
+              onClick={() => setSelectedFolder('All')}
+              className={`w-full flex items-center justify-between gap-2 min-h-[36px] px-2.5 rounded-lg text-xs text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500/60 ${
+                selectedFolder === 'All'
+                  ? 'bg-indigo-600/25 text-indigo-200 font-semibold'
+                  : 'text-slate-300 hover:bg-white/[0.05] hover:text-white'
+              }`}
+            >
+              <span>All notes</span>
+              <span className="text-[10px] text-slate-500">{notes.length}</span>
+            </button>
+
             {NOTE_GROUPS.map((g) => {
-              const active = selectedGroup === g.id;
+              const groupFolders = foldersByGroup[g.id];
               return (
-                <button
-                  key={g.id}
-                  type="button"
-                  aria-pressed={active}
-                  onClick={() => {
-                    setSelectedGroup(g.id);
-                    setSelectedFolder('All');
-                  }}
-                  className={`inline-flex items-center gap-1 min-h-[30px] px-2.5 py-1 rounded-full text-[11px] font-semibold whitespace-nowrap border transition-colors ${
-                    active
-                      ? 'bg-indigo-600 border-indigo-500 text-white'
-                      : 'bg-white/[0.04] border-white/[0.08] text-slate-300 hover:bg-white/[0.08]'
-                  }`}
-                >
-                  <span>{g.label}</span>
-                  <span className={`text-[10px] ${active ? 'text-indigo-100' : 'text-slate-500'}`}>{groupCounts[g.id]}</span>
-                </button>
+                <details key={g.id} open={g.defaultOpen} className="group">
+                  <summary className="list-none [&::-webkit-details-marker]:hidden cursor-pointer select-none flex items-center gap-1.5 min-h-[36px] px-2 rounded-lg text-slate-300 hover:bg-white/[0.05] hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500/60">
+                    <ChevronRight
+                      className="h-3.5 w-3.5 shrink-0 text-slate-500 group-open:rotate-90 transition-transform"
+                      aria-hidden="true"
+                    />
+                    <span className="flex-1 text-[11px] font-semibold uppercase tracking-wider">{g.label}</span>
+                    <span className="text-[10px] font-medium text-slate-500" aria-label={`${groupCounts[g.id]} notes`}>
+                      {groupCounts[g.id]}
+                    </span>
+                  </summary>
+                  <ul className="mt-0.5 mb-1 pl-5 space-y-0.5">
+                    {groupFolders.length === 0 ? (
+                      <li className="px-2.5 py-2 text-[11px] text-slate-500">No folders yet.</li>
+                    ) : (
+                      groupFolders.map((folder) => {
+                        const active = selectedFolder === folder;
+                        return (
+                          <li key={folder}>
+                            <button
+                              type="button"
+                              aria-pressed={active}
+                              onClick={() => setSelectedFolder(folder)}
+                              className={`w-full flex items-center justify-between gap-2 min-h-[36px] px-2.5 rounded-lg text-xs text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500/60 ${
+                                active
+                                  ? 'bg-indigo-600/25 text-indigo-200 font-semibold'
+                                  : 'text-slate-400 hover:bg-white/[0.05] hover:text-slate-200'
+                              }`}
+                            >
+                              <span className="flex items-center gap-1.5 min-w-0">
+                                <Folder className="h-3 w-3 shrink-0" aria-hidden="true" />
+                                <span className="truncate">{folder}</span>
+                              </span>
+                              <span className="text-[10px] text-slate-500 shrink-0">{folderCounts[folder] || 0}</span>
+                            </button>
+                          </li>
+                        );
+                      })
+                    )}
+                  </ul>
+                </details>
               );
             })}
-          </div>
-
-          {folders.length > 1 && (
-            <div className="p-2.5 border-b border-white/[0.06] flex items-center gap-1.5 overflow-x-auto">
-              {folders.map((folder) => (
-                <button
-                  key={folder}
-                  type="button"
-                  title={folder === 'All' ? `${notes.length} notes` : `${folderCounts[folder] || 0} notes`}
-                  onClick={() => setSelectedFolder(folder)}
-                  className={`px-2 py-1 rounded-md text-[11px] whitespace-nowrap transition-colors ${
-                    selectedFolder === folder
-                      ? 'bg-indigo-600/25 text-indigo-300 font-medium border border-indigo-500/30'
-                      : 'text-slate-400 hover:bg-white/[0.05] hover:text-slate-200'
-                  }`}
-                >
-                  {folder}
-                </button>
-              ))}
-            </div>
-          )}
+          </nav>
 
           <div className="flex-1 overflow-y-auto p-2 space-y-1">
             {filteredNotes.length === 0 ? (
@@ -650,7 +673,7 @@ export default function NotesWorkspace({
                 </div>
               </div>
 
-              {/* Graduate to Knowledge Base */}
+              {/* Save as Permanent AI Rule */}
               <section className="px-3 xl:px-6 py-2 border-b border-white/[0.06] bg-[#13161E] shrink-0">
                 <button
                   type="button"
@@ -661,9 +684,9 @@ export default function NotesWorkspace({
                 >
                   <span className="inline-flex items-center gap-2 text-[11px] font-semibold uppercase tracking-wider text-slate-300">
                     <GraduationCap className="h-3.5 w-3.5 text-teal-400" aria-hidden="true" />
-                    Graduate to Knowledge Base
+                    Save as Permanent AI Rule
                     {selectedNote.folder === PROMOTED_FOLDER && (
-                      <span className="normal-case tracking-normal font-medium text-teal-300">· already promoted</span>
+                      <span className="normal-case tracking-normal font-medium text-teal-300">· already saved</span>
                     )}
                   </span>
                   {graduateOpen ? (
@@ -679,8 +702,8 @@ export default function NotesWorkspace({
                       <div className="flex flex-wrap gap-1.5">
                         {(
                           [
-                            { value: 'resource', label: 'Resource (references/*.md, verbatim)' },
-                            { value: 'skill', label: 'Skill (SKILL.md)' },
+                            { value: 'resource', label: 'Reference (kept word-for-word)' },
+                            { value: 'skill', label: 'Coaching skill' },
                           ] as const
                         ).map((m) => (
                           <button
@@ -701,7 +724,7 @@ export default function NotesWorkspace({
                     </fieldset>
                     <div className="flex flex-col gap-1">
                       <label htmlFor="graduate-target-repo" className="text-[11px] font-semibold text-slate-400">
-                        Target repo
+                        Which AI coach
                       </label>
                       <select
                         id="graduate-target-repo"
@@ -724,7 +747,7 @@ export default function NotesWorkspace({
                         className="inline-flex items-center justify-center gap-1.5 min-h-[32px] px-3.5 py-1.5 rounded-lg bg-teal-600 hover:bg-teal-500 text-white text-xs font-semibold disabled:opacity-50"
                       >
                         <GraduationCap className="h-3.5 w-3.5" aria-hidden="true" />
-                        <span>{isStagingPromotion ? 'Staging...' : 'Stage Promotion (Needs You)'}</span>
+                        <span>{isStagingPromotion ? 'Sending...' : 'Save as Permanent AI Rule'}</span>
                       </button>
                       <p className="text-[11px] text-slate-500">
                         Wording is kept verbatim. Nothing is written until you approve the draft.

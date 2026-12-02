@@ -6,7 +6,6 @@ import {
   AgentJobType,
   AgentSettings,
   AgentVenture,
-  CreditEstimate,
   LeadRecord,
   Project,
   L10HitlItems,
@@ -27,22 +26,17 @@ import L10BriefHitlPanel from './L10BriefHitlPanel';
 import {
   AlertTriangle,
   Archive,
-  BookMarked,
   Bot,
   CalendarClock,
   Check,
   CheckCircle2,
-  ChevronDown,
   ChevronRight,
   Clock,
-  Coins,
   Code2,
   Copy,
   ExternalLink,
   FileText,
-  GitBranch,
   GraduationCap,
-  Hammer,
   Mail,
   MessageSquare,
   Mic,
@@ -60,10 +54,9 @@ import {
   Users,
   Webhook,
   X,
-  Zap,
 } from 'lucide-react';
 
-type SubTabId = 'needs_you' | 'briefs' | 'more';
+type SubTabId = 'needs_you' | 'briefs';
 type MoreSectionId = 'ventures' | 'history' | 'settings';
 
 const BRIEF_JOB_TYPES = ['training_brief', 'l10_brief'];
@@ -72,8 +65,8 @@ const ARCHIVED_BRIEF_STATUSES = ['executed', 'rejected'];
 type BriefCategoryId = 'classroom' | 'case_management' | 'program_archive';
 
 const BRIEF_CATEGORIES: { id: BriefCategoryId; label: string }[] = [
-  { id: 'classroom', label: 'Classroom & CM HITL (By Center)' },
-  { id: 'case_management', label: 'Case Management HITL' },
+  { id: 'classroom', label: 'Classroom Coaching (By Center)' },
+  { id: 'case_management', label: 'Case Management' },
   { id: 'program_archive', label: 'Program Briefs Archive' },
 ];
 
@@ -112,25 +105,36 @@ function recurringWho(r: RecurringIssue): string {
     : entity;
 }
 
-/** Prominent amber/rose alert for flags that also appeared in prior briefs — always with Who + When. */
+/** Leading chevron that rotates when its parent `<details>` (with `group`) is open. */
+function CaretIcon({ className = '' }: { className?: string }) {
+  return (
+    <ChevronRight
+      className={`h-4 w-4 shrink-0 text-slate-400 transition-transform group-open:rotate-90 ${className}`}
+      aria-hidden="true"
+    />
+  );
+}
+
+const SUMMARY_CLASSES =
+  'list-none [&::-webkit-details-marker]:hidden cursor-pointer select-none flex items-center gap-2 min-h-[40px] px-3 py-2 rounded-xl text-xs font-semibold text-slate-200 hover:bg-white/[0.04] focus-visible:outline focus-visible:outline-2 focus-visible:outline-indigo-400';
+
+/** Collapsible "Recurring Patterns" caret for flags that also appeared in prior briefs — always with Who + When. */
 function RecurringIssuesBanner({ issues }: { issues: RecurringIssue[] }) {
   if (!issues.length) return null;
   const maxCount = Math.max(...issues.map((r) => Number(r.occurrences) || 0));
   const severe = maxCount >= 3;
   return (
-    <section
-      role="alert"
-      aria-label="Recurring issues"
-      className={`rounded-xl border p-3 space-y-2 ${
+    <details
+      className={`group rounded-xl border ${
         severe ? 'bg-rose-950/30 border-rose-500/40' : 'bg-amber-950/25 border-amber-500/35'
       }`}
     >
-      <div className="flex items-center gap-2">
+      <summary className={SUMMARY_CLASSES}>
+        <CaretIcon />
         <AlertTriangle className={`h-4 w-4 shrink-0 ${severe ? 'text-rose-400' : 'text-amber-400'}`} aria-hidden="true" />
-        <h4 className={`text-xs font-bold uppercase tracking-wider ${severe ? 'text-rose-200' : 'text-amber-200'}`}>
-          Recurring Issues ({issues.length})
-        </h4>
-      </div>
+        <span className={severe ? 'text-rose-200' : 'text-amber-200'}>Recurring Patterns ({issues.length})</span>
+      </summary>
+      <div className="px-3 pb-3">
       <ul className="space-y-2">
         {issues.map((r, i) => {
           const who = recurringWho(r);
@@ -167,7 +171,8 @@ function RecurringIssuesBanner({ issues }: { issues: RecurringIssue[] }) {
           );
         })}
       </ul>
-    </section>
+      </div>
+    </details>
   );
 }
 
@@ -200,7 +205,7 @@ function getApprovalEffect(
     const shortName = firstNameOf(toName || to) || 'Recipient';
     return {
       tone: 'send',
-      banner: `✉️ SENDS EMAIL IMMEDIATELY: Sends 1 Gmail message to ${toName || to} (${to}).`,
+      banner: `✉️ Sends 1 email right away to ${toName || to} (${to}).`,
       buttonLabel: `Send Email to ${shortName}`,
     };
   }
@@ -209,7 +214,7 @@ function getApprovalEffect(
       String(opts.slackDraft.recipientName || payload.recipientName || payload.recipientQuery || '').trim() || 'recipient';
     return {
       tone: 'send',
-      banner: `💬 SENDS SLACK DM IMMEDIATELY: Sends 1 Slack message to ${recipient}.`,
+      banner: `💬 Sends 1 Slack message right away to ${recipient}.`,
       buttonLabel: `Send Slack DM to ${recipient}`,
     };
   }
@@ -222,14 +227,14 @@ function getApprovalEffect(
       if (k === 0) {
         return {
           tone: 'internal',
-          banner: '🔒 INTERNAL SAVE ONLY — Will NOT email or Slack anyone. Saves your HITL decisions and archives this brief.',
-          buttonLabel: 'Save HITL Review (No Messages Sent)',
+          banner: '🔒 Saves your coaching decisions and archives this brief. Nobody gets an email or Slack message.',
+          buttonLabel: 'Save Review (No Messages Sent)',
         };
       }
       const names = checked.map((c) => String(c.recipientName || '').trim()).filter(Boolean).join(', ');
       return {
         tone: 'stage',
-        banner: `📋 STAGES ${k} SLACK DRAFT(S) (${names}) — Will NOT send Slack messages yet; each becomes its own 1-tap Slack card.`,
+        banner: `📋 Saves your review and creates ${k} Slack draft${k > 1 ? 's' : ''} (${names}). Nothing is sent yet — each draft becomes its own card for you to approve.`,
         buttonLabel: `Save Review & Stage ${k} Slack Draft${k > 1 ? 's' : ''}`,
       };
     }
@@ -241,19 +246,14 @@ function getApprovalEffect(
         (items?.openLoops || []).filter((i) => i.decision === 'stage_checkin').length;
       return {
         tone: sCount > 0 ? 'stage' : 'internal',
-        banner: `✅ INTERNAL + STAGING: Adds ${t} To-Do(s) to your list${
-          sCount > 0 ? ` and stages ${sCount} draft message card(s) (nothing sent yet)` : ' — Will NOT email or Slack anyone'
+        banner: `✅ Adds ${t} task${t === 1 ? '' : 's'} to your list${
+          sCount > 0 ? ` and creates ${sCount} Slack draft${sCount === 1 ? '' : 's'} for you to review (nothing is sent yet)` : '. Nobody gets an email or Slack message'
         }.`,
-        buttonLabel: `Save L10 Decisions (${t} To-Dos${sCount > 0 ? `, ${sCount} Drafts` : ', No Messages'})`,
+        buttonLabel: `Save Meeting Decisions (${t} Task${t === 1 ? '' : 's'}${sCount > 0 ? `, ${sCount} Draft${sCount === 1 ? '' : 's'}` : ', No Messages'})`,
       };
     }
-    case 'code_change':
-      return {
-        tone: 'internal',
-        banner: `💻 LOCAL GIT COMMIT${payload.pushOnApprove ? ' + PUSH' : ' ONLY'} — Will NOT email or Slack anyone.`,
-      };
     case 'knowledge_promote':
-      return { tone: 'internal', banner: '🧠 LOCAL KNOWLEDGE BASE SAVE — Will NOT email or Slack anyone.' };
+      return { tone: 'internal', banner: '🧠 Saves this as a permanent AI rule. Nobody gets an email or Slack message.' };
     default:
       return null;
   }
@@ -265,16 +265,94 @@ const APPROVAL_EFFECT_CLASSES: Record<ApprovalEffectTone, string> = {
   internal: 'bg-emerald-500/10 border-emerald-400/40 text-emerald-100',
 };
 
-function ApprovalEffectBanner({ effect }: { effect: ApprovalEffect | null }) {
-  if (!effect) return null;
+function ApprovalEffectBanner({
+  effect,
+  buttonLabel,
+  fallback,
+}: {
+  effect: ApprovalEffect | null;
+  buttonLabel: string;
+  fallback?: string;
+}) {
+  const text = effect?.banner || fallback;
+  if (!text) return null;
   return (
     <div
       role="note"
-      aria-label="What approving will do"
-      className={`rounded-xl border px-3 py-2.5 text-xs leading-snug ${APPROVAL_EFFECT_CLASSES[effect.tone]}`}
+      aria-label={`What happens when you click ${buttonLabel}`}
+      className={`rounded-xl border px-3 py-2.5 text-xs leading-snug ${
+        APPROVAL_EFFECT_CLASSES[effect?.tone || 'internal']
+      }`}
     >
-      <span className="block text-[10px] font-bold uppercase tracking-wider opacity-80">What Approving Will Do:</span>
-      <span className="font-semibold break-words">{effect.banner}</span>
+      <span className="block text-[10px] font-bold uppercase tracking-wider opacity-80">
+        What happens when you click &ldquo;{buttonLabel}&rdquo;:
+      </span>
+      <span className="font-semibold break-words">{text}</span>
+    </div>
+  );
+}
+
+type CardFrame = { accent: string; label: string };
+
+/** Plain-English type badge + colored top accent so every card has an unmistakable start. */
+function getCardFrame(job: AgentJob): CardFrame {
+  if (job.job_type === 'training_brief') return { accent: 'border-t-emerald-500', label: 'Training & CM Brief' };
+  if (job.job_type === 'l10_brief') return { accent: 'border-t-amber-500', label: 'L10 Meeting Brief' };
+  if (isSlackJob(job)) return { accent: 'border-t-fuchsia-500', label: 'Slack Draft' };
+  if (isEmailJob(job)) return { accent: 'border-t-indigo-500', label: 'Email Draft' };
+  return { accent: 'border-t-slate-500', label: getJobTypeLabel(job) };
+}
+
+function formatCardDate(job: AgentJob, payload: Record<string, unknown>): string {
+  if (payload.briefDate) return String(payload.briefDate);
+  const iso = job.updated_at || job.created_at;
+  if (!iso) return '';
+  const d = new Date(iso);
+  return Number.isNaN(d.getTime())
+    ? ''
+    : d.toLocaleDateString(undefined, { weekday: 'short', month: 'short', day: 'numeric', year: 'numeric' });
+}
+
+function CardHeaderBand({
+  index,
+  total,
+  frame,
+  date,
+  title,
+  titleId,
+  children,
+}: {
+  index: number;
+  total: number;
+  frame: CardFrame;
+  date: string;
+  title: string;
+  titleId: string;
+  children?: React.ReactNode;
+}) {
+  return (
+    <header className="bg-[#1C212E] border-b border-white/10 px-5 py-3.5 space-y-1.5">
+      <div className="flex items-center gap-2 flex-wrap">
+        <span className="px-2 py-0.5 rounded-full bg-white text-slate-950 text-[10px] font-extrabold tracking-wider">
+          CARD {index} OF {total}
+        </span>
+        <span className="px-2 py-0.5 rounded-md bg-white/[0.08] text-slate-100 text-[11px] font-semibold">{frame.label}</span>
+        {date && <span className="text-[11px] text-slate-400">{date}</span>}
+        {children}
+      </div>
+      <h3 id={titleId} className="text-sm sm:text-base font-bold text-white break-words">
+        {title}
+      </h3>
+    </header>
+  );
+}
+
+function EndOfCardDivider({ index }: { index: number }) {
+  return (
+    <div role="separator" aria-label={`End of card ${index}`} className="flex items-center gap-3 text-[11px] text-slate-500">
+      <span className="h-px flex-1 bg-white/[0.08]" />
+      <span>— End of Card {index} —</span>
+      <span className="h-px flex-1 bg-white/[0.08]" />
     </div>
   );
 }
@@ -380,18 +458,6 @@ const ROLE_LABELS: Record<string, string> = {
   builder: 'AI Builder',
 };
 
-const CODE_REPO_OPTIONS: { id: string; label: string }[] = [
-  { id: 'todo', label: 'ToDo Webapp' },
-  { id: 'turn90', label: 'Turn90' },
-  { id: 'synapse', label: 'SYNAPSE App' },
-  { id: 'liturgy', label: 'Liturgy App' },
-  { id: 'resource', label: 'Resource App' },
-];
-
-const CODE_REPO_LABELS: Record<string, string> = Object.fromEntries(
-  CODE_REPO_OPTIONS.map((r) => [r.id, r.label])
-);
-
 function formatRelativeTime(iso?: string | null): string {
   if (!iso) return 'Never';
   const ts = new Date(iso).getTime();
@@ -436,18 +502,8 @@ const JOB_TYPE_LABELS: Record<string, string> = {
   code_change: 'Build',
   training_brief: 'Training Brief',
   l10_brief: 'L10 Brief',
-  knowledge_promote: 'Knowledge',
+  knowledge_promote: 'Permanent AI Rule',
   knowledge_rule_save: 'Coaching Rule',
-};
-
-const JOB_TYPE_PILL_CLASSES: Record<string, string> = {
-  code_change: 'bg-sky-500/20 text-sky-300',
-  slack_message: 'bg-fuchsia-500/20 text-fuchsia-300',
-  email_outreach: 'bg-emerald-500/15 text-emerald-300',
-  training_brief: 'bg-emerald-500/20 text-emerald-300',
-  l10_brief: 'bg-amber-500/15 text-amber-200',
-  knowledge_promote: 'bg-teal-500/20 text-teal-300',
-  knowledge_rule_save: 'bg-indigo-500/20 text-indigo-300',
 };
 
 function getJobTypeLabel(job: AgentJob): string {
@@ -490,14 +546,6 @@ function getJobSummary(job: AgentJob, payload: Record<string, any>): string {
     return truncateLine(`To ${payload.toName || payload.to || '—'} · ${payload.subject || job.title}`);
   }
   switch (job.job_type) {
-    case 'code_change': {
-      const repo = CODE_REPO_LABELS[payload.targetRepo] || 'ToDo Webapp';
-      const files = Array.isArray(payload.changedFiles) ? payload.changedFiles.length : null;
-      const mode = payload.executionMode === 'claude_direct' ? 'Direct Claude Code' : 'Antigravity → Claude Code';
-      return truncateLine(
-        `${repo} · ${mode}${files === null ? '' : ` · ${files} file${files === 1 ? '' : 's'} changed`}${payload.claudeTimedOut ? ' · timed out' : ''}`
-      );
-    }
     case 'training_brief': {
       const c = Array.isArray(payload.classroomHitlItems) ? payload.classroomHitlItems.length : 0;
       const cm = Array.isArray(payload.cmHitlItems) ? payload.cmHitlItems.length : 0;
@@ -519,39 +567,10 @@ function getJobSummary(job: AgentJob, payload: Record<string, any>): string {
     case 'lead_search':
       return truncateLine(`${(payload.leads || []).length} prospects for "${payload.query || job.title}"`);
     case 'knowledge_promote':
-      return truncateLine(
-        `${payload.mode === 'skill' ? 'Skill' : 'Resource'} → ${payload.targetRepo || 'Training-Agent'}${payload.targetPath ? ` · ${payload.targetPath}` : ''}`
-      );
+      return 'Save as Permanent AI Rule for your AI Coach';
     default:
       return truncateLine(firstMarkdownLine(job.output_markdown) || job.prompt || '');
   }
-}
-
-const CREDIT_TIER_CLASSES: Record<string, string> = {
-  Low: 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30',
-  Medium: 'bg-amber-500/15 text-amber-200 border-amber-500/30',
-  High: 'bg-rose-500/15 text-rose-300 border-rose-500/30',
-};
-
-function CreditEstimateBadge({ estimate }: { estimate?: CreditEstimate | null }) {
-  if (!estimate || !estimate.tier) return null;
-  return (
-    <span
-      title={estimate.summary}
-      className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md border text-[10px] font-semibold ${
-        CREDIT_TIER_CLASSES[estimate.tier] || CREDIT_TIER_CLASSES.Medium
-      }`}
-    >
-      <Coins className="h-2.5 w-2.5" aria-hidden="true" />
-      <span>
-        Est. Credits / Cost: {estimate.tier} · {estimate.estimatedCostUsd}
-      </span>
-      <span className="sr-only">
-        {' '}
-        ({estimate.estimatedTokens} via {estimate.runner})
-      </span>
-    </span>
-  );
 }
 
 type MoreSectionProps = {
@@ -560,38 +579,26 @@ type MoreSectionProps = {
   icon: React.ReactNode;
   badge?: React.ReactNode;
   open: boolean;
-  onToggle: () => void;
+  onToggle: (open: boolean) => void;
   children: React.ReactNode;
 };
 
 function MoreSection({ id, title, icon, badge, open, onToggle, children }: MoreSectionProps) {
-  const regionId = `aiceo-more-${id}`;
   return (
-    <section className="rounded-2xl bg-[#151820]/60 border border-white/[0.08]">
-      <h2 className="m-0">
-        <button
-          type="button"
-          aria-expanded={open}
-          aria-controls={regionId}
-          onClick={onToggle}
-          className="w-full flex items-center justify-between gap-2 px-4 py-3 text-left text-sm font-bold text-white hover:bg-white/[0.03] rounded-2xl"
-        >
-          <span className="flex items-center gap-2">
-            {icon}
-            <span>{title}</span>
-            {badge}
-          </span>
-          {open ? (
-            <ChevronDown className="h-4 w-4 text-slate-400" aria-hidden="true" />
-          ) : (
-            <ChevronRight className="h-4 w-4 text-slate-400" aria-hidden="true" />
-          )}
-        </button>
-      </h2>
-      <div id={regionId} hidden={!open} className="border-t border-white/[0.06]">
-        {children}
-      </div>
-    </section>
+    <details
+      id={`aiceo-more-${id}`}
+      open={open}
+      onToggle={(e) => onToggle(e.currentTarget.open)}
+      className="group rounded-2xl bg-[#111318]/60 border border-white/[0.08]"
+    >
+      <summary className={`${SUMMARY_CLASSES} px-4 text-sm font-bold text-white`}>
+        <CaretIcon />
+        {icon}
+        <span>{title}</span>
+        {badge}
+      </summary>
+      <div className="border-t border-white/[0.06]">{children}</div>
+    </details>
   );
 }
 
@@ -614,7 +621,6 @@ export default function AICeoWorkspace({
   const tabRefs = useRef<Record<SubTabId, HTMLButtonElement | null>>({
     needs_you: null,
     briefs: null,
-    more: null,
   });
 
   // Launch Venture Form State
@@ -644,14 +650,10 @@ export default function AICeoWorkspace({
   const [busyJobIds, setBusyJobIds] = useState<Record<string, boolean>>({});
   const [slackDrafts, setSlackDrafts] = useState<Record<string, { recipientName: string; messageText: string }>>({});
 
-  // Quick Actions & App Builder State
-  const [quickPanel, setQuickPanel] = useState<'none' | 'code' | 'slack'>('none');
-  const [codeRepo, setCodeRepo] = useState('todo');
-  const [codeMode, setCodeMode] = useState<'antigravity_claude' | 'claude_direct'>('antigravity_claude');
-  const [codeTitle, setCodeTitle] = useState('');
-  const [codeSpec, setCodeSpec] = useState('');
-  const [codePushOnApprove, setCodePushOnApprove] = useState(false);
-  const [codeFormError, setCodeFormError] = useState<string | null>(null);
+  // Settings & Manual Tools panel State
+  const [settingsPanelOpen, setSettingsPanelOpen] = useState(false);
+  const settingsPanelRef = useRef<HTMLDetailsElement | null>(null);
+  const [quickPanel, setQuickPanel] = useState<'none' | 'slack'>('none');
   const [stageSlackRecipient, setStageSlackRecipient] = useState('');
   const [stageSlackText, setStageSlackText] = useState('');
   const [stageSlackError, setStageSlackError] = useState<string | null>(null);
@@ -665,8 +667,6 @@ export default function AICeoWorkspace({
   const [quickEmailPrompt, setQuickEmailPrompt] = useState('');
 
   // Activity Filter State
-  const [expandedNeedsBriefIds, setExpandedNeedsBriefIds] = useState<Record<string, boolean>>({});
-  const [expandedDetailIds, setExpandedDetailIds] = useState<Record<string, boolean>>({});
   const [openMoreSections, setOpenMoreSections] = useState<Record<MoreSectionId, boolean>>({
     ventures: false,
     history: false,
@@ -675,11 +675,10 @@ export default function AICeoWorkspace({
   const [isSavingSmsToggle, setIsSavingSmsToggle] = useState(false);
   const [expandedActivityJobId, setExpandedActivityJobId] = useState<string | null>(null);
   const [activityFilter, setActivityFilter] = useState<'all' | 'active' | 'executed' | 'failed' | 'rejected'>('all');
-  const [briefsFilter, setBriefsFilter] = useState<'active' | 'archived'>('active');
+  const [briefsFilter, setBriefsFilter] = useState<'active' | 'archived'>('archived');
   const [briefCategory, setBriefCategory] = useState<BriefCategoryId>('classroom');
   const [briefCenter, setBriefCenter] = useState<string>('All');
   const [briefSearch, setBriefSearch] = useState('');
-  const [expandedBriefTabIds, setExpandedBriefTabIds] = useState<Record<string, boolean>>({});
   const payloadPersistTimers = useRef<Record<string, ReturnType<typeof setTimeout>>>({});
 
   // Connections / Rerun Coworker Form State
@@ -714,7 +713,10 @@ export default function AICeoWorkspace({
   );
 
   const needsYouJobs = useMemo(
-    () => jobs.filter((j) => j.status === 'needs_approval' || j.status === 'failed'),
+    () =>
+      jobs.filter(
+        (j) => (j.status === 'needs_approval' || j.status === 'failed') && j.job_type !== 'code_change'
+      ),
     [jobs]
   );
 
@@ -749,13 +751,8 @@ export default function AICeoWorkspace({
     });
   }, [statusFilteredBriefJobs, briefCategory, briefCenter, briefSearch]);
 
-  const activeBriefCount = useMemo(
-    () => jobs.filter((j) => BRIEF_JOB_TYPES.includes(j.job_type) && !ARCHIVED_BRIEF_STATUSES.includes(j.status)).length,
-    [jobs]
-  );
-
   const pendingApprovalCount = useMemo(
-    () => jobs.filter((j) => j.status === 'needs_approval').length,
+    () => jobs.filter((j) => j.status === 'needs_approval' && j.job_type !== 'code_change').length,
     [jobs]
   );
 
@@ -808,9 +805,8 @@ export default function AICeoWorkspace({
 
   // Accessible Tablist Keyboard Handler (roving tabindex + selection follows focus + scrollIntoView)
   const subTabs: { id: SubTabId; label: string; count?: number }[] = [
-    { id: 'needs_you', label: 'Needs You', count: needsYouJobs.length },
-    { id: 'briefs', label: 'Briefs', count: activeBriefCount },
-    { id: 'more', label: 'More' },
+    { id: 'needs_you', label: `Needs Your Review (${needsYouJobs.length})` },
+    { id: 'briefs', label: 'Past Briefs' },
   ];
 
   const selectSubTab = (tabId: SubTabId, focusTab = false) => {
@@ -822,14 +818,15 @@ export default function AICeoWorkspace({
     }
   };
 
-  /** Jump to the More tab with one collapsible section opened (Projects, History, Settings). */
+  /** Open the Settings & Manual Tools panel with one section expanded (Projects, History, Settings). */
   const openMoreSection = (section: MoreSectionId) => {
     setOpenMoreSections((prev) => ({ ...prev, [section]: true }));
-    selectSubTab('more');
+    setSettingsPanelOpen(true);
+    requestAnimationFrame(() => settingsPanelRef.current?.scrollIntoView({ block: 'start', behavior: 'smooth' }));
   };
 
-  const toggleMoreSection = (section: MoreSectionId) => {
-    setOpenMoreSections((prev) => ({ ...prev, [section]: !prev[section] }));
+  const setMoreSectionOpen = (section: MoreSectionId, open: boolean) => {
+    setOpenMoreSections((prev) => (prev[section] === open ? prev : { ...prev, [section]: open }));
   };
 
   const smsNudgesEnabled = settings.sms_nudges_enabled !== false;
@@ -1116,14 +1113,14 @@ export default function AICeoWorkspace({
       ...CLASSROOM_BRIEF_CENTERS.map((center) => ({
         agentRole: 'trainer',
         jobType: 'training_brief',
-        title: `Classroom HITL Brief — ${center} (${date})`,
+        title: `Classroom Coaching Brief — ${center} (${date})`,
         prompt: `Generate the Daily Classroom HITL Brief for the ${center} center from local Turn90 feedback sources.`,
         outputPayload: { days: 7, onDemand: true, briefScope: 'classroom_center', center },
       })),
       {
         agentRole: 'trainer',
         jobType: 'training_brief',
-        title: `Case Management HITL Brief — ${date}`,
+        title: `Case Management Coaching Brief — ${date}`,
         prompt: 'Generate the Daily Case Management HITL Brief from local Turn90 feedback sources.',
         outputPayload: { days: 7, onDemand: true, briefScope: 'case_management' },
       },
@@ -1143,8 +1140,8 @@ export default function AICeoWorkspace({
       }
       showStatus(
         queued === bodies.length
-          ? `Queued ${queued} HITL briefs (4 centers + Case Management) — they will land in Needs You when ready.`
-          : `Queued ${queued}/${bodies.length} HITL briefs. Last error: ${lastError}`
+          ? `Queued ${queued} coaching briefs (4 centers + Case Management) — they will show up in Needs Your Review when ready.`
+          : `Queued ${queued} of ${bodies.length} coaching briefs. Last problem: ${lastError}`
       );
       await onRefresh();
     } finally {
@@ -1164,44 +1161,8 @@ export default function AICeoWorkspace({
           prompt: `Prepare the ${label} pre-meeting brief.`,
           outputPayload: { l10Type, onDemand: true },
         },
-        `Queued ${label} brief — it will land in Needs You when ready.`
+        `Queued ${label} brief — it will show up in Needs Your Review when ready.`
       );
-    } finally {
-      setIsQuickSubmitting(false);
-    }
-  };
-
-  const handleSubmitCodeChange = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!codeSpec.trim()) {
-      setCodeFormError('Describe the change you want Claude Code to make.');
-      return;
-    }
-    setCodeFormError(null);
-    setIsQuickSubmitting(true);
-    try {
-      const title = codeTitle.trim() || codeSpec.trim().split('\n')[0].slice(0, 80);
-      const ok = await createAgentJob(
-        {
-          agentRole: 'builder',
-          jobType: 'code_change',
-          title,
-          prompt: codeSpec.trim(),
-          outputPayload: {
-            targetRepo: codeRepo,
-            executionMode: codeMode,
-            verbatimSpec: codeSpec.trim(),
-            pushOnApprove: codePushOnApprove,
-          },
-        },
-        `Queued code change for ${CODE_REPO_LABELS[codeRepo] || codeRepo} — review the diff in Needs You before anything is committed.`
-      );
-      if (ok) {
-        setCodeTitle('');
-        setCodeSpec('');
-        setCodePushOnApprove(false);
-        setQuickPanel('none');
-      }
     } finally {
       setIsQuickSubmitting(false);
     }
@@ -1228,7 +1189,7 @@ export default function AICeoWorkspace({
           status: 'queued',
           outputPayload: { isSlack: true, recipientName: recipient, recipientQuery: recipient, messageText: text },
         },
-        `Staged Slack draft for ${recipient} — approve it in Needs You to send.`
+        `Created a Slack draft for ${recipient} — approve it in Needs Your Review to send.`
       );
       if (ok) {
         setStageSlackRecipient('');
@@ -1422,12 +1383,10 @@ export default function AICeoWorkspace({
           ? `Approved — sending email to ${nextPayload.to} via Gmail right now.`
           : isSlackJob(job)
           ? `Approved — sending Slack DM to ${nextPayload.recipientName} now.`
-          : job.job_type === 'code_change'
-          ? `Approved — committing "${job.title}" now.`
           : job.job_type === 'l10_brief'
-          ? `Approved — creating checked to-dos and staging outreach cards for "${job.title}".`
+          ? `Approved — adding checked tasks and creating Slack drafts for "${job.title}".`
           : job.job_type === 'knowledge_promote'
-          ? `Approved — writing and committing "${job.title}" to the knowledge base.`
+          ? `Approved — saving "${job.title}" as a permanent AI rule.`
           : `Approved "${job.title}" — executing in background.`
       );
       await onRefresh();
@@ -1695,74 +1654,25 @@ export default function AICeoWorkspace({
 
   return (
     <main className="flex-1 min-h-0 flex flex-col overflow-hidden bg-[#111318]">
-      {/* Header & Live Capabilities Strip */}
+      {/* Header */}
       <header className="px-4 md:px-5 py-3 border-b border-white/[0.06] space-y-2.5 shrink-0">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
           <div>
             <h1 className="text-base font-bold text-white flex items-center gap-2">
               <Bot className="h-4 w-4 text-indigo-400" />
-              <span>AI CEO & Autonomous Workforce</span>
+              <span>Briefs &amp; Approvals</span>
               {pendingApprovalCount > 0 && (
                 <span className="px-2 py-0.5 rounded-full bg-amber-500/20 text-amber-300 text-[11px] font-semibold">
-                  {pendingApprovalCount} Needs You
+                  {pendingApprovalCount} waiting for you
                 </span>
               )}
             </h1>
             <p className="hidden sm:block text-[11px] text-slate-500 mt-0.5">
-              Launch ideas, source prospects via LeadOcean, orchestrate Rerun coworkers, and auto-send approved emails via Gmail.
+              Review briefs and drafts one card at a time. Nothing is sent until you approve it.
             </p>
           </div>
 
           <div className="flex items-center gap-2 flex-wrap">
-            <span
-              className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-medium border ${
-                daemonOnline
-                  ? 'bg-emerald-500/10 text-emerald-300 border-emerald-500/30'
-                  : 'bg-amber-500/10 text-amber-300 border-amber-500/30'
-              }`}
-              title={`Last heartbeat: ${formatRelativeTime(settings.daemon_heartbeat_at)}`}
-            >
-              <span
-                className={`h-1.5 w-1.5 rounded-full ${
-                  daemonOnline ? 'bg-emerald-400' : 'bg-amber-400'
-                }`}
-              />
-              <span>{daemonOnline ? 'Daemon Online' : 'Daemon Offline'}</span>
-            </span>
-
-            <span
-              className={`inline-flex items-center gap-1 px-2 py-1 rounded-full text-[11px] font-medium border ${
-                caps.gmailSendReady
-                  ? 'bg-emerald-500/10 text-emerald-300 border-emerald-500/25'
-                  : 'bg-white/[0.04] text-slate-400 border-white/[0.08]'
-              }`}
-            >
-              <Mail className="h-3 w-3" />
-              <span>{caps.gmailSendReady ? 'Gmail Auto-Send Ready' : 'Gmail Needs Auth'}</span>
-            </span>
-
-            <span
-              className={`inline-flex items-center gap-1 px-2 py-1 rounded-full text-[11px] font-medium border ${
-                caps.leadoceanConfigured
-                  ? 'bg-indigo-500/15 text-indigo-300 border-indigo-500/30'
-                  : 'bg-white/[0.04] text-slate-400 border-white/[0.08]'
-              }`}
-            >
-              <Users className="h-3 w-3" />
-              <span>{caps.leadoceanConfigured ? 'LeadOcean Live' : 'LeadOcean Preview'}</span>
-            </span>
-
-            <span
-              className={`inline-flex items-center gap-1 px-2 py-1 rounded-full text-[11px] font-medium border ${
-                coworkers.length > 0 || Boolean(defaultRerunUrl)
-                  ? 'bg-violet-500/15 text-violet-300 border-violet-500/30'
-                  : 'bg-white/[0.04] text-slate-400 border-white/[0.08]'
-              }`}
-            >
-              <Webhook className="h-3 w-3" />
-              <span>Rerun ({coworkers.length})</span>
-            </span>
-
             <button
               type="button"
               onClick={handleManualRefresh}
@@ -1842,235 +1752,6 @@ export default function AICeoWorkspace({
 
       {/* Scrollable Body */}
       <div className="flex-1 min-h-0 overflow-y-auto">
-        {/* Quick Actions & App Builder */}
-        <section
-          aria-labelledby="quick-actions-heading"
-          className="mx-4 md:mx-5 mt-4 rounded-2xl bg-[#151820] border border-white/[0.08] p-3 space-y-3"
-        >
-          <div className="flex items-center justify-between gap-2">
-            <h2 id="quick-actions-heading" className="text-xs font-bold text-white flex items-center gap-1.5">
-              <Zap className="h-3.5 w-3.5 text-amber-400" />
-              <span>Quick Actions & App Builder</span>
-            </h2>
-            {!daemonOnline && (
-              <span className="text-[10px] text-amber-300">Daemon offline — jobs will run when it reconnects.</span>
-            )}
-          </div>
-          <div className="flex items-center gap-2 overflow-x-auto pb-0.5">
-            <button
-              type="button"
-              onClick={() => setQuickPanel(quickPanel === 'code' ? 'none' : 'code')}
-              aria-expanded={quickPanel === 'code'}
-              className={`flex-none inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors ${
-                quickPanel === 'code'
-                  ? 'bg-sky-600 text-white'
-                  : 'bg-sky-500/15 text-sky-300 hover:bg-sky-500/25'
-              }`}
-            >
-              <Hammer className="h-3.5 w-3.5" />
-              <span>Code Change (AG + Claude Code)</span>
-            </button>
-            <button
-              type="button"
-              disabled={isQuickSubmitting}
-              onClick={handleQueueTrainingBrief}
-              className="flex-none inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-500/15 text-emerald-300 hover:bg-emerald-500/25 text-xs font-semibold disabled:opacity-50"
-            >
-              <GraduationCap className="h-3.5 w-3.5" />
-              <span>Generate Daily Training Brief Now</span>
-            </button>
-            <button
-              type="button"
-              disabled={isQuickSubmitting}
-              onClick={() => handleQueueL10Brief('program')}
-              className="flex-none inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-amber-500/15 text-amber-200 hover:bg-amber-500/25 text-xs font-semibold disabled:opacity-50"
-            >
-              <CalendarClock className="h-3.5 w-3.5" />
-              <span>Prep Program L10 (Tue)</span>
-            </button>
-            <button
-              type="button"
-              disabled={isQuickSubmitting}
-              onClick={() => handleQueueL10Brief('leadership')}
-              className="flex-none inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-amber-500/15 text-amber-200 hover:bg-amber-500/25 text-xs font-semibold disabled:opacity-50"
-            >
-              <CalendarClock className="h-3.5 w-3.5" />
-              <span>Prep Leadership L10 (Wed 12:00)</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => setQuickPanel(quickPanel === 'slack' ? 'none' : 'slack')}
-              aria-expanded={quickPanel === 'slack'}
-              className={`flex-none inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors ${
-                quickPanel === 'slack'
-                  ? 'bg-fuchsia-600 text-white'
-                  : 'bg-fuchsia-500/15 text-fuchsia-300 hover:bg-fuchsia-500/25'
-              }`}
-            >
-              <MessageSquare className="h-3.5 w-3.5" />
-              <span>Stage 1-Tap Staff Slack</span>
-            </button>
-          </div>
-
-          {quickPanel === 'code' && (
-            <form
-              onSubmit={handleSubmitCodeChange}
-              aria-label="Queue a code change"
-              className="rounded-xl bg-[#111318] border border-sky-500/25 p-3 space-y-3"
-            >
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                <div className="flex flex-col gap-1">
-                  <label htmlFor="code-repo" className="text-[11px] font-semibold text-slate-400">
-                    Repo
-                  </label>
-                  <select
-                    id="code-repo"
-                    value={codeRepo}
-                    onChange={(e) => setCodeRepo(e.target.value)}
-                    className="bg-[#1B1E26] border border-white/[0.08] rounded-lg px-2 py-2 text-xs text-slate-200 focus:outline-none focus:border-sky-500"
-                  >
-                    {CODE_REPO_OPTIONS.map((r) => (
-                      <option key={r.id} value={r.id}>
-                        {r.label}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-                <fieldset className="flex flex-col gap-1">
-                  <legend className="text-[11px] font-semibold text-slate-400">Mode</legend>
-                  <div className="flex flex-wrap items-center gap-3 pt-1.5">
-                    <label className="flex items-center gap-1.5 text-xs text-slate-200 cursor-pointer">
-                      <input
-                        type="radio"
-                        name="codeMode"
-                        checked={codeMode === 'antigravity_claude'}
-                        onChange={() => setCodeMode('antigravity_claude')}
-                        className="h-4 w-4 accent-sky-500"
-                      />
-                      <span>Antigravity Orchestrates Claude Code</span>
-                    </label>
-                    <label className="flex items-center gap-1.5 text-xs text-slate-200 cursor-pointer">
-                      <input
-                        type="radio"
-                        name="codeMode"
-                        checked={codeMode === 'claude_direct'}
-                        onChange={() => setCodeMode('claude_direct')}
-                        className="h-4 w-4 accent-sky-500"
-                      />
-                      <span>Direct Claude Code (0 AG Credits)</span>
-                    </label>
-                  </div>
-                </fieldset>
-              </div>
-              <div className="flex flex-col gap-1">
-                <label htmlFor="code-title" className="text-[11px] font-semibold text-slate-400">
-                  Title (optional)
-                </label>
-                <input
-                  id="code-title"
-                  type="text"
-                  value={codeTitle}
-                  onChange={(e) => setCodeTitle(e.target.value)}
-                  placeholder="e.g. Add Training folder shortcut to Notes"
-                  className="w-full bg-[#1B1E26] border border-white/[0.08] rounded-lg px-3 py-2 text-base sm:text-xs text-white placeholder:text-slate-500 focus:outline-none focus:border-sky-500"
-                />
-              </div>
-              <div className="flex flex-col gap-1">
-                <label htmlFor="code-spec" className="text-[11px] font-semibold text-slate-400">
-                  Spec (your words go to Claude Code verbatim)
-                </label>
-                <textarea
-                  id="code-spec"
-                  rows={4}
-                  value={codeSpec}
-                  aria-invalid={Boolean(codeFormError)}
-                  onChange={(e) => {
-                    setCodeSpec(e.target.value);
-                    if (codeFormError) setCodeFormError(null);
-                  }}
-                  className="w-full bg-[#1B1E26] border border-white/[0.08] rounded-lg px-3 py-2 text-base sm:text-xs text-slate-100 focus:outline-none focus:border-sky-500"
-                />
-                {codeFormError && <span className="text-[11px] text-rose-400">{codeFormError}</span>}
-              </div>
-              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-                <label className="flex items-center gap-2 text-[11px] text-slate-300 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={codePushOnApprove}
-                    onChange={(e) => setCodePushOnApprove(e.target.checked)}
-                    className="h-4 w-4 accent-sky-500"
-                  />
-                  <span>Push to remote after I approve the commit</span>
-                </label>
-                <div className="flex items-center gap-2">
-                  <span className="text-[10px] text-slate-500">
-                    {caps.claudeCodeReady ? 'Claude Code ready' : 'Claude Code not detected on daemon'}
-                  </span>
-                  <button
-                    type="submit"
-                    disabled={isQuickSubmitting}
-                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-sky-600 hover:bg-sky-500 text-xs font-bold text-white disabled:opacity-50"
-                  >
-                    <Play className="h-3.5 w-3.5" />
-                    <span>Queue Code Change</span>
-                  </button>
-                </div>
-              </div>
-            </form>
-          )}
-
-          {quickPanel === 'slack' && (
-            <form
-              onSubmit={handleStageSlack}
-              aria-label="Stage a Slack message for approval"
-              className="rounded-xl bg-[#111318] border border-fuchsia-500/25 p-3 space-y-3"
-            >
-              <div className="flex flex-col gap-1">
-                <label htmlFor="stage-slack-to" className="text-[11px] font-semibold text-slate-400">
-                  Staff Recipient
-                </label>
-                <input
-                  id="stage-slack-to"
-                  type="text"
-                  autoCorrect="off"
-                  autoCapitalize="none"
-                  spellCheck={false}
-                  value={stageSlackRecipient}
-                  onChange={(e) => setStageSlackRecipient(e.target.value)}
-                  placeholder="e.g. Matt, Jenn, Casey"
-                  className="w-full bg-[#1B1E26] border border-white/[0.08] rounded-lg px-3 py-2 text-base sm:text-xs text-white placeholder:text-slate-500 focus:outline-none focus:border-fuchsia-500"
-                />
-              </div>
-              <div className="flex flex-col gap-1">
-                <label htmlFor="stage-slack-text" className="text-[11px] font-semibold text-slate-400">
-                  Message
-                </label>
-                <textarea
-                  id="stage-slack-text"
-                  rows={3}
-                  value={stageSlackText}
-                  onChange={(e) => setStageSlackText(e.target.value)}
-                  className="w-full bg-[#1B1E26] border border-white/[0.08] rounded-lg px-3 py-2 text-base sm:text-xs text-slate-100 focus:outline-none focus:border-fuchsia-500"
-                />
-                {stageSlackError && <span className="text-[11px] text-rose-400">{stageSlackError}</span>}
-              </div>
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-[10px] text-slate-500">
-                  Lands in Needs You as a draft — nothing sends until you tap Approve.
-                </span>
-                <button
-                  type="submit"
-                  disabled={isQuickSubmitting}
-                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-fuchsia-600 hover:bg-fuchsia-500 text-xs font-bold text-white disabled:opacity-50"
-                >
-                  <MessageSquare className="h-3.5 w-3.5" />
-                  <span>Stage Draft</span>
-                </button>
-              </div>
-            </form>
-          )}
-        </section>
-
         {/* One-time Supabase Migration Card */}
         {needsMigration && (
           <section className="mx-4 md:mx-5 mt-4 p-4 rounded-2xl bg-amber-500/10 border border-amber-500/30 space-y-3">
@@ -2122,1128 +1803,223 @@ export default function AICeoWorkspace({
           </section>
         )}
 
-        {/* TAB 1: NEEDS YOU INBOX */}
-        <div
-          role="tabpanel"
-          aria-labelledby="aiceo-tab-needs_you"
-          hidden={activeSubTab !== 'needs_you'}
-          tabIndex={activeSubTab === 'needs_you' && needsYouJobs.length === 0 ? 0 : undefined}
+        {/* Settings & Manual Tools — secondary tools collapsed by default */}
+        <details
+          ref={settingsPanelRef}
+          open={settingsPanelOpen}
+          onToggle={(e) => setSettingsPanelOpen(e.currentTarget.open)}
+          className="group mx-4 md:mx-5 mt-4 rounded-2xl bg-[#151820] border border-white/[0.08]"
         >
-          <div className="p-4 md:p-5 space-y-4">
-            {needsYouJobs.length === 0 ? (
-              <div className="rounded-2xl border border-dashed border-white/[0.1] bg-[#151820]/60 p-8 text-center space-y-3">
-                <CheckCircle2 className="h-8 w-8 text-emerald-400 mx-auto" />
-                <h2 className="text-sm font-bold text-white">Your Needs You Inbox is Clear</h2>
-                <p className="text-xs text-slate-400 max-w-md mx-auto">
-                  Launch a new venture idea or delegate any task from your ToDo list with the{' '}
-                  <strong className="text-slate-200">AI Assist</strong> button. Finished drafts,
-                  LeadOcean prospects, and outreach emails will land right here for 1-click approval.
-                </p>
-                <div className="pt-1 flex items-center justify-center gap-2">
-                  <button
-                    type="button"
-                    onClick={() => openMoreSection('ventures')}
-                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-xs font-semibold text-white"
-                  >
-                    <Rocket className="h-3.5 w-3.5" />
-                    <span>Launch New Venture</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => openMoreSection('settings')}
-                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-white/[0.06] hover:bg-white/[0.1] text-xs font-medium text-slate-200"
-                  >
-                    <Webhook className="h-3.5 w-3.5" />
-                    <span>Setup Gmail & Rerun</span>
-                  </button>
-                </div>
-              </div>
-            ) : (
-              needsYouJobs.map((job) => {
-                const venture = ventures.find((v) => v.id === job.venture_id);
-                const isBusy = Boolean(busyJobIds[job.id]);
-                const isEditing = editingJobId === job.id;
-                const emailMode = isEmailJob(job);
-                const emailDraft = getEmailDraftForJob(job);
-                const slackMode = isSlackJob(job);
-                const slackDraft = getSlackDraftForJob(job);
-                const payload = getPayloadForJob(job);
-                const isFailed = job.status === 'failed';
-                const isCodeChange = job.job_type === 'code_change';
-                const isTrainingBrief = job.job_type === 'training_brief';
-                const isL10Brief = job.job_type === 'l10_brief';
-                const isKnowledgePromote = job.job_type === 'knowledge_promote';
-                const summaryLine = getJobSummary(job, payload);
-                const approvalEffect = isFailed
-                  ? null
-                  : getApprovalEffect(job, payload, {
-                      emailDraft,
-                      slackDraft,
-                      l10Items: isL10Brief ? getL10ItemsForJob(job) : null,
-                    });
-                const hasStructuredHitlCards =
-                  isTrainingBrief &&
-                  ((Array.isArray(payload.classroomHitlItems) && payload.classroomHitlItems.length > 0) ||
-                    (Array.isArray(payload.cmHitlItems) && payload.cmHitlItems.length > 0));
-                const detailsOpen = Boolean(expandedDetailIds[job.id]);
-                const detailsRegionId = `job-details-${job.id}`;
-
-                return (
-                  <article
-                    key={job.id}
-                    className={`rounded-2xl border p-4 space-y-3.5 ${
-                      isFailed
-                        ? 'bg-rose-950/20 border-rose-500/35'
-                        : 'bg-[#151820] border-white/[0.08]'
-                    }`}
-                  >
-                    {/* Card Header: Title + Type pill + 1-line summary + credit badge (always visible) */}
-                    <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-2">
-                      <div className="space-y-1 min-w-0">
-                        <div className="flex items-center gap-2 flex-wrap">
-                          <span
-                            className={`px-2 py-0.5 rounded-md text-[10px] font-bold uppercase tracking-wider ${
-                              JOB_TYPE_PILL_CLASSES[job.job_type] || 'bg-indigo-500/20 text-indigo-300'
-                            }`}
-                          >
-                            {getJobTypeLabel(job)}
-                          </span>
-                          {isFailed && (
-                            <span className="px-2 py-0.5 rounded-md text-[10px] font-semibold bg-rose-500/20 text-rose-300">
-                              Failed — Action Needed
-                            </span>
-                          )}
-                          {isCodeChange && <CreditEstimateBadge estimate={payload.creditEstimate as CreditEstimate | undefined} />}
-                          {venture && (
-                            <span className="px-2 py-0.5 rounded-md bg-white/[0.06] text-slate-400 text-[10px] font-medium">
-                              {venture.name}
-                            </span>
-                          )}
-                          <span className="text-[10px] text-slate-500">
-                            {formatRelativeTime(job.updated_at || job.created_at)}
-                          </span>
-                        </div>
-                        <h2 className="text-sm font-bold text-white break-words">{job.title}</h2>
-                        {summaryLine && <p className="text-xs text-slate-400 break-words">{summaryLine}</p>}
-                      </div>
-
-                      <div className="flex items-center gap-1.5 shrink-0">
-                        {!emailMode && !slackMode && (
-                          <button
-                            type="button"
-                            onClick={() => {
-                              if (!isEditing && markdownDrafts[job.id] === undefined) {
-                                setMarkdownDrafts((prev) => ({ ...prev, [job.id]: job.output_markdown || '' }));
-                              }
-                              setEditingJobId(isEditing ? null : job.id);
-                            }}
-                            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-white/[0.05] hover:bg-white/[0.1] text-xs text-slate-300"
-                          >
-                            <Pencil className="h-3 w-3" />
-                            <span>{isEditing ? 'Preview' : 'Edit'}</span>
-                          </button>
-                        )}
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setRevisingJobId(revisingJobId === job.id ? null : job.id);
-                            setRevisionError(null);
-                          }}
-                          className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-white/[0.05] hover:bg-white/[0.1] text-xs text-slate-300"
-                        >
-                          <RotateCcw className="h-3 w-3" />
-                          <span>Revise</span>
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => handleRejectJob(job)}
-                          disabled={isBusy}
-                          aria-label={`Dismiss ${job.title}`}
-                          className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-white/[0.05] hover:bg-rose-500/20 text-xs text-slate-400 hover:text-rose-300"
-                        >
-                          <Trash2 className="h-3 w-3" />
-                          <span>Dismiss</span>
-                        </button>
-                      </div>
-                    </div>
-
-                    {/* Failure Banner */}
-                    {isFailed && job.execution_error && (
-                      <div className="rounded-xl bg-rose-500/15 border border-rose-500/30 px-3 py-2.5 text-xs text-rose-200 space-y-2">
-                        <div className="font-semibold flex items-center gap-1.5">
-                          <AlertTriangle className="h-3.5 w-3.5 text-rose-400 shrink-0" />
-                          <span>Error Details</span>
-                        </div>
-                        <p className="font-mono text-[11px] break-all text-rose-100">
-                          {job.execution_error}
-                        </p>
-                      </div>
-                    )}
-
-                    {/* Recurring Issues alert (training / L10 briefs) */}
-                    {(isTrainingBrief || isL10Brief) && <RecurringIssuesBanner issues={getRecurringIssues(payload)} />}
-
-                    {/* Card Body by Job Type */}
-                    {emailMode ? (
-                      <div className="rounded-xl bg-[#111318] border border-white/[0.06] p-3.5 space-y-3">
-                        {(payload.toName || payload.company || payload.title) && (
-                          <div className="flex items-center gap-2 flex-wrap text-[11px] text-slate-400">
-                            <span>Prospect:</span>
-                            <strong className="text-slate-200">{payload.toName || 'Contact'}</strong>
-                            {payload.title && <span>• {payload.title}</span>}
-                            {payload.company && <span>at {payload.company}</span>}
-                            {payload.linkedinUrl && (
-                              <a
-                                href={payload.linkedinUrl}
-                                target="_blank"
-                                rel="noreferrer"
-                                className="text-indigo-400 hover:underline inline-flex items-center gap-0.5"
-                              >
-                                <span>LinkedIn</span>
-                                <ExternalLink className="h-2.5 w-2.5" />
-                              </a>
-                            )}
-                          </div>
-                        )}
-
-                        <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                          <div className="flex flex-col gap-1">
-                            <label
-                              htmlFor={`email-to-${job.id}`}
-                              className="text-[11px] font-semibold text-slate-400"
-                            >
-                              To (Recipient Email)
-                            </label>
-                            <input
-                              id={`email-to-${job.id}`}
-                              type="email"
-                              autoCorrect="off"
-                              autoCapitalize="none"
-                              spellCheck={false}
-                              value={emailDraft.to}
-                              onChange={(e) =>
-                                setEmailDrafts((prev) => ({
-                                  ...prev,
-                                  [job.id]: { ...emailDraft, to: e.target.value },
-                                }))
-                              }
-                              placeholder="name@company.com"
-                              className="w-full min-h-[42px] bg-[#1B1E26] border border-white/[0.08] rounded-lg px-3 py-2 text-base sm:text-xs text-white placeholder:text-slate-500 focus:outline-none focus:border-indigo-500"
-                            />
-                          </div>
-
-                          <div className="flex flex-col gap-1">
-                            <label
-                              htmlFor={`email-subject-${job.id}`}
-                              className="text-[11px] font-semibold text-slate-400"
-                            >
-                              Subject
-                            </label>
-                            <input
-                              id={`email-subject-${job.id}`}
-                              type="text"
-                              value={emailDraft.subject}
-                              onChange={(e) =>
-                                setEmailDrafts((prev) => ({
-                                  ...prev,
-                                  [job.id]: { ...emailDraft, subject: e.target.value },
-                                }))
-                              }
-                              className="w-full min-h-[42px] bg-[#1B1E26] border border-white/[0.08] rounded-lg px-3 py-2 text-base sm:text-xs text-white focus:outline-none focus:border-indigo-500"
-                            />
-                          </div>
-                        </div>
-
-                        <div className="flex flex-col gap-1">
-                          <label
-                            htmlFor={`email-body-${job.id}`}
-                            className="text-[11px] font-semibold text-slate-400"
-                          >
-                            Email Body (Auto-sends immediately on Approve)
-                          </label>
-                          <textarea
-                            id={`email-body-${job.id}`}
-                            rows={6}
-                            value={emailDraft.body}
-                            onChange={(e) =>
-                              setEmailDrafts((prev) => ({
-                                ...prev,
-                                [job.id]: { ...emailDraft, body: e.target.value },
-                              }))
-                            }
-                            className="w-full bg-[#1B1E26] border border-white/[0.08] rounded-lg px-3 py-2 text-base sm:text-xs text-slate-100 leading-relaxed focus:outline-none focus:border-indigo-500"
-                          />
-                        </div>
-                      </div>
-                    ) : slackMode ? (
-                      <div className="rounded-xl bg-[#111318] border border-fuchsia-500/20 p-3.5 space-y-3">
-                        <div className="flex flex-col gap-1">
-                          <label
-                            htmlFor={`slack-to-${job.id}`}
-                            className="text-[11px] font-semibold text-slate-400"
-                          >
-                            Staff Recipient (Slack)
-                          </label>
-                          <input
-                            id={`slack-to-${job.id}`}
-                            type="text"
-                            autoCorrect="off"
-                            autoCapitalize="none"
-                            spellCheck={false}
-                            value={slackDraft.recipientName}
-                            onChange={(e) =>
-                              setSlackDrafts((prev) => ({
-                                ...prev,
-                                [job.id]: { ...slackDraft, recipientName: e.target.value },
-                              }))
-                            }
-                            placeholder="e.g. Matt"
-                            className="w-full min-h-[42px] bg-[#1B1E26] border border-white/[0.08] rounded-lg px-3 py-2 text-base sm:text-xs text-white placeholder:text-slate-500 focus:outline-none focus:border-fuchsia-500"
-                          />
-                          {payload.slackHandle && (
-                            <span className="text-[11px] text-slate-500">Resolved: @{payload.slackHandle}</span>
-                          )}
-                          {payload.resolveError && !payload.slackUserId && !payload.slackChannelId && (
-                            <span className="text-[11px] text-amber-300">
-                              Recipient not resolved yet ({String(payload.resolveError)}) — the daemon will look them up when you approve.
-                            </span>
-                          )}
-                        </div>
-                        <div className="flex flex-col gap-1">
-                          <label
-                            htmlFor={`slack-body-${job.id}`}
-                            className="text-[11px] font-semibold text-slate-400"
-                          >
-                            Message Text (sent only when you tap Approve)
-                          </label>
-                          <textarea
-                            id={`slack-body-${job.id}`}
-                            rows={5}
-                            value={slackDraft.messageText}
-                            onChange={(e) =>
-                              setSlackDrafts((prev) => ({
-                                ...prev,
-                                [job.id]: { ...slackDraft, messageText: e.target.value },
-                              }))
-                            }
-                            className="w-full bg-[#1B1E26] border border-white/[0.08] rounded-lg px-3 py-2 text-base sm:text-xs text-slate-100 leading-relaxed focus:outline-none focus:border-fuchsia-500"
-                          />
-                        </div>
-                        {payload.verbatimQuote && (
-                          <blockquote className="border-l-2 border-amber-500/60 pl-2.5 text-[11px] text-amber-200/90 italic">
-                            Verbatim (Letterly): &ldquo;{String(payload.verbatimQuote)}&rdquo;
-                          </blockquote>
-                        )}
-                      </div>
-                    ) : isEditing ? (
-                      <div className="flex flex-col gap-1">
-                        <label
-                          htmlFor={`edit-md-${job.id}`}
-                          className="text-[11px] font-semibold text-slate-400"
-                        >
-                          Edit Deliverable Markdown
-                        </label>
-                        <textarea
-                          id={`edit-md-${job.id}`}
-                          rows={10}
-                          value={markdownDrafts[job.id] ?? job.output_markdown ?? ''}
-                          onChange={(e) =>
-                            setMarkdownDrafts((prev) => ({ ...prev, [job.id]: e.target.value }))
-                          }
-                          className="w-full bg-[#111318] border border-white/[0.08] rounded-xl p-3 text-base sm:text-xs font-mono text-slate-100 focus:outline-none focus:border-indigo-500"
-                        />
-                      </div>
-                    ) : null}
-
-                    {/* Training Brief: Human-in-the-Loop review of classroom coaching + CM feedback */}
-                    {isTrainingBrief && (
-                      <TrainingBriefHitlPanel
-                        jobId={job.id}
-                        sourceJobId={job.id}
-                        classroomItems={
-                          Array.isArray(payload.classroomHitlItems)
-                            ? (payload.classroomHitlItems as TrainingBriefHitlItem[])
-                            : []
-                        }
-                        cmItems={Array.isArray(payload.cmHitlItems) ? (payload.cmHitlItems as TrainingBriefHitlItem[]) : []}
-                        onChange={(listKey, nextItems) => updateJobPayloadDraft(job, { [listKey]: nextItems })}
-                        daemonOnline={daemonOnline}
-                        onAskQuestion={(listKey, itemIdx, question, opts) =>
-                          askHitlQuestion(job, listKey, itemIdx, question, opts)
-                        }
-                      />
-                    )}
-
-                    {/* L10 Brief: structured HITL decisions (IDS, To-Dos, Open Loops, Rocks & Headlines) */}
-                    {isL10Brief && (
-                      <L10BriefHitlPanel
-                        jobId={job.id}
-                        items={getL10ItemsForJob(job)}
-                        readOnly={isFailed}
-                        onChange={(next) => updateJobPayloadDraft(job, { l10HitlItems: next })}
-                      />
-                    )}
-
-                    {/* Training Brief: optional 1-tap Slack coaching check-ins */}
-                    {isTrainingBrief &&
-                      Array.isArray(payload.proposedSlackCheckins) &&
-                      payload.proposedSlackCheckins.length > 0 && (
-                        <fieldset className="rounded-xl bg-[#111318] border border-white/[0.06] p-3 space-y-2">
-                          <legend className="px-1 text-[11px] font-semibold uppercase tracking-wider text-slate-400">
-                            Optional Staff Slack Check-ins (each becomes its own 1-tap approval card)
-                          </legend>
-                          {(payload.proposedSlackCheckins as { recipientName: string; messageText: string; selected?: boolean }[]).map(
-                            (c, idx) => {
-                              const cid = `checkin-${job.id}-${idx}`;
-                              return (
-                                <div key={cid} className="flex items-start gap-2">
-                                  <input
-                                    id={cid}
-                                    type="checkbox"
-                                    checked={c.selected === true}
-                                    onChange={(e) => {
-                                      const next = [...payload.proposedSlackCheckins];
-                                      next[idx] = { ...c, selected: e.target.checked };
-                                      updateJobPayloadDraft(job, { proposedSlackCheckins: next });
-                                    }}
-                                    className="mt-0.5 h-4 w-4 accent-fuchsia-500 shrink-0"
-                                  />
-                                  <label htmlFor={cid} className="text-xs text-slate-200 cursor-pointer">
-                                    <span className="text-fuchsia-300 font-semibold mr-1">{c.recipientName}:</span>
-                                    <span>{c.messageText}</span>
-                                  </label>
-                                </div>
-                              );
-                            }
-                          )}
-                        </fieldset>
-                      )}
-
-                    {/* Progressive disclosure: full body, checklists, diff, raw prompt & payload */}
-                    <div>
-                      <button
-                        type="button"
-                        aria-expanded={detailsOpen}
-                        aria-controls={detailsRegionId}
-                        onClick={() => setExpandedDetailIds((prev) => ({ ...prev, [job.id]: !detailsOpen }))}
-                        className="inline-flex items-center gap-1 min-h-[32px] px-2.5 py-1 rounded-lg bg-white/[0.04] hover:bg-white/[0.08] text-xs font-medium text-slate-300"
-                      >
-                        {detailsOpen ? <ChevronDown className="h-3.5 w-3.5" aria-hidden="true" /> : <ChevronRight className="h-3.5 w-3.5" aria-hidden="true" />}
-                        <span>{detailsOpen ? 'Hide details' : 'Show details'}</span>
-                      </button>
-                      <div id={detailsRegionId} hidden={!detailsOpen} className="mt-3 space-y-3.5">
-                        {!emailMode && !slackMode && !isEditing && (isTrainingBrief || isL10Brief ? (
-                      (() => {
-                        // Collapsed by default when structured HITL cards exist — the cards + action banner are the scannable view.
-                        const briefExpanded = hasStructuredHitlCards
-                          ? expandedNeedsBriefIds[job.id] === true
-                          : expandedNeedsBriefIds[job.id] !== false;
-                        const briefRegionId = `needs-brief-${job.id}`;
-                        return (
-                          <div className="rounded-xl bg-[#111318] border border-white/[0.06]">
-                            <div className="flex items-center justify-between gap-2 px-4 sm:px-6 pt-3">
-                              <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-500">
-                                {isTrainingBrief ? 'Training Brief' : 'L10 Brief'}
-                              </span>
-                              <button
-                                type="button"
-                                aria-expanded={briefExpanded}
-                                aria-controls={briefRegionId}
-                                onClick={() =>
-                                  setExpandedNeedsBriefIds((prev) => ({ ...prev, [job.id]: !briefExpanded }))
-                                }
-                                className="min-h-[32px] px-2.5 py-1 rounded-lg bg-white/[0.05] hover:bg-white/[0.1] text-xs font-medium text-slate-300 transition-colors"
-                              >
-                                {briefExpanded ? 'Collapse Brief' : 'Expand Brief'}
-                              </button>
-                            </div>
-                            <div
-                              id={briefRegionId}
-                              className={`p-4 sm:p-6 ${briefExpanded ? '' : 'max-h-48 overflow-hidden [mask-image:linear-gradient(to_bottom,black_60%,transparent)]'}`}
-                            >
-                              <FormattedDocument
-                                content={markdownDrafts[job.id] || job.output_markdown || '_No content generated yet._'}
-                              />
-                            </div>
-                          </div>
-                        );
-                      })()
-                    ) : (
-                      <div className="rounded-xl bg-[#111318] border border-white/[0.06] p-4 sm:p-5 max-h-[32rem] overflow-y-auto">
-                        <FormattedDocument
-                          variant="compact"
-                          content={markdownDrafts[job.id] || job.output_markdown || '_No content generated yet._'}
-                        />
-                      </div>
-                    ))}
-
-                    {/* Plan Venture Interactive Checklists */}
-                    {job.job_type === 'plan_venture' && (
-                      <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
-                        <fieldset className="rounded-xl bg-[#111318] border border-white/[0.06] p-3 space-y-2">
-                          <legend className="px-1 text-[11px] font-semibold uppercase tracking-wider text-slate-400">
-                            ToDo Tasks to Create ({(payload.humanTasks || []).length})
-                          </legend>
-                          {(payload.humanTasks || []).map((t: any, idx: number) => {
-                            const cid = `plan-task-${job.id}-${idx}`;
-                            const checked = t.selected !== false;
-                            return (
-                              <div key={cid} className="flex items-start gap-2">
-                                <input
-                                  id={cid}
-                                  type="checkbox"
-                                  checked={checked}
-                                  onChange={(e) => {
-                                    const nextTasks = [...(payload.humanTasks || [])];
-                                    nextTasks[idx] = { ...t, selected: e.target.checked };
-                                    setPayloadDrafts((prev) => ({
-                                      ...prev,
-                                      [job.id]: { ...payload, humanTasks: nextTasks },
-                                    }));
-                                  }}
-                                  className="mt-0.5 h-4 w-4 accent-indigo-500 shrink-0"
-                                />
-                                <label htmlFor={cid} className="text-xs text-slate-200 cursor-pointer">
-                                  <span>{t.title}</span>
-                                  <span className="ml-1.5 text-[10px] text-slate-500">
-                                    ({t.estimatedMinutes || 15}m)
-                                  </span>
-                                </label>
-                              </div>
-                            );
-                          })}
-                        </fieldset>
-
-                        <fieldset className="rounded-xl bg-[#111318] border border-white/[0.06] p-3 space-y-2">
-                          <legend className="px-1 text-[11px] font-semibold uppercase tracking-wider text-slate-400">
-                            Next Agents to Auto-Queue ({(payload.recommendedAgentJobs || []).length})
-                          </legend>
-                          {(payload.recommendedAgentJobs || []).map((aj: any, idx: number) => {
-                            const cid = `plan-job-${job.id}-${idx}`;
-                            const checked = aj.selected !== false;
-                            return (
-                              <div key={cid} className="flex items-start gap-2">
-                                <input
-                                  id={cid}
-                                  type="checkbox"
-                                  checked={checked}
-                                  onChange={(e) => {
-                                    const nextJobs = [...(payload.recommendedAgentJobs || [])];
-                                    nextJobs[idx] = { ...aj, selected: e.target.checked };
-                                    setPayloadDrafts((prev) => ({
-                                      ...prev,
-                                      [job.id]: { ...payload, recommendedAgentJobs: nextJobs },
-                                    }));
-                                  }}
-                                  className="mt-0.5 h-4 w-4 accent-indigo-500 shrink-0"
-                                />
-                                <label htmlFor={cid} className="text-xs text-slate-200 cursor-pointer">
-                                  <span className="text-indigo-300 font-semibold mr-1">
-                                    [{ROLE_LABELS[aj.agentRole] || aj.agentRole}]
-                                  </span>
-                                  <span>{aj.title}</span>
-                                </label>
-                              </div>
-                            );
-                          })}
-                        </fieldset>
-                      </div>
-                    )}
-
-                    {/* LeadOcean Lead Selection Checkboxes */}
-                    {job.job_type === 'lead_search' && Array.isArray(payload.leads) && payload.leads.length > 0 && (
-                      <fieldset className="rounded-xl bg-[#111318] border border-white/[0.06] p-3 space-y-2">
-                        <legend className="px-1 text-[11px] font-semibold uppercase tracking-wider text-slate-400">
-                          Select Prospects to Auto-Draft Outreach Emails
-                        </legend>
-                        <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
-                          {(payload.leads as LeadRecord[]).map((lead, idx) => {
-                            const cid = `lead-sel-${job.id}-${idx}`;
-                            const hasEmail = Boolean(lead.email && lead.email.includes('@'));
-                            const checked = hasEmail && lead.selected !== false;
-                            return (
-                              <div
-                                key={cid}
-                                className="flex items-start gap-2 p-2 rounded-lg bg-[#1B1E26]/70 border border-white/[0.05]"
-                              >
-                                <input
-                                  id={cid}
-                                  type="checkbox"
-                                  checked={checked}
-                                  disabled={!hasEmail}
-                                  onChange={(e) => {
-                                    const nextLeads = [...(payload.leads as LeadRecord[])];
-                                    nextLeads[idx] = { ...lead, selected: e.target.checked };
-                                    setPayloadDrafts((prev) => ({
-                                      ...prev,
-                                      [job.id]: { ...payload, leads: nextLeads },
-                                    }));
-                                  }}
-                                  className="mt-0.5 h-4 w-4 accent-indigo-500 shrink-0"
-                                />
-                                <label htmlFor={cid} className="text-xs text-slate-200 cursor-pointer min-w-0">
-                                  <div className="font-semibold truncate">{lead.name}</div>
-                                  <div className="text-[11px] text-slate-400 truncate">
-                                    {lead.title} {lead.company ? `• ${lead.company}` : ''}
-                                  </div>
-                                  <div className="text-[11px] font-mono text-indigo-300 truncate">
-                                    {lead.email || 'No email available'}
-                                  </div>
-                                </label>
-                              </div>
-                            );
-                          })}
-                        </div>
-                      </fieldset>
-                    )}
-
-                    {/* AI Builder: Code Change Diff Preview */}
-                    {isCodeChange && (
-                      <div className="rounded-xl bg-[#111318] border border-sky-500/20 p-3 space-y-2">
-                        <div className="flex items-center gap-2 text-[11px] font-semibold uppercase tracking-wider text-slate-400">
-                          <Code2 className="h-3.5 w-3.5 text-sky-400" />
-                          <span>Files Changed ({Array.isArray(payload.changedFiles) ? payload.changedFiles.length : 0})</span>
-                          {payload.claudeTimedOut && (
-                            <span className="px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300 normal-case">Timed out</span>
-                          )}
-                        </div>
-                        {Array.isArray(payload.changedFiles) && payload.changedFiles.length > 0 ? (
-                          <ul className="text-[11px] font-mono text-sky-200 space-y-0.5">
-                            {(payload.changedFiles as string[]).map((f) => (
-                              <li key={f} className="break-all">{f}</li>
-                            ))}
-                          </ul>
-                        ) : (
-                          <p className="text-[11px] text-slate-500">No file changes detected yet.</p>
-                        )}
-                        {payload.diffStat && (
-                          <pre className="text-[11px] font-mono text-slate-300 bg-black/30 rounded-lg p-2 overflow-x-auto">
-                            {String(payload.diffStat)}
-                          </pre>
-                        )}
-                        {payload.diffPreview && (
-                          <details className="text-[11px]">
-                            <summary className="cursor-pointer text-sky-300 hover:text-sky-200">Show full diff</summary>
-                            <pre className="mt-2 max-h-80 overflow-auto font-mono text-[11px] text-slate-300 bg-black/40 rounded-lg p-2 whitespace-pre">
-                              {String(payload.diffPreview)}
-                            </pre>
-                          </details>
-                        )}
-                        <label className="flex items-center gap-2 text-[11px] text-slate-300 cursor-pointer">
-                          <input
-                            type="checkbox"
-                            checked={payload.pushOnApprove === true}
-                            onChange={(e) =>
-                              setPayloadDrafts((prev) => ({
-                                ...prev,
-                                [job.id]: { ...payload, pushOnApprove: e.target.checked },
-                              }))
-                            }
-                            className="h-4 w-4 accent-sky-500"
-                          />
-                          <span>Also push to remote after committing</span>
-                        </label>
-                      </div>
-                    )}
-
-                        {isCodeChange && payload.creditEstimate?.summary && (
-                          <p className="text-[11px] text-slate-400">
-                            <span className="font-semibold text-slate-300">Est. Credits / Cost:</span> {String(payload.creditEstimate.summary)}
-                          </p>
-                        )}
-                        {job.prompt && (
-                          <div className="space-y-1">
-                            <h3 className="text-[11px] font-semibold uppercase tracking-wider text-slate-500">Raw prompt</h3>
-                            <pre className="max-h-48 overflow-auto rounded-lg bg-black/30 p-2 text-[11px] font-mono text-slate-300 whitespace-pre-wrap break-words">
-                              {job.prompt}
-                            </pre>
-                          </div>
-                        )}
-                        <div className="space-y-1">
-                          <h3 className="text-[11px] font-semibold uppercase tracking-wider text-slate-500">Payload JSON</h3>
-                          <pre className="max-h-64 overflow-auto rounded-lg bg-black/30 p-2 text-[11px] font-mono text-slate-400 whitespace-pre-wrap break-all">
-                            {JSON.stringify(payload, null, 2)}
-                          </pre>
-                        </div>
-                      </div>
-                    </div>
-
-                    {/* Inline Revision Form */}
-                    {revisingJobId === job.id && (
-                      <form
-                        onSubmit={(e) => handleSubmitRevision(e, job)}
-                        aria-labelledby={`revise-title-${job.id}`}
-                        className="rounded-xl bg-[#111318] border border-amber-500/35 p-3 space-y-2.5"
-                      >
-                        <h3 id={`revise-title-${job.id}`} className="text-xs font-bold text-amber-300">
-                          Send Revision Feedback to Agent
-                        </h3>
-                        <div className="flex flex-col gap-1">
-                          <label htmlFor={`revise-input-${job.id}`} className="text-[11px] text-slate-400">
-                            What should the agent change or focus on?
-                          </label>
-                          <textarea
-                            id={`revise-input-${job.id}`}
-                            rows={2}
-                            value={revisionText}
-                            aria-invalid={Boolean(revisionError)}
-                            onChange={(e) => {
-                              setRevisionText(e.target.value);
-                              if (revisionError) setRevisionError(null);
-                            }}
-                            placeholder="e.g. Make the email shorter, focus on cost savings, or search HR Directors in Charleston..."
-                            className="w-full bg-[#1B1E26] border border-white/[0.08] rounded-lg px-3 py-2 text-base sm:text-xs text-white focus:outline-none focus:border-amber-400"
-                          />
-                          {revisionError && (
-                            <span className="text-[11px] text-rose-400">{revisionError}</span>
-                          )}
-                        </div>
-                        <div className="flex items-center gap-2">
-                          <button
-                            type="submit"
-                            disabled={isBusy}
-                            className="px-3 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-bold"
-                          >
-                            Re-run with Feedback
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => setRevisingJobId(null)}
-                            className="px-3 py-1.5 rounded-lg bg-white/[0.06] text-xs text-slate-300"
-                          >
-                            Cancel
-                          </button>
-                        </div>
-                      </form>
-                    )}
-
-                    {/* Explicit side-effect callout: exactly what tapping Approve will (and will NOT) send */}
-                    <ApprovalEffectBanner effect={approvalEffect} />
-
-                    {/* Action Footer */}
-                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 pt-1 border-t border-white/[0.06]">
-                      {!emailMode && !slackMode && !isCodeChange && !isTrainingBrief && !isL10Brief && !isKnowledgePromote && coworkers.length > 0 ? (
-                        <div className="flex items-center gap-2">
-                          <label
-                            htmlFor={`rerun-dispatch-${job.id}`}
-                            className="text-[11px] text-slate-400 whitespace-nowrap"
-                          >
-                            Also send to Rerun:
-                          </label>
-                          <select
-                            id={`rerun-dispatch-${job.id}`}
-                            value={rerunDispatchByJob[job.id] || ''}
-                            onChange={(e) =>
-                              setRerunDispatchByJob((prev) => ({
-                                ...prev,
-                                [job.id]: e.target.value,
-                              }))
-                            }
-                            className="bg-[#1B1E26] border border-white/[0.08] rounded-lg px-2 py-1 text-xs text-slate-200 focus:outline-none"
-                          >
-                            <option value="">None (Save to Notes only)</option>
-                            {coworkers.map((cw) => (
-                              <option key={cw.id} value={cw.webhookUrl}>
-                                {cw.name} ({cw.role})
-                              </option>
-                            ))}
-                          </select>
-                        </div>
-                      ) : (
-                        <div className="text-[11px] text-slate-500">
-                          {emailMode
-                            ? caps.gmailSendReady
-                              ? 'Approving triggers immediate Gmail send.'
-                              : 'Requires Gmail send OAuth (see More → Settings & Connections).'
-                            : slackMode
-                            ? 'Nothing is sent until you tap Approve.'
-                            : isCodeChange
-                            ? 'Approving commits only the files listed above.'
-                            : isTrainingBrief
-                            ? 'Approving archives the brief, applies HITL decisions + stages checked Slack check-ins as separate approval cards.'
-                            : isL10Brief
-                            ? 'Approving archives the brief, adds checked to-dos + stages outreach/check-ins as separate approval cards.'
-                            : isKnowledgePromote
-                            ? 'Approving writes the file and commits it locally in the target repo (no push).'
-                            : job.job_type === 'plan_venture'
-                            ? 'Approving creates checked tasks + starts checked agents.'
-                            : job.job_type === 'lead_search'
-                            ? 'Approving saves lead table to Notes + drafts emails for checked leads.'
-                            : 'Approving saves deliverable to your Notes workspace.'}
-                        </div>
-                      )}
-
-                      <div className="flex items-center gap-2">
-                        {isFailed ? (
-                          <>
-                            <button
-                              type="button"
-                              disabled={isBusy}
-                              onClick={() => handleRetryJob(job, 'execute')}
-                              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-xs font-bold text-white disabled:opacity-50"
-                            >
-                              <RefreshCw className="h-3.5 w-3.5" />
-                              <span>Retry Execution</span>
-                            </button>
-                            <button
-                              type="button"
-                              disabled={isBusy}
-                              onClick={() => handleRetryJob(job, 'regenerate')}
-                              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-white/[0.08] hover:bg-white/[0.14] text-xs font-semibold text-slate-200 disabled:opacity-50"
-                            >
-                              <RotateCcw className="h-3.5 w-3.5" />
-                              <span>Regenerate</span>
-                            </button>
-                          </>
-                        ) : (
-                          <button
-                            type="button"
-                            disabled={isBusy}
-                            onClick={() => handleApproveJob(job)}
-                            className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-xs font-bold text-white shadow-sm disabled:opacity-50"
-                          >
-                            {emailMode || slackMode ? (
-                              <Send className="h-3.5 w-3.5" />
-                            ) : isCodeChange ? (
-                              <GitBranch className="h-3.5 w-3.5" />
-                            ) : (
-                              <Check className="h-3.5 w-3.5" />
-                            )}
-                            <span>
-                              {isBusy
-                                ? 'Submitting...'
-                                : approvalEffect?.buttonLabel
-                                ? approvalEffect.buttonLabel
-                                : emailMode
-                                ? 'Approve & Auto-Send'
-                                : slackMode
-                                ? 'Approve & Send Slack'
-                                : isCodeChange
-                                ? 'Approve & Commit'
-                                : isTrainingBrief || isL10Brief
-                                ? 'Approve & Save Brief'
-                                : isKnowledgePromote
-                                ? 'Approve & Commit to Knowledge Base'
-                                : job.job_type === 'plan_venture'
-                                ? 'Approve & Launch AI Team'
-                                : job.job_type === 'lead_search'
-                                ? 'Approve & Draft Outreach'
-                                : 'Approve & Execute'}
-                            </span>
-                          </button>
-                        )}
-                      </div>
-                    </div>
-                  </article>
-                );
-              })
-            )}
-          </div>
-        </div>
-
-        {/* TAB 1b: BRIEFS (Training + L10 — live only in agent_jobs, never in Notes) */}
-        <div
-          role="tabpanel"
-          aria-labelledby="aiceo-tab-briefs"
-          hidden={activeSubTab !== 'briefs'}
-        >
-          <div className="p-4 md:p-5 space-y-3">
-            <div className="flex items-center justify-between gap-2 flex-wrap">
-              <h2 className="text-xs font-bold uppercase tracking-wider text-slate-400">
-                {BRIEF_CATEGORIES.find((c) => c.id === briefCategory)?.label} ({briefJobs.length})
+          <summary className={`${SUMMARY_CLASSES} px-4`}>
+            <CaretIcon />
+            <span className="text-sm font-bold text-white">Settings &amp; Manual Tools</span>
+            <span
+              className={`ml-auto inline-flex items-center gap-1.5 text-[11px] font-medium ${
+                daemonOnline ? 'text-emerald-300' : 'text-amber-300'
+              }`}
+            >
+              <span aria-hidden="true" className={`h-1.5 w-1.5 rounded-full ${daemonOnline ? 'bg-emerald-400' : 'bg-amber-400'}`} />
+              {daemonOnline ? 'Connected' : 'Mac helper offline'}
+            </span>
+          </summary>
+          <div className="border-t border-white/[0.06] p-4 space-y-5">
+            {/* Connection status + SMS nudges */}
+            <section aria-labelledby="aiceo-status-heading" className="space-y-3">
+              <h2 id="aiceo-status-heading" className="text-xs font-bold uppercase tracking-wider text-slate-400">
+                Connection Status
               </h2>
-              <div role="group" aria-label="Brief filter" className="flex items-center gap-1">
-                {(
-                  [
-                    { id: 'active', label: 'Active' },
-                    { id: 'archived', label: 'Archived' },
-                  ] as const
-                ).map((f) => (
-                  <button
-                    key={f.id}
-                    type="button"
-                    aria-pressed={briefsFilter === f.id}
-                    onClick={() => setBriefsFilter(f.id)}
-                    className={`inline-flex items-center gap-1 min-h-[32px] px-2.5 py-1 rounded-lg text-xs font-medium ${
-                      briefsFilter === f.id ? 'bg-indigo-600 text-white' : 'bg-white/[0.05] text-slate-400 hover:text-white'
-                    }`}
-                  >
-                    {f.id === 'archived' && <Archive className="h-3 w-3" aria-hidden="true" />}
-                    <span>{f.label}</span>
-                  </button>
-                ))}
-              </div>
-            </div>
+              <div className="flex items-center gap-2 flex-wrap">
+            <span
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-medium border ${
+                daemonOnline
+                  ? 'bg-emerald-500/10 text-emerald-300 border-emerald-500/30'
+                  : 'bg-amber-500/10 text-amber-300 border-amber-500/30'
+              }`}
+              title={`Last heartbeat: ${formatRelativeTime(settings.daemon_heartbeat_at)}`}
+            >
+              <span
+                className={`h-1.5 w-1.5 rounded-full ${
+                  daemonOnline ? 'bg-emerald-400' : 'bg-amber-400'
+                }`}
+              />
+              <span>{daemonOnline ? 'Daemon Online' : 'Daemon Offline'}</span>
+            </span>
 
-            <div role="group" aria-label="Brief type" className="flex items-center gap-1.5 overflow-x-auto pb-1 -mx-1 px-1">
-              {BRIEF_CATEGORIES.map((c) => (
+            <span
+              className={`inline-flex items-center gap-1 px-2 py-1 rounded-full text-[11px] font-medium border ${
+                caps.gmailSendReady
+                  ? 'bg-emerald-500/10 text-emerald-300 border-emerald-500/25'
+                  : 'bg-white/[0.04] text-slate-400 border-white/[0.08]'
+              }`}
+            >
+              <Mail className="h-3 w-3" />
+              <span>{caps.gmailSendReady ? 'Gmail Auto-Send Ready' : 'Gmail Needs Auth'}</span>
+            </span>
+
+            <span
+              className={`inline-flex items-center gap-1 px-2 py-1 rounded-full text-[11px] font-medium border ${
+                caps.leadoceanConfigured
+                  ? 'bg-indigo-500/15 text-indigo-300 border-indigo-500/30'
+                  : 'bg-white/[0.04] text-slate-400 border-white/[0.08]'
+              }`}
+            >
+              <Users className="h-3 w-3" />
+              <span>{caps.leadoceanConfigured ? 'LeadOcean Live' : 'LeadOcean Preview'}</span>
+            </span>
+
+            <span
+              className={`inline-flex items-center gap-1 px-2 py-1 rounded-full text-[11px] font-medium border ${
+                coworkers.length > 0 || Boolean(defaultRerunUrl)
+                  ? 'bg-violet-500/15 text-violet-300 border-violet-500/30'
+                  : 'bg-white/[0.04] text-slate-400 border-white/[0.08]'
+              }`}
+            >
+              <Webhook className="h-3 w-3" />
+              <span>Rerun ({coworkers.length})</span>
+            </span>
+
+              </div>
+              {!daemonOnline && (
+                <p className="text-[11px] text-amber-300">The Mac helper is offline — queued briefs will run when it reconnects.</p>
+              )}
+            {/* Important To-Do SMS Nudges toggle (mac-daemon/todo-nudger.js) */}
+            <section className="rounded-2xl bg-[#151820] border border-white/[0.08] p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="min-w-0">
+                <h3 id="sms-nudges-label" className="text-sm font-bold text-white flex items-center gap-2">
+                  <Smartphone className="h-4 w-4 text-emerald-400" aria-hidden="true" />
+                  <span>Important To-Do SMS Nudges</span>
+                </h3>
+                <p id="sms-nudges-desc" className="text-xs text-slate-400 mt-0.5">
+                  A calm text with your top 1–3 urgent to-dos (high priority, due today, or overdue) every 30 min, 8:30 AM–8:00 PM ET.
+                  Max one nudge per task per day and at least 2 hours between texts.
+                </p>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={smsNudgesEnabled}
+                aria-labelledby="sms-nudges-label"
+                aria-describedby="sms-nudges-desc"
+                disabled={isSavingSmsToggle}
+                onClick={handleToggleSmsNudges}
+                className={`relative shrink-0 inline-flex h-7 w-12 items-center rounded-full transition-colors disabled:opacity-50 ${
+                  smsNudgesEnabled ? 'bg-emerald-500' : 'bg-white/[0.15]'
+                }`}
+              >
+                <span className="sr-only">{smsNudgesEnabled ? 'On' : 'Off'}</span>
+                <span
+                  aria-hidden="true"
+                  className={`inline-block h-5 w-5 transform rounded-full bg-white shadow transition-transform ${
+                    smsNudgesEnabled ? 'translate-x-6' : 'translate-x-1'
+                  }`}
+                />
+              </button>
+            </section>
+
+            </section>
+
+            {/* Manual briefs & drafts */}
+            <section aria-labelledby="aiceo-manual-heading" className="space-y-3">
+              <h2 id="aiceo-manual-heading" className="text-xs font-bold uppercase tracking-wider text-slate-400">
+                Manual Briefs &amp; Drafts
+              </h2>
+              <div className="flex flex-wrap items-center gap-2">
                 <button
-                  key={c.id}
                   type="button"
-                  aria-pressed={briefCategory === c.id}
-                  onClick={() => setBriefCategory(c.id)}
-                  className={`shrink-0 inline-flex items-center gap-1.5 min-h-[34px] px-3 py-1.5 rounded-xl text-xs font-semibold border ${
-                    briefCategory === c.id
-                      ? 'bg-indigo-600/90 border-indigo-400/40 text-white'
-                      : 'bg-white/[0.04] border-white/[0.06] text-slate-400 hover:text-white'
+                  disabled={isQuickSubmitting}
+                  onClick={handleQueueTrainingBrief}
+                  className="inline-flex items-center gap-1.5 min-h-[36px] px-3 py-1.5 rounded-lg text-xs font-semibold disabled:opacity-50 bg-emerald-500/15 text-emerald-300 hover:bg-emerald-500/25"
+                >
+                  <GraduationCap className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>Generate Daily Training Brief</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={isQuickSubmitting}
+                  onClick={() => handleQueueL10Brief('program')}
+                  className="inline-flex items-center gap-1.5 min-h-[36px] px-3 py-1.5 rounded-lg text-xs font-semibold disabled:opacity-50 bg-amber-500/15 text-amber-200 hover:bg-amber-500/25"
+                >
+                  <CalendarClock className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>Prep Program L10</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={isQuickSubmitting}
+                  onClick={() => handleQueueL10Brief('leadership')}
+                  className="inline-flex items-center gap-1.5 min-h-[36px] px-3 py-1.5 rounded-lg text-xs font-semibold disabled:opacity-50 bg-amber-500/15 text-amber-200 hover:bg-amber-500/25"
+                >
+                  <CalendarClock className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>Prep Leadership L10</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setQuickPanel(quickPanel === 'slack' ? 'none' : 'slack')}
+                  aria-expanded={quickPanel === 'slack'}
+                  className={`inline-flex items-center gap-1.5 min-h-[36px] px-3 py-1.5 rounded-lg text-xs font-semibold disabled:opacity-50 ${
+                    quickPanel === 'slack' ? 'bg-fuchsia-600 text-white' : 'bg-fuchsia-500/15 text-fuchsia-300 hover:bg-fuchsia-500/25'
                   }`}
                 >
-                  {c.id === 'classroom' ? (
-                    <GraduationCap className="h-3.5 w-3.5" aria-hidden="true" />
-                  ) : c.id === 'case_management' ? (
-                    <Users className="h-3.5 w-3.5" aria-hidden="true" />
-                  ) : (
-                    <Archive className="h-3.5 w-3.5" aria-hidden="true" />
-                  )}
-                  <span>{c.label}</span>
-                  <span className="px-1.5 rounded-full bg-black/25 text-[10px]">{briefCategoryCounts[c.id]}</span>
+                  <MessageSquare className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>Draft a Slack Message</span>
                 </button>
-              ))}
-            </div>
-
-            {briefCategory === 'classroom' && (
-              <div role="group" aria-label="Center" className="flex items-center gap-1 flex-wrap">
-                {['All', ...CLASSROOM_BRIEF_CENTERS].map((center) => (
-                  <button
-                    key={center}
-                    type="button"
-                    aria-pressed={briefCenter === center}
-                    onClick={() => setBriefCenter(center)}
-                    className={`min-h-[30px] px-2.5 py-1 rounded-full text-[11px] font-medium ${
-                      briefCenter === center
-                        ? 'bg-emerald-500/25 text-emerald-200 ring-1 ring-emerald-400/40'
-                        : 'bg-white/[0.05] text-slate-400 hover:text-white'
-                    }`}
-                  >
-                    {center}
-                  </button>
-                ))}
               </div>
-            )}
-
-            {briefCategory === 'program_archive' && (
-              <label className="flex items-center gap-2 rounded-xl bg-white/[0.04] border border-white/[0.06] px-3 py-2">
-                <Search className="h-3.5 w-3.5 text-slate-500 shrink-0" aria-hidden="true" />
-                <span className="sr-only">Search program briefs</span>
+          {quickPanel === 'slack' && (
+            <form
+              onSubmit={handleStageSlack}
+              aria-label="Stage a Slack message for approval"
+              className="rounded-xl bg-[#111318] border border-fuchsia-500/25 p-3 space-y-3"
+            >
+              <div className="flex flex-col gap-1">
+                <label htmlFor="stage-slack-to" className="text-[11px] font-semibold text-slate-400">
+                  Staff Recipient
+                </label>
                 <input
-                  type="search"
-                  value={briefSearch}
-                  onChange={(e) => setBriefSearch(e.target.value)}
-                  placeholder="Search Program L10, Leadership L10 & past program briefs…"
-                  className="w-full bg-transparent text-xs text-white placeholder:text-slate-500 focus:outline-none"
+                  id="stage-slack-to"
+                  type="text"
+                  autoCorrect="off"
+                  autoCapitalize="none"
+                  spellCheck={false}
+                  value={stageSlackRecipient}
+                  onChange={(e) => setStageSlackRecipient(e.target.value)}
+                  placeholder="e.g. Matt, Jenn, Casey"
+                  className="w-full bg-[#1B1E26] border border-white/[0.08] rounded-lg px-3 py-2 text-base sm:text-xs text-white placeholder:text-slate-500 focus:outline-none focus:border-fuchsia-500"
                 />
-              </label>
-            )}
-
-            {briefJobs.length === 0 ? (
-              <div className="rounded-xl border border-dashed border-white/[0.08] p-6 text-center text-xs text-slate-500">
-                {briefCategory === 'program_archive' && briefSearch.trim()
-                  ? 'No program briefs match that search.'
-                  : briefsFilter === 'active'
-                  ? briefCategory === 'classroom'
-                    ? 'No active classroom HITL briefs. Per-center briefs land here each weekday morning.'
-                    : briefCategory === 'case_management'
-                    ? 'No active case management HITL briefs.'
-                    : 'No active program briefs. Program & Leadership L10 briefs land here when generated.'
-                  : 'No archived briefs here yet. Approved and dismissed briefs appear here.'}
               </div>
-            ) : (
-              <div className="space-y-3">
-                {briefJobs.map((job) => {
-                  const isTraining = job.job_type === 'training_brief';
-                  const payload = getPayloadForJob(job);
-                  const res = job.execution_result || {};
-                  const isBusy = Boolean(busyJobIds[job.id]);
-                  const canReview = job.status === 'needs_approval';
-                  const isPending = job.status === 'queued' || job.status === 'running' || job.status === 'approved';
-                  const expanded = expandedBriefTabIds[job.id] === true;
-                  const regionId = `briefs-tab-md-${job.id}`;
-                  return (
-                    <article key={job.id} className="rounded-2xl bg-[#151820] border border-white/[0.08] p-4 space-y-3">
-                      <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-2">
-                        <div className="space-y-1 min-w-0">
-                          <div className="flex items-center gap-2 flex-wrap">
-                            {isTraining ? (
-                              <>
-                                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-500/20 text-emerald-300 text-[10px] font-semibold">
-                                  <GraduationCap className="h-2.5 w-2.5" />
-                                  <span>
-                                    {payload.briefScope === 'classroom_center'
-                                      ? 'Classroom HITL'
-                                      : payload.briefScope === 'case_management'
-                                      ? 'Case Management HITL'
-                                      : 'Training Brief'}
-                                    {payload.briefDate ? ` · ${payload.briefDate}` : ''}
-                                  </span>
-                                </span>
-                                {payload.briefScope === 'classroom_center' && payload.center && (
-                                  <span className="px-2 py-0.5 rounded-full bg-sky-500/20 text-sky-200 text-[10px] font-bold ring-1 ring-sky-400/30">
-                                    {payload.center}
-                                  </span>
-                                )}
-                              </>
-                            ) : (
-                              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-amber-500/15 text-amber-200 text-[10px] font-semibold">
-                                <CalendarClock className="h-2.5 w-2.5" />
-                                <span>
-                                  {payload.l10Type === 'leadership' ? 'Leadership L10' : 'Program L10'}
-                                  {payload.briefDate ? ` · ${payload.briefDate}` : ''}
-                                </span>
-                              </span>
-                            )}
-                            <span
-                              className={`px-2 py-0.5 rounded-md text-[10px] font-semibold ${
-                                job.status === 'executed'
-                                  ? 'bg-emerald-500/20 text-emerald-300'
-                                  : job.status === 'needs_approval'
-                                  ? 'bg-amber-500/20 text-amber-300'
-                                  : job.status === 'failed'
-                                  ? 'bg-rose-500/20 text-rose-300'
-                                  : 'bg-white/[0.06] text-slate-400'
-                              }`}
-                            >
-                              {job.status === 'needs_approval'
-                                ? 'Needs You'
-                                : job.status === 'executed'
-                                ? 'Approved'
-                                : job.status === 'rejected'
-                                ? 'Dismissed'
-                                : job.status}
-                            </span>
-                            <span className="text-[10px] text-slate-500">{formatRelativeTime(job.updated_at || job.created_at)}</span>
-                          </div>
-                          <h3 className="text-sm font-bold text-white break-words">{job.title}</h3>
-                        </div>
-                        {job.output_markdown?.trim() && (
-                          <button
-                            type="button"
-                            aria-expanded={expanded}
-                            aria-controls={regionId}
-                            onClick={() => setExpandedBriefTabIds((prev) => ({ ...prev, [job.id]: !expanded }))}
-                            className="inline-flex items-center gap-1 min-h-[32px] px-2.5 py-1 rounded-lg bg-indigo-500/15 hover:bg-indigo-500/25 text-xs font-semibold text-indigo-200 shrink-0"
-                          >
-                            <FileText className="h-3 w-3" aria-hidden="true" />
-                            <span>{expanded ? 'Hide Brief' : 'Read Brief'}</span>
-                          </button>
-                        )}
-                      </div>
-
-                      {job.execution_error && (
-                        <p className="text-[11px] text-rose-300 font-mono break-all">{job.execution_error}</p>
-                      )}
-
-                      <RecurringIssuesBanner issues={getRecurringIssues(payload)} />
-
-                      {expanded && (
-                        <div id={regionId} className="rounded-xl bg-[#111318] border border-white/[0.06] p-4 sm:p-6">
-                          <FormattedDocument content={job.output_markdown} />
-                        </div>
-                      )}
-
-                      {isTraining && canReview && (
-                        <TrainingBriefHitlPanel
-                          jobId={`briefs-${job.id}`}
-                          sourceJobId={job.id}
-                          classroomItems={Array.isArray(payload.classroomHitlItems) ? (payload.classroomHitlItems as TrainingBriefHitlItem[]) : []}
-                          cmItems={Array.isArray(payload.cmHitlItems) ? (payload.cmHitlItems as TrainingBriefHitlItem[]) : []}
-                          onChange={(listKey, nextItems) => updateJobPayloadDraft(job, { [listKey]: nextItems })}
-                          daemonOnline={daemonOnline}
-                          onAskQuestion={(listKey, itemIdx, question, opts) =>
-                            askHitlQuestion(job, listKey, itemIdx, question, opts)
-                          }
-                        />
-                      )}
-
-                      {!isTraining && !isPending && (
-                        <L10BriefHitlPanel
-                          jobId={`briefs-${job.id}`}
-                          items={
-                            res.action === 'l10_brief_processed'
-                              ? getL10HitlItems(
-                                  {
-                                    l10HitlItems: {
-                                      idsIssues: res.idsIssues,
-                                      suggestedTodos: res.suggestedTodos || payload.l10HitlItems?.suggestedTodos,
-                                      openLoops: res.openLoops,
-                                      rocksHeadlines: res.rocksHeadlines,
-                                    },
-                                  },
-                                  job.output_markdown || ''
-                                )
-                              : getL10ItemsForJob(job)
-                          }
-                          readOnly={!canReview}
-                          onChange={(next) => updateJobPayloadDraft(job, { l10HitlItems: next })}
-                        />
-                      )}
-
-                      {job.status === 'executed' && (
-                        <p className="text-[11px] text-emerald-300">
-                          {isTraining
-                            ? `Reviewed ${res.hitlSummary?.reviewedCount || 0} item(s), ${res.hitlSummary?.overridesApplied || 0} override(s) applied, ${
-                                res.stagedSlackCards || 0
-                              } Slack check-in(s) staged${
-                                Array.isArray(res.savedKnowledgeFiles) && res.savedKnowledgeFiles.length
-                                  ? `, corrections saved to ${res.savedKnowledgeFiles.join(', ')}`
-                                  : ''
-                              }.`
-                            : res.action === 'l10_brief_processed'
-                            ? `Created ${(res.createdTodos || []).length} to-do(s) and staged ${(res.stagedCards || []).length} approval card(s).`
-                            : 'Approved.'}
-                        </p>
-                      )}
-
-                      {(canReview || job.status === 'failed') && (
-                        <div className="flex items-center justify-end gap-2 pt-1 border-t border-white/[0.06]">
-                          {canReview ? (
-                            <>
-                              <button
-                                type="button"
-                                disabled={isBusy}
-                                onClick={() => handleRejectJob(job)}
-                                className="inline-flex items-center gap-1 min-h-[32px] px-2.5 py-1.5 rounded-lg bg-white/[0.05] hover:bg-rose-500/20 text-xs text-slate-400 hover:text-rose-300 disabled:opacity-50"
-                              >
-                                <Trash2 className="h-3 w-3" />
-                                <span>Dismiss</span>
-                              </button>
-                              <button
-                                type="button"
-                                disabled={isBusy}
-                                onClick={() => handleApproveJob(job)}
-                                className="inline-flex items-center gap-1.5 min-h-[32px] px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-xs font-bold text-white disabled:opacity-50"
-                              >
-                                <Check className="h-3.5 w-3.5" />
-                                <span>{isBusy ? 'Submitting...' : 'Approve & Save Brief'}</span>
-                              </button>
-                            </>
-                          ) : (
-                            <button
-                              type="button"
-                              disabled={isBusy}
-                              onClick={() => handleRetryJob(job, 'execute')}
-                              className="inline-flex items-center gap-1.5 min-h-[32px] px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-xs font-bold text-white disabled:opacity-50"
-                            >
-                              <RefreshCw className="h-3.5 w-3.5" />
-                              <span>Retry Execution</span>
-                            </button>
-                          )}
-                        </div>
-                      )}
-                    </article>
-                  );
-                })}
+              <div className="flex flex-col gap-1">
+                <label htmlFor="stage-slack-text" className="text-[11px] font-semibold text-slate-400">
+                  Message
+                </label>
+                <textarea
+                  id="stage-slack-text"
+                  rows={3}
+                  value={stageSlackText}
+                  onChange={(e) => setStageSlackText(e.target.value)}
+                  className="w-full bg-[#1B1E26] border border-white/[0.08] rounded-lg px-3 py-2 text-base sm:text-xs text-slate-100 focus:outline-none focus:border-fuchsia-500"
+                />
+                {stageSlackError && <span className="text-[11px] text-rose-400">{stageSlackError}</span>}
               </div>
-            )}
-          </div>
-        </div>
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[10px] text-slate-500">
+                  Shows up in Needs Your Review as a draft — nothing sends until you approve it.
+                </span>
+                <button
+                  type="submit"
+                  disabled={isQuickSubmitting}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-fuchsia-600 hover:bg-fuchsia-500 text-xs font-bold text-white disabled:opacity-50"
+                >
+                  <MessageSquare className="h-3.5 w-3.5" />
+                  <span>Stage Draft</span>
+                </button>
+              </div>
+            </form>
+          )}
+            </section>
 
-        {/* TAB 3: MORE — collapsible Projects / Ventures, Recent History, Settings & Connections */}
-        <div
-          role="tabpanel"
-          aria-labelledby="aiceo-tab-more"
-          hidden={activeSubTab !== 'more'}
-        >
-          <div className="p-4 md:p-5 space-y-3">
+            {/* Projects & connections (ventures, history, Gmail / Slack / Rerun settings) */}
+            <section aria-labelledby="aiceo-projects-heading" className="space-y-3">
+              <h2 id="aiceo-projects-heading" className="text-xs font-bold uppercase tracking-wider text-slate-400">
+                Projects &amp; Connections
+              </h2>
             <MoreSection
               id="ventures"
               title="Projects & Ventures"
@@ -3254,7 +2030,7 @@ export default function AICeoWorkspace({
                 </span>
               }
               open={openMoreSections.ventures}
-              onToggle={() => toggleMoreSection('ventures')}
+              onToggle={(open) => setMoreSectionOpen('ventures', open)}
             >
           <div className="p-4 md:p-5 space-y-5">
             {/* Launch New Venture Form */}
@@ -3784,7 +2560,7 @@ export default function AICeoWorkspace({
                 ) : undefined
               }
               open={openMoreSections.history}
-              onToggle={() => toggleMoreSection('history')}
+              onToggle={(open) => setMoreSectionOpen('history', open)}
             >
           <div className="p-4 md:p-5 space-y-3">
             <div className="flex items-center justify-between gap-2 flex-wrap">
@@ -3975,46 +2751,12 @@ export default function AICeoWorkspace({
 
             <MoreSection
               id="settings"
-              title="Settings & Connections"
+              title="Gmail, Slack & Rerun Settings"
               icon={<Webhook className="h-4 w-4 text-violet-400" aria-hidden="true" />}
               open={openMoreSections.settings}
-              onToggle={() => toggleMoreSection('settings')}
+              onToggle={(open) => setMoreSectionOpen('settings', open)}
             >
           <div className="p-4 md:p-5 space-y-5">
-            {/* Important To-Do SMS Nudges toggle (mac-daemon/todo-nudger.js) */}
-            <section className="rounded-2xl bg-[#151820] border border-white/[0.08] p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-              <div className="min-w-0">
-                <h3 id="sms-nudges-label" className="text-sm font-bold text-white flex items-center gap-2">
-                  <Smartphone className="h-4 w-4 text-emerald-400" aria-hidden="true" />
-                  <span>Important To-Do SMS Nudges</span>
-                </h3>
-                <p id="sms-nudges-desc" className="text-xs text-slate-400 mt-0.5">
-                  A calm text with your top 1–3 urgent to-dos (high priority, due today, or overdue) every 30 min, 8:30 AM–8:00 PM ET.
-                  Max one nudge per task per day and at least 2 hours between texts.
-                </p>
-              </div>
-              <button
-                type="button"
-                role="switch"
-                aria-checked={smsNudgesEnabled}
-                aria-labelledby="sms-nudges-label"
-                aria-describedby="sms-nudges-desc"
-                disabled={isSavingSmsToggle}
-                onClick={handleToggleSmsNudges}
-                className={`relative shrink-0 inline-flex h-7 w-12 items-center rounded-full transition-colors disabled:opacity-50 ${
-                  smsNudgesEnabled ? 'bg-emerald-500' : 'bg-white/[0.15]'
-                }`}
-              >
-                <span className="sr-only">{smsNudgesEnabled ? 'On' : 'Off'}</span>
-                <span
-                  aria-hidden="true"
-                  className={`inline-block h-5 w-5 transform rounded-full bg-white shadow transition-transform ${
-                    smsNudgesEnabled ? 'translate-x-6' : 'translate-x-1'
-                  }`}
-                />
-              </button>
-            </section>
-
             {/* Gmail & LeadOcean Status Cards */}
             <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
               <section className="rounded-2xl bg-[#151820] border border-white/[0.08] p-4 space-y-2.5">
@@ -4103,7 +2845,7 @@ export default function AICeoWorkspace({
                 <p className="text-xs text-slate-400 mt-0.5">
                   Voice notes route verbatim into Tasks, Notes, L10 agendas, Slack drafts and code changes. Every
                   outbound Slack message and email waits for your 1-tap approval in{' '}
-                  <strong className="text-slate-200">Needs You</strong>.
+                  <strong className="text-slate-200">Needs Your Review</strong>.
                 </p>
               </div>
               <div className="flex items-center gap-2 flex-wrap">
@@ -4162,7 +2904,7 @@ export default function AICeoWorkspace({
                 </h2>
                 <p className="text-xs text-slate-400 mt-0.5">
                   Have any Rerun Coworker POST deliverables back to your ToDo Webapp (lands in{' '}
-                  <strong className="text-slate-200">Needs You</strong>, <strong className="text-slate-200">Tasks</strong>, or{' '}
+                  <strong className="text-slate-200">Needs Your Review</strong>, <strong className="text-slate-200">Tasks</strong>, or{' '}
                   <strong className="text-slate-200">Notes</strong>).
                 </p>
               </div>
@@ -4428,9 +3170,1017 @@ export default function AICeoWorkspace({
             </div>
           </div>
             </MoreSection>
+            </section>
+          </div>
+        </details>
+
+        {/* TAB 1: NEEDS YOUR REVIEW */}
+        <div
+          role="tabpanel"
+          aria-labelledby="aiceo-tab-needs_you"
+          hidden={activeSubTab !== 'needs_you'}
+          tabIndex={activeSubTab === 'needs_you' && needsYouJobs.length === 0 ? 0 : undefined}
+        >
+          <div className="p-4 md:p-5 space-y-8">
+            {needsYouJobs.length === 0 ? (
+              <div className="rounded-2xl border border-dashed border-white/[0.1] bg-[#151820]/60 p-8 text-center space-y-3">
+                <CheckCircle2 className="h-8 w-8 text-emerald-400 mx-auto" />
+                <h2 className="text-sm font-bold text-white">Nothing Needs Your Review Right Now</h2>
+                <p className="text-xs text-slate-400 max-w-md mx-auto">
+                  New briefs and drafts will show up here, one card at a time, for you to approve or skip.
+                </p>
+                <div className="pt-1 flex items-center justify-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => openMoreSection('ventures')}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-xs font-semibold text-white"
+                  >
+                    <Rocket className="h-3.5 w-3.5" />
+                    <span>Launch New Venture</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => openMoreSection('settings')}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-white/[0.06] hover:bg-white/[0.1] text-xs font-medium text-slate-200"
+                  >
+                    <Webhook className="h-3.5 w-3.5" />
+                    <span>Settings &amp; Connections</span>
+                  </button>
+                </div>
+              </div>
+            ) : (
+              needsYouJobs.map((job, cardIdx) => {
+                const venture = ventures.find((v) => v.id === job.venture_id);
+                const isBusy = Boolean(busyJobIds[job.id]);
+                const isEditing = editingJobId === job.id;
+                const emailMode = isEmailJob(job);
+                const emailDraft = getEmailDraftForJob(job);
+                const slackMode = isSlackJob(job);
+                const slackDraft = getSlackDraftForJob(job);
+                const payload = getPayloadForJob(job);
+                const isFailed = job.status === 'failed';
+                const frame = getCardFrame(job);
+                const isTrainingBrief = job.job_type === 'training_brief';
+                const isL10Brief = job.job_type === 'l10_brief';
+                const isKnowledgePromote = job.job_type === 'knowledge_promote';
+                const summaryLine = getJobSummary(job, payload);
+                const approvalEffect = isFailed
+                  ? null
+                  : getApprovalEffect(job, payload, {
+                      emailDraft,
+                      slackDraft,
+                      l10Items: isL10Brief ? getL10ItemsForJob(job) : null,
+                    });
+                const approveLabel = approvalEffect?.buttonLabel
+                  ? approvalEffect.buttonLabel
+                  : emailMode
+                  ? 'Approve & Send Email'
+                  : slackMode
+                  ? 'Approve & Send Slack'
+                  : isTrainingBrief || isL10Brief
+                  ? 'Approve & Save Brief'
+                  : isKnowledgePromote
+                  ? 'Save as Permanent AI Rule'
+                  : job.job_type === 'plan_venture'
+                  ? 'Approve & Start Plan'
+                  : job.job_type === 'lead_search'
+                  ? 'Approve & Draft Emails'
+                  : 'Approve & Save';
+                const footerHelp = emailMode
+                  ? caps.gmailSendReady
+                    ? 'Sends the email right away.'
+                    : 'Gmail is not connected yet — open Settings & Manual Tools → Projects & Connections.'
+                  : slackMode
+                  ? 'Nothing is sent until you approve.'
+                  : isTrainingBrief
+                  ? 'Saves your coaching decisions, archives this brief, and creates any checked Slack drafts as separate cards.'
+                  : isL10Brief
+                  ? 'Archives this brief, adds checked tasks to your list, and creates any Slack drafts as separate cards.'
+                  : isKnowledgePromote
+                  ? 'Saves this as a permanent AI rule.'
+                  : job.job_type === 'plan_venture'
+                  ? 'Adds the checked tasks to your list and starts the checked AI helpers.'
+                  : job.job_type === 'lead_search'
+                  ? 'Saves the prospect list to Notes and drafts emails for the checked people.'
+                  : 'Saves this to your Notes.';
+
+                return (
+                  <React.Fragment key={job.id}>
+                  <article
+                    aria-labelledby={`card-title-${job.id}`}
+                    className={`rounded-2xl overflow-hidden border border-white/10 border-t-4 ${frame.accent} ${
+                      isFailed ? 'bg-rose-950/20' : 'bg-[#151820]'
+                    }`}
+                  >
+                    {/* Start Header Band */}
+                    <CardHeaderBand
+                      index={cardIdx + 1}
+                      total={needsYouJobs.length}
+                      frame={frame}
+                      date={formatCardDate(job, payload)}
+                      title={job.title}
+                      titleId={`card-title-${job.id}`}
+                    >
+                      {isFailed && (
+                        <span className="px-2 py-0.5 rounded-md text-[10px] font-semibold bg-rose-500/20 text-rose-300">
+                          Didn&rsquo;t finish — needs your attention
+                        </span>
+                      )}
+                      {venture && (
+                        <span className="px-2 py-0.5 rounded-md bg-white/[0.06] text-slate-400 text-[10px] font-medium">
+                          {venture.name}
+                        </span>
+                      )}
+                    </CardHeaderBand>
+
+                    <div className="px-5 py-4 space-y-4">
+                    {summaryLine && <p className="text-xs text-slate-400 break-words">{summaryLine}</p>}
+
+                    {/* Failure Banner */}
+                    {isFailed && job.execution_error && (
+                      <div className="rounded-xl bg-rose-500/15 border border-rose-500/30 px-3 py-2.5 text-xs text-rose-200 space-y-2">
+                        <div className="font-semibold flex items-center gap-1.5">
+                          <AlertTriangle className="h-3.5 w-3.5 text-rose-400 shrink-0" />
+                          <span>What went wrong</span>
+                        </div>
+                        <p className="text-xs break-words text-rose-100">
+                          {job.execution_error}
+                        </p>
+                      </div>
+                    )}
+
+                    {/* Recurring Issues alert (training / L10 briefs) */}
+                    {(isTrainingBrief || isL10Brief) && <RecurringIssuesBanner issues={getRecurringIssues(payload)} />}
+
+                    {/* Card Body by Job Type */}
+                    {emailMode ? (
+                      <div className="rounded-xl bg-[#111318] border border-white/[0.06] p-3.5 space-y-3">
+                        {(payload.toName || payload.company || payload.title) && (
+                          <div className="flex items-center gap-2 flex-wrap text-[11px] text-slate-400">
+                            <span>Prospect:</span>
+                            <strong className="text-slate-200">{payload.toName || 'Contact'}</strong>
+                            {payload.title && <span>• {payload.title}</span>}
+                            {payload.company && <span>at {payload.company}</span>}
+                            {payload.linkedinUrl && (
+                              <a
+                                href={payload.linkedinUrl}
+                                target="_blank"
+                                rel="noreferrer"
+                                className="text-indigo-400 hover:underline inline-flex items-center gap-0.5"
+                              >
+                                <span>LinkedIn</span>
+                                <ExternalLink className="h-2.5 w-2.5" />
+                              </a>
+                            )}
+                          </div>
+                        )}
+
+                        <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                          <div className="flex flex-col gap-1">
+                            <label
+                              htmlFor={`email-to-${job.id}`}
+                              className="text-[11px] font-semibold text-slate-400"
+                            >
+                              To (Recipient Email)
+                            </label>
+                            <input
+                              id={`email-to-${job.id}`}
+                              type="email"
+                              autoCorrect="off"
+                              autoCapitalize="none"
+                              spellCheck={false}
+                              value={emailDraft.to}
+                              onChange={(e) =>
+                                setEmailDrafts((prev) => ({
+                                  ...prev,
+                                  [job.id]: { ...emailDraft, to: e.target.value },
+                                }))
+                              }
+                              placeholder="name@company.com"
+                              className="w-full min-h-[42px] bg-[#1B1E26] border border-white/[0.08] rounded-lg px-3 py-2 text-base sm:text-xs text-white placeholder:text-slate-500 focus:outline-none focus:border-indigo-500"
+                            />
+                          </div>
+
+                          <div className="flex flex-col gap-1">
+                            <label
+                              htmlFor={`email-subject-${job.id}`}
+                              className="text-[11px] font-semibold text-slate-400"
+                            >
+                              Subject
+                            </label>
+                            <input
+                              id={`email-subject-${job.id}`}
+                              type="text"
+                              value={emailDraft.subject}
+                              onChange={(e) =>
+                                setEmailDrafts((prev) => ({
+                                  ...prev,
+                                  [job.id]: { ...emailDraft, subject: e.target.value },
+                                }))
+                              }
+                              className="w-full min-h-[42px] bg-[#1B1E26] border border-white/[0.08] rounded-lg px-3 py-2 text-base sm:text-xs text-white focus:outline-none focus:border-indigo-500"
+                            />
+                          </div>
+                        </div>
+
+                        <div className="flex flex-col gap-1">
+                          <label
+                            htmlFor={`email-body-${job.id}`}
+                            className="text-[11px] font-semibold text-slate-400"
+                          >
+                            Email Body (sends right away when you approve)
+                          </label>
+                          <textarea
+                            id={`email-body-${job.id}`}
+                            rows={6}
+                            value={emailDraft.body}
+                            onChange={(e) =>
+                              setEmailDrafts((prev) => ({
+                                ...prev,
+                                [job.id]: { ...emailDraft, body: e.target.value },
+                              }))
+                            }
+                            className="w-full bg-[#1B1E26] border border-white/[0.08] rounded-lg px-3 py-2 text-base sm:text-xs text-slate-100 leading-relaxed focus:outline-none focus:border-indigo-500"
+                          />
+                        </div>
+                      </div>
+                    ) : slackMode ? (
+                      <div className="rounded-xl bg-[#111318] border border-fuchsia-500/20 p-3.5 space-y-3">
+                        <div className="flex flex-col gap-1">
+                          <label
+                            htmlFor={`slack-to-${job.id}`}
+                            className="text-[11px] font-semibold text-slate-400"
+                          >
+                            Staff Recipient (Slack)
+                          </label>
+                          <input
+                            id={`slack-to-${job.id}`}
+                            type="text"
+                            autoCorrect="off"
+                            autoCapitalize="none"
+                            spellCheck={false}
+                            value={slackDraft.recipientName}
+                            onChange={(e) =>
+                              setSlackDrafts((prev) => ({
+                                ...prev,
+                                [job.id]: { ...slackDraft, recipientName: e.target.value },
+                              }))
+                            }
+                            placeholder="e.g. Matt"
+                            className="w-full min-h-[42px] bg-[#1B1E26] border border-white/[0.08] rounded-lg px-3 py-2 text-base sm:text-xs text-white placeholder:text-slate-500 focus:outline-none focus:border-fuchsia-500"
+                          />
+                          {payload.slackHandle && (
+                            <span className="text-[11px] text-slate-500">Resolved: @{payload.slackHandle}</span>
+                          )}
+                          {payload.resolveError && !payload.slackUserId && !payload.slackChannelId && (
+                            <span className="text-[11px] text-amber-300">
+                              Recipient not resolved yet ({String(payload.resolveError)}) — the daemon will look them up when you approve.
+                            </span>
+                          )}
+                        </div>
+                        <div className="flex flex-col gap-1">
+                          <label
+                            htmlFor={`slack-body-${job.id}`}
+                            className="text-[11px] font-semibold text-slate-400"
+                          >
+                            Message Text (sent only when you approve)
+                          </label>
+                          <textarea
+                            id={`slack-body-${job.id}`}
+                            rows={5}
+                            value={slackDraft.messageText}
+                            onChange={(e) =>
+                              setSlackDrafts((prev) => ({
+                                ...prev,
+                                [job.id]: { ...slackDraft, messageText: e.target.value },
+                              }))
+                            }
+                            className="w-full bg-[#1B1E26] border border-white/[0.08] rounded-lg px-3 py-2 text-base sm:text-xs text-slate-100 leading-relaxed focus:outline-none focus:border-fuchsia-500"
+                          />
+                        </div>
+                        {payload.verbatimQuote && (
+                          <blockquote className="border-l-2 border-amber-500/60 pl-2.5 text-[11px] text-amber-200/90 italic">
+                            Your exact words: &ldquo;{String(payload.verbatimQuote)}&rdquo;
+                          </blockquote>
+                        )}
+                      </div>
+                    ) : isEditing ? (
+                      <div className="flex flex-col gap-1">
+                        <label
+                          htmlFor={`edit-md-${job.id}`}
+                          className="text-[11px] font-semibold text-slate-400"
+                        >
+                          Edit the Written Text
+                        </label>
+                        <textarea
+                          id={`edit-md-${job.id}`}
+                          rows={10}
+                          value={markdownDrafts[job.id] ?? job.output_markdown ?? ''}
+                          onChange={(e) =>
+                            setMarkdownDrafts((prev) => ({ ...prev, [job.id]: e.target.value }))
+                          }
+                          className="w-full bg-[#111318] border border-white/[0.08] rounded-xl p-3 text-base sm:text-xs text-slate-100 focus:outline-none focus:border-indigo-500"
+                        />
+                      </div>
+                    ) : null}
+
+                    {/* Training Brief: Human-in-the-Loop review of classroom coaching + CM feedback */}
+                    {isTrainingBrief && (
+                      <TrainingBriefHitlPanel
+                        jobId={job.id}
+                        sourceJobId={job.id}
+                        classroomItems={
+                          Array.isArray(payload.classroomHitlItems)
+                            ? (payload.classroomHitlItems as TrainingBriefHitlItem[])
+                            : []
+                        }
+                        cmItems={Array.isArray(payload.cmHitlItems) ? (payload.cmHitlItems as TrainingBriefHitlItem[]) : []}
+                        onChange={(listKey, nextItems) => updateJobPayloadDraft(job, { [listKey]: nextItems })}
+                        daemonOnline={daemonOnline}
+                        onAskQuestion={(listKey, itemIdx, question, opts) =>
+                          askHitlQuestion(job, listKey, itemIdx, question, opts)
+                        }
+                      />
+                    )}
+
+                    {/* L10 Brief: structured HITL decisions (IDS, To-Dos, Open Loops, Rocks & Headlines) */}
+                    {isL10Brief && (
+                      <L10BriefHitlPanel
+                        jobId={job.id}
+                        items={getL10ItemsForJob(job)}
+                        readOnly={isFailed}
+                        onChange={(next) => updateJobPayloadDraft(job, { l10HitlItems: next })}
+                      />
+                    )}
+
+                    {/* Training Brief: optional 1-tap Slack coaching check-ins */}
+                    {isTrainingBrief &&
+                      Array.isArray(payload.proposedSlackCheckins) &&
+                      payload.proposedSlackCheckins.length > 0 && (
+                        <details className="group rounded-xl bg-[#111318] border border-white/[0.06]">
+                          <summary className={SUMMARY_CLASSES}>
+                            <CaretIcon />
+                            <span>Optional Slack Check-In Drafts ({payload.proposedSlackCheckins.length})</span>
+                          </summary>
+                          <fieldset className="px-3 pb-3 space-y-2">
+                          <legend className="sr-only">Choose which Slack check-in drafts to create</legend>
+                          <p className="text-[11px] text-slate-400">Each checked message becomes its own Slack draft card. Nothing is sent yet.</p>
+                          {(payload.proposedSlackCheckins as { recipientName: string; messageText: string; selected?: boolean }[]).map(
+                            (c, idx) => {
+                              const cid = `checkin-${job.id}-${idx}`;
+                              return (
+                                <div key={cid} className="flex items-start gap-2">
+                                  <input
+                                    id={cid}
+                                    type="checkbox"
+                                    checked={c.selected === true}
+                                    onChange={(e) => {
+                                      const next = [...payload.proposedSlackCheckins];
+                                      next[idx] = { ...c, selected: e.target.checked };
+                                      updateJobPayloadDraft(job, { proposedSlackCheckins: next });
+                                    }}
+                                    className="mt-0.5 h-4 w-4 accent-fuchsia-500 shrink-0"
+                                  />
+                                  <label htmlFor={cid} className="text-xs text-slate-200 cursor-pointer">
+                                    <span className="text-fuchsia-300 font-semibold mr-1">{c.recipientName}:</span>
+                                    <span>{c.messageText}</span>
+                                  </label>
+                                </div>
+                              );
+                            }
+                          )}
+                        </fieldset>
+                        </details>
+                      )}
+
+                    {/* Full written summary — human-readable prose only, collapsed by default */}
+                    {!emailMode && !slackMode && !isEditing && (
+                      <details className="group rounded-xl bg-[#111318] border border-white/[0.06]">
+                        <summary className={SUMMARY_CLASSES}>
+                          <CaretIcon />
+                          <FileText className="h-3.5 w-3.5 text-slate-400" aria-hidden="true" />
+                          <span>Read Full Written Summary</span>
+                        </summary>
+                        <div className="px-4 sm:px-6 pb-4 sm:pb-6 pt-1">
+                          <FormattedDocument
+                            variant={isTrainingBrief || isL10Brief ? 'article' : 'compact'}
+                            content={markdownDrafts[job.id] || job.output_markdown || '_Nothing has been written yet._'}
+                          />
+                        </div>
+                      </details>
+                    )}
+
+                    {/* Plan Venture Interactive Checklists */}
+                    {job.job_type === 'plan_venture' && (
+                      <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
+                        <fieldset className="rounded-xl bg-[#111318] border border-white/[0.06] p-3 space-y-2">
+                          <legend className="px-1 text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+                            Tasks to Add to Your List ({(payload.humanTasks || []).length})
+                          </legend>
+                          {(payload.humanTasks || []).map((t: any, idx: number) => {
+                            const cid = `plan-task-${job.id}-${idx}`;
+                            const checked = t.selected !== false;
+                            return (
+                              <div key={cid} className="flex items-start gap-2">
+                                <input
+                                  id={cid}
+                                  type="checkbox"
+                                  checked={checked}
+                                  onChange={(e) => {
+                                    const nextTasks = [...(payload.humanTasks || [])];
+                                    nextTasks[idx] = { ...t, selected: e.target.checked };
+                                    setPayloadDrafts((prev) => ({
+                                      ...prev,
+                                      [job.id]: { ...payload, humanTasks: nextTasks },
+                                    }));
+                                  }}
+                                  className="mt-0.5 h-4 w-4 accent-indigo-500 shrink-0"
+                                />
+                                <label htmlFor={cid} className="text-xs text-slate-200 cursor-pointer">
+                                  <span>{t.title}</span>
+                                  <span className="ml-1.5 text-[10px] text-slate-500">
+                                    ({t.estimatedMinutes || 15}m)
+                                  </span>
+                                </label>
+                              </div>
+                            );
+                          })}
+                        </fieldset>
+
+                        <fieldset className="rounded-xl bg-[#111318] border border-white/[0.06] p-3 space-y-2">
+                          <legend className="px-1 text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+                            AI Helpers to Start Next ({(payload.recommendedAgentJobs || []).length})
+                          </legend>
+                          {(payload.recommendedAgentJobs || []).map((aj: any, idx: number) => {
+                            const cid = `plan-job-${job.id}-${idx}`;
+                            const checked = aj.selected !== false;
+                            return (
+                              <div key={cid} className="flex items-start gap-2">
+                                <input
+                                  id={cid}
+                                  type="checkbox"
+                                  checked={checked}
+                                  onChange={(e) => {
+                                    const nextJobs = [...(payload.recommendedAgentJobs || [])];
+                                    nextJobs[idx] = { ...aj, selected: e.target.checked };
+                                    setPayloadDrafts((prev) => ({
+                                      ...prev,
+                                      [job.id]: { ...payload, recommendedAgentJobs: nextJobs },
+                                    }));
+                                  }}
+                                  className="mt-0.5 h-4 w-4 accent-indigo-500 shrink-0"
+                                />
+                                <label htmlFor={cid} className="text-xs text-slate-200 cursor-pointer">
+                                  <span className="text-indigo-300 font-semibold mr-1">
+                                    [{ROLE_LABELS[aj.agentRole] || aj.agentRole}]
+                                  </span>
+                                  <span>{aj.title}</span>
+                                </label>
+                              </div>
+                            );
+                          })}
+                        </fieldset>
+                      </div>
+                    )}
+
+                    {/* LeadOcean Lead Selection Checkboxes */}
+                    {job.job_type === 'lead_search' && Array.isArray(payload.leads) && payload.leads.length > 0 && (
+                      <fieldset className="rounded-xl bg-[#111318] border border-white/[0.06] p-3 space-y-2">
+                        <legend className="px-1 text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+                          Select Prospects to Auto-Draft Outreach Emails
+                        </legend>
+                        <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+                          {(payload.leads as LeadRecord[]).map((lead, idx) => {
+                            const cid = `lead-sel-${job.id}-${idx}`;
+                            const hasEmail = Boolean(lead.email && lead.email.includes('@'));
+                            const checked = hasEmail && lead.selected !== false;
+                            return (
+                              <div
+                                key={cid}
+                                className="flex items-start gap-2 p-2 rounded-lg bg-[#1B1E26]/70 border border-white/[0.05]"
+                              >
+                                <input
+                                  id={cid}
+                                  type="checkbox"
+                                  checked={checked}
+                                  disabled={!hasEmail}
+                                  onChange={(e) => {
+                                    const nextLeads = [...(payload.leads as LeadRecord[])];
+                                    nextLeads[idx] = { ...lead, selected: e.target.checked };
+                                    setPayloadDrafts((prev) => ({
+                                      ...prev,
+                                      [job.id]: { ...payload, leads: nextLeads },
+                                    }));
+                                  }}
+                                  className="mt-0.5 h-4 w-4 accent-indigo-500 shrink-0"
+                                />
+                                <label htmlFor={cid} className="text-xs text-slate-200 cursor-pointer min-w-0">
+                                  <div className="font-semibold truncate">{lead.name}</div>
+                                  <div className="text-[11px] text-slate-400 truncate">
+                                    {lead.title} {lead.company ? `• ${lead.company}` : ''}
+                                  </div>
+                                  <div className="text-[11px] text-indigo-300 truncate">
+                                    {lead.email || 'No email available'}
+                                  </div>
+                                </label>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      </fieldset>
+                    )}
+
+                    {/* Inline Revision Form */}
+                    {revisingJobId === job.id && (
+                      <form
+                        onSubmit={(e) => handleSubmitRevision(e, job)}
+                        aria-labelledby={`revise-title-${job.id}`}
+                        className="rounded-xl bg-[#111318] border border-amber-500/35 p-3 space-y-2.5"
+                      >
+                        <h3 id={`revise-title-${job.id}`} className="text-xs font-bold text-amber-300">
+                          Ask AI to Rewrite
+                        </h3>
+                        <div className="flex flex-col gap-1">
+                          <label htmlFor={`revise-input-${job.id}`} className="text-[11px] text-slate-400">
+                            What should the AI change or focus on?
+                          </label>
+                          <textarea
+                            id={`revise-input-${job.id}`}
+                            rows={2}
+                            value={revisionText}
+                            aria-invalid={Boolean(revisionError)}
+                            onChange={(e) => {
+                              setRevisionText(e.target.value);
+                              if (revisionError) setRevisionError(null);
+                            }}
+                            placeholder="e.g. Make the email shorter, focus on cost savings, or search HR Directors in Charleston..."
+                            className="w-full bg-[#1B1E26] border border-white/[0.08] rounded-lg px-3 py-2 text-base sm:text-xs text-white focus:outline-none focus:border-amber-400"
+                          />
+                          {revisionError && (
+                            <span className="text-[11px] text-rose-400">{revisionError}</span>
+                          )}
+                        </div>
+                        <div className="flex items-center gap-2">
+                          <button
+                            type="submit"
+                            disabled={isBusy}
+                            className="px-3 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-bold"
+                          >
+                            Rewrite with My Feedback
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setRevisingJobId(null)}
+                            className="px-3 py-1.5 rounded-lg bg-white/[0.06] text-xs text-slate-300"
+                          >
+                            Cancel
+                          </button>
+                        </div>
+                      </form>
+                    )}
+
+                    </div>
+
+                    {/* End Footer Band */}
+                    <footer className="bg-[#181C27] border-t border-white/10 px-5 py-3.5 space-y-3">
+                      {!isFailed && (
+                        <ApprovalEffectBanner effect={approvalEffect} buttonLabel={approveLabel} fallback={footerHelp} />
+                      )}
+                      {isFailed && (
+                        <p className="text-[11px] text-slate-400">
+                          &ldquo;Try Again&rdquo; re-runs the last step. &ldquo;Start Over&rdquo; asks the AI to write it again from scratch.
+                        </p>
+                      )}
+                      {!isFailed && !emailMode && !slackMode && !isTrainingBrief && !isL10Brief && !isKnowledgePromote && coworkers.length > 0 && (
+                        <div className="flex items-center gap-2">
+                          <label
+                            htmlFor={`rerun-dispatch-${job.id}`}
+                            className="text-[11px] text-slate-400 whitespace-nowrap"
+                          >
+                            Also send to Rerun:
+                          </label>
+                          <select
+                            id={`rerun-dispatch-${job.id}`}
+                            value={rerunDispatchByJob[job.id] || ''}
+                            onChange={(e) =>
+                              setRerunDispatchByJob((prev) => ({
+                                ...prev,
+                                [job.id]: e.target.value,
+                              }))
+                            }
+                            className="bg-[#1B1E26] border border-white/[0.08] rounded-lg px-2 py-1 text-xs text-slate-200 focus:outline-none"
+                          >
+                            <option value="">None (Save to Notes only)</option>
+                            {coworkers.map((cw) => (
+                              <option key={cw.id} value={cw.webhookUrl}>
+                                {cw.name} ({cw.role})
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                      )}
+                      <div className="flex flex-wrap items-center justify-end gap-2">
+                        {!emailMode && !slackMode && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              if (!isEditing && markdownDrafts[job.id] === undefined) {
+                                setMarkdownDrafts((prev) => ({ ...prev, [job.id]: job.output_markdown || '' }));
+                              }
+                              setEditingJobId(isEditing ? null : job.id);
+                            }}
+                            className="inline-flex items-center gap-1 min-h-[36px] px-2.5 py-1.5 rounded-lg bg-white/[0.05] hover:bg-white/[0.1] text-xs text-slate-300"
+                          >
+                            <Pencil className="h-3 w-3" aria-hidden="true" />
+                            <span>{isEditing ? 'Done Editing' : 'Edit Text'}</span>
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          aria-expanded={revisingJobId === job.id}
+                          onClick={() => {
+                            setRevisingJobId(revisingJobId === job.id ? null : job.id);
+                            setRevisionError(null);
+                          }}
+                          className="inline-flex items-center gap-1 min-h-[36px] px-2.5 py-1.5 rounded-lg bg-white/[0.05] hover:bg-white/[0.1] text-xs text-slate-300"
+                        >
+                          <RotateCcw className="h-3 w-3" aria-hidden="true" />
+                          <span>Ask AI to Rewrite</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleRejectJob(job)}
+                          disabled={isBusy}
+                          aria-label={`Skip & Archive (Do Nothing): ${job.title}`}
+                          className="inline-flex items-center gap-1 min-h-[36px] px-2.5 py-1.5 rounded-lg bg-white/[0.05] hover:bg-rose-500/20 text-xs text-slate-400 hover:text-rose-300 disabled:opacity-50"
+                        >
+                          <Archive className="h-3 w-3" aria-hidden="true" />
+                          <span>Skip &amp; Archive (Do Nothing)</span>
+                        </button>
+                        {isFailed ? (
+                          <>
+                            <button
+                              type="button"
+                              disabled={isBusy}
+                              onClick={() => handleRetryJob(job, 'execute')}
+                              className="inline-flex items-center gap-1.5 min-h-[36px] px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-xs font-bold text-white disabled:opacity-50"
+                            >
+                              <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+                              <span>Try Again</span>
+                            </button>
+                            <button
+                              type="button"
+                              disabled={isBusy}
+                              onClick={() => handleRetryJob(job, 'regenerate')}
+                              className="inline-flex items-center gap-1.5 min-h-[36px] px-3 py-2 rounded-xl bg-white/[0.08] hover:bg-white/[0.14] text-xs font-semibold text-slate-200 disabled:opacity-50"
+                            >
+                              <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
+                              <span>Start Over</span>
+                            </button>
+                          </>
+                        ) : (
+                          <button
+                            type="button"
+                            disabled={isBusy}
+                            onClick={() => handleApproveJob(job)}
+                            className="inline-flex items-center gap-1.5 min-h-[36px] px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-xs font-bold text-white shadow-sm disabled:opacity-50"
+                          >
+                            {emailMode || slackMode ? (
+                              <Send className="h-3.5 w-3.5" aria-hidden="true" />
+                            ) : (
+                              <Check className="h-3.5 w-3.5" aria-hidden="true" />
+                            )}
+                            <span>{isBusy ? 'Submitting...' : approveLabel}</span>
+                          </button>
+                        )}
+                      </div>
+                    </footer>
+                  </article>
+                  {cardIdx < needsYouJobs.length - 1 && <EndOfCardDivider index={cardIdx + 1} />}
+                  </React.Fragment>
+                );
+              })
+            )}
           </div>
         </div>
-      </div>
+
+        {/* TAB 2: PAST BRIEFS (Training + L10 — live only in agent_jobs, never in Notes) */}
+        <div
+          role="tabpanel"
+          aria-labelledby="aiceo-tab-briefs"
+          hidden={activeSubTab !== 'briefs'}
+        >
+          <div className="p-4 md:p-5 space-y-3">
+            <div className="flex items-center justify-between gap-2 flex-wrap">
+              <h2 className="text-xs font-bold uppercase tracking-wider text-slate-400">
+                {BRIEF_CATEGORIES.find((c) => c.id === briefCategory)?.label} ({briefJobs.length})
+              </h2>
+              <div role="group" aria-label="Brief filter" className="flex items-center gap-1">
+                {(
+                  [
+                    { id: 'archived', label: 'Archived' },
+                    { id: 'active', label: 'Still Open' },
+                  ] as const
+                ).map((f) => (
+                  <button
+                    key={f.id}
+                    type="button"
+                    aria-pressed={briefsFilter === f.id}
+                    onClick={() => setBriefsFilter(f.id)}
+                    className={`inline-flex items-center gap-1 min-h-[32px] px-2.5 py-1 rounded-lg text-xs font-medium ${
+                      briefsFilter === f.id ? 'bg-indigo-600 text-white' : 'bg-white/[0.05] text-slate-400 hover:text-white'
+                    }`}
+                  >
+                    {f.id === 'archived' && <Archive className="h-3 w-3" aria-hidden="true" />}
+                    <span>{f.label}</span>
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div role="group" aria-label="Brief type" className="flex items-center gap-1.5 overflow-x-auto pb-1 -mx-1 px-1">
+              {BRIEF_CATEGORIES.map((c) => (
+                <button
+                  key={c.id}
+                  type="button"
+                  aria-pressed={briefCategory === c.id}
+                  onClick={() => setBriefCategory(c.id)}
+                  className={`shrink-0 inline-flex items-center gap-1.5 min-h-[34px] px-3 py-1.5 rounded-xl text-xs font-semibold border ${
+                    briefCategory === c.id
+                      ? 'bg-indigo-600/90 border-indigo-400/40 text-white'
+                      : 'bg-white/[0.04] border-white/[0.06] text-slate-400 hover:text-white'
+                  }`}
+                >
+                  {c.id === 'classroom' ? (
+                    <GraduationCap className="h-3.5 w-3.5" aria-hidden="true" />
+                  ) : c.id === 'case_management' ? (
+                    <Users className="h-3.5 w-3.5" aria-hidden="true" />
+                  ) : (
+                    <Archive className="h-3.5 w-3.5" aria-hidden="true" />
+                  )}
+                  <span>{c.label}</span>
+                  <span className="px-1.5 rounded-full bg-black/25 text-[10px]">{briefCategoryCounts[c.id]}</span>
+                </button>
+              ))}
+            </div>
+
+            {briefCategory === 'classroom' && (
+              <div role="group" aria-label="Center" className="flex items-center gap-1 flex-wrap">
+                {['All', ...CLASSROOM_BRIEF_CENTERS].map((center) => (
+                  <button
+                    key={center}
+                    type="button"
+                    aria-pressed={briefCenter === center}
+                    onClick={() => setBriefCenter(center)}
+                    className={`min-h-[30px] px-2.5 py-1 rounded-full text-[11px] font-medium ${
+                      briefCenter === center
+                        ? 'bg-emerald-500/25 text-emerald-200 ring-1 ring-emerald-400/40'
+                        : 'bg-white/[0.05] text-slate-400 hover:text-white'
+                    }`}
+                  >
+                    {center}
+                  </button>
+                ))}
+              </div>
+            )}
+
+            {briefCategory === 'program_archive' && (
+              <label className="flex items-center gap-2 rounded-xl bg-white/[0.04] border border-white/[0.06] px-3 py-2">
+                <Search className="h-3.5 w-3.5 text-slate-500 shrink-0" aria-hidden="true" />
+                <span className="sr-only">Search program briefs</span>
+                <input
+                  type="search"
+                  value={briefSearch}
+                  onChange={(e) => setBriefSearch(e.target.value)}
+                  placeholder="Search Program L10, Leadership L10 & past program briefs…"
+                  className="w-full bg-transparent text-xs text-white placeholder:text-slate-500 focus:outline-none"
+                />
+              </label>
+            )}
+
+            {briefJobs.length === 0 ? (
+              <div className="rounded-xl border border-dashed border-white/[0.08] p-6 text-center text-xs text-slate-500">
+                {briefCategory === 'program_archive' && briefSearch.trim()
+                  ? 'No program briefs match that search.'
+                  : briefsFilter === 'active'
+                  ? briefCategory === 'classroom'
+                    ? 'No open classroom briefs. Each center\'s brief arrives here every weekday morning.'
+                    : briefCategory === 'case_management'
+                    ? 'No open case management briefs.'
+                    : 'No active program briefs. Program & Leadership L10 briefs land here when generated.'
+                  : 'No archived briefs here yet. Briefs you approve or skip show up here.'}
+              </div>
+            ) : (
+              <div className="space-y-8">
+                {briefJobs.map((job, cardIdx) => {
+                  const isTraining = job.job_type === 'training_brief';
+                  const payload = getPayloadForJob(job);
+                  const res = job.execution_result || {};
+                  const isBusy = Boolean(busyJobIds[job.id]);
+                  const canReview = job.status === 'needs_approval';
+                  const isPending = job.status === 'queued' || job.status === 'running' || job.status === 'approved';
+                  const frame = getCardFrame(job);
+                  return (
+                    <React.Fragment key={job.id}>
+                    <article
+                      aria-labelledby={`brief-title-${job.id}`}
+                      className={`rounded-2xl overflow-hidden border border-white/10 border-t-4 ${frame.accent} bg-[#151820]`}
+                    >
+                      <CardHeaderBand
+                        index={cardIdx + 1}
+                        total={briefJobs.length}
+                        frame={frame}
+                        date={formatCardDate(job, payload)}
+                        title={job.title}
+                        titleId={`brief-title-${job.id}`}
+                      >
+                            {isTraining ? (
+                              <>
+                                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-500/20 text-emerald-300 text-[10px] font-semibold">
+                                  <GraduationCap className="h-2.5 w-2.5" />
+                                  <span>
+                                    {payload.briefScope === 'classroom_center'
+                                      ? 'Classroom'
+                                      : payload.briefScope === 'case_management'
+                                      ? 'Case Management'
+                                      : 'All Programs'}
+                                                                      </span>
+                                </span>
+                                {payload.briefScope === 'classroom_center' && payload.center && (
+                                  <span className="px-2 py-0.5 rounded-full bg-sky-500/20 text-sky-200 text-[10px] font-bold ring-1 ring-sky-400/30">
+                                    {payload.center}
+                                  </span>
+                                )}
+                              </>
+                            ) : (
+                              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-amber-500/15 text-amber-200 text-[10px] font-semibold">
+                                <CalendarClock className="h-2.5 w-2.5" />
+                                <span>
+                                  {payload.l10Type === 'leadership' ? 'Leadership L10' : 'Program L10'}
+                                                                  </span>
+                              </span>
+                            )}
+                            <span
+                              className={`px-2 py-0.5 rounded-md text-[10px] font-semibold ${
+                                job.status === 'executed'
+                                  ? 'bg-emerald-500/20 text-emerald-300'
+                                  : job.status === 'needs_approval'
+                                  ? 'bg-amber-500/20 text-amber-300'
+                                  : job.status === 'failed'
+                                  ? 'bg-rose-500/20 text-rose-300'
+                                  : 'bg-white/[0.06] text-slate-400'
+                              }`}
+                            >
+                              {job.status === 'needs_approval'
+                                ? 'Needs Your Review'
+                                : job.status === 'executed'
+                                ? 'Approved'
+                                : job.status === 'rejected'
+                                ? 'Skipped & Archived'
+                                : job.status}
+                            </span>
+                      </CardHeaderBand>
+
+                      <div className="px-5 py-4 space-y-4">
+                      {job.execution_error && (
+                        <p className="text-xs text-rose-300 break-words">Didn&rsquo;t finish: {job.execution_error}</p>
+                      )}
+
+                      <RecurringIssuesBanner issues={getRecurringIssues(payload)} />
+
+                      {isTraining && canReview && (
+                        <TrainingBriefHitlPanel
+                          jobId={`briefs-${job.id}`}
+                          sourceJobId={job.id}
+                          classroomItems={Array.isArray(payload.classroomHitlItems) ? (payload.classroomHitlItems as TrainingBriefHitlItem[]) : []}
+                          cmItems={Array.isArray(payload.cmHitlItems) ? (payload.cmHitlItems as TrainingBriefHitlItem[]) : []}
+                          onChange={(listKey, nextItems) => updateJobPayloadDraft(job, { [listKey]: nextItems })}
+                          daemonOnline={daemonOnline}
+                          onAskQuestion={(listKey, itemIdx, question, opts) =>
+                            askHitlQuestion(job, listKey, itemIdx, question, opts)
+                          }
+                        />
+                      )}
+
+                      {!isTraining && !isPending && (
+                        <L10BriefHitlPanel
+                          jobId={`briefs-${job.id}`}
+                          items={
+                            res.action === 'l10_brief_processed'
+                              ? getL10HitlItems(
+                                  {
+                                    l10HitlItems: {
+                                      idsIssues: res.idsIssues,
+                                      suggestedTodos: res.suggestedTodos || payload.l10HitlItems?.suggestedTodos,
+                                      openLoops: res.openLoops,
+                                      rocksHeadlines: res.rocksHeadlines,
+                                    },
+                                  },
+                                  job.output_markdown || ''
+                                )
+                              : getL10ItemsForJob(job)
+                          }
+                          readOnly={!canReview}
+                          onChange={(next) => updateJobPayloadDraft(job, { l10HitlItems: next })}
+                        />
+                      )}
+
+                      {job.output_markdown?.trim() && (
+                        <details className="group rounded-xl bg-[#111318] border border-white/[0.06]">
+                          <summary className={SUMMARY_CLASSES}>
+                            <CaretIcon />
+                            <FileText className="h-3.5 w-3.5 text-slate-400" aria-hidden="true" />
+                            <span>Read Full Written Summary</span>
+                          </summary>
+                          <div className="px-4 sm:px-6 pb-4 sm:pb-6 pt-1">
+                            <FormattedDocument content={job.output_markdown} />
+                          </div>
+                        </details>
+                      )}
+                      </div>
+
+                      {/* End Footer Band */}
+                      <footer className="bg-[#181C27] border-t border-white/10 px-5 py-3.5 space-y-3">
+                      {job.status === 'executed' && (
+                        <p className="text-[11px] text-emerald-300">
+                          {isTraining
+                            ? `Reviewed ${res.hitlSummary?.reviewedCount || 0} item(s), ${res.hitlSummary?.overridesApplied || 0} rewrite(s) saved, ${
+                                res.stagedSlackCards || 0
+                              } Slack check-in(s) staged${
+                                Array.isArray(res.savedKnowledgeFiles) && res.savedKnowledgeFiles.length
+                                  ? ', corrections saved to your AI Coach rules'
+                                  : ''
+                              }.`
+                            : res.action === 'l10_brief_processed'
+                            ? `Added ${(res.createdTodos || []).length} task(s) and created ${(res.stagedCards || []).length} Slack draft(s).`
+                            : 'Approved.'}
+                        </p>
+                      )}
+
+                      {canReview && (
+                        <ApprovalEffectBanner
+                          effect={null}
+                          buttonLabel="Approve & Save Brief"
+                          fallback={
+                            isTraining
+                              ? 'Saves your coaching decisions, archives this brief, and creates any checked Slack drafts as separate cards.'
+                              : 'Archives this brief, adds checked tasks to your list, and creates any Slack drafts as separate cards.'
+                          }
+                        />
+                      )}
+                      {!canReview && job.status !== 'failed' && job.status !== 'executed' && (
+                        <p className="text-[11px] text-slate-400">
+                          {isPending ? 'This brief is still being prepared.' : 'This brief was skipped and archived. Nothing was sent.'}
+                        </p>
+                      )}
+                      {(canReview || job.status === 'failed') && (
+                        <div className="flex flex-wrap items-center justify-end gap-2">
+                          {canReview ? (
+                            <>
+                              <button
+                                type="button"
+                                disabled={isBusy}
+                                onClick={() => handleRejectJob(job)}
+                                className="inline-flex items-center gap-1 min-h-[36px] px-2.5 py-1.5 rounded-lg bg-white/[0.05] hover:bg-rose-500/20 text-xs text-slate-400 hover:text-rose-300 disabled:opacity-50"
+                              >
+                                <Archive className="h-3 w-3" aria-hidden="true" />
+                                <span>Skip &amp; Archive (Do Nothing)</span>
+                              </button>
+                              <button
+                                type="button"
+                                disabled={isBusy}
+                                onClick={() => handleApproveJob(job)}
+                                className="inline-flex items-center gap-1.5 min-h-[36px] px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-xs font-bold text-white disabled:opacity-50"
+                              >
+                                <Check className="h-3.5 w-3.5" aria-hidden="true" />
+                                <span>{isBusy ? 'Submitting...' : 'Approve & Save Brief'}</span>
+                              </button>
+                            </>
+                          ) : (
+                            <button
+                              type="button"
+                              disabled={isBusy}
+                              onClick={() => handleRetryJob(job, 'execute')}
+                              className="inline-flex items-center gap-1.5 min-h-[36px] px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-xs font-bold text-white disabled:opacity-50"
+                            >
+                              <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+                              <span>Try Again</span>
+                            </button>
+                          )}
+                        </div>
+                      )}
+                      </footer>
+                    </article>
+                    {cardIdx < briefJobs.length - 1 && <EndOfCardDivider index={cardIdx + 1} />}
+                    </React.Fragment>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        </div>
+
+              </div>
     </main>
   );
 }

@@ -44,6 +44,7 @@ import {
   Wand2,
   Menu,
   Bot,
+  ChevronRight,
 } from 'lucide-react';
 
 type ActiveModal = 'none' | 'transcript_plan' | 'focus_mode';
@@ -442,7 +443,7 @@ export default function ProjectPlannerWorkspace() {
         if (!res.ok) {
           setAgentToast(
             data.needsMigration
-              ? 'Run the one-time SQL setup inside the AI CEO tab first.'
+              ? 'Run the one-time SQL setup inside the Briefs & Approvals tab first.'
               : `Could not delegate task: ${data.error || 'Error'}`
           );
           return;
@@ -1890,6 +1891,180 @@ export default function ProjectPlannerWorkspace() {
     );
   };
 
+  // Shared left-sidebar sections (desktop aside + mobile drawer) built on
+  // native <details>/<summary> so each group collapses behind a caret.
+  const sidebarSummaryClass =
+    'list-none [&::-webkit-details-marker]:hidden cursor-pointer select-none min-h-[36px] flex items-center gap-1.5 px-2 rounded-lg text-[11px] font-semibold uppercase tracking-wider text-slate-400 hover:text-slate-200 hover:bg-white/[0.04] focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-indigo-400 transition-colors';
+  const sidebarChevronClass =
+    'h-3.5 w-3.5 shrink-0 text-slate-500 transition-transform group-open:rotate-90';
+
+  const renderSidebarSections = (variant: 'desktop' | 'mobile') => {
+    const isMobile = variant === 'mobile';
+    const closeDrawer = () => {
+      if (isMobile) setMobileMenuOpen(false);
+    };
+    const selectProject = (projectId: string) => {
+      setSelectedProjectFilter(projectId);
+      if (isMobile) {
+        setMobileTab('tasks');
+        setActiveWorkspace('tasks');
+        setMobileMenuOpen(false);
+      }
+    };
+    const rowClass = (selected: boolean) =>
+      `w-full min-h-[36px] flex items-center justify-between px-2.5 py-1.5 rounded-lg text-xs transition-colors ${
+        selected
+          ? 'bg-white/[0.08] text-white font-medium'
+          : `${isMobile ? 'text-slate-300' : 'text-slate-400'} hover:bg-white/[0.04] hover:text-slate-200`
+      }`;
+    const toolClass =
+      'w-full min-h-[36px] flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-xs font-medium text-slate-300 hover:bg-white/[0.05] hover:text-white transition-colors disabled:opacity-50';
+
+    return (
+      <div className="space-y-1.5">
+        {/* Projects (open by default) */}
+        <details open className="group">
+          <summary className={sidebarSummaryClass}>
+            <ChevronRight className={sidebarChevronClass} aria-hidden="true" />
+            <span className="flex-1">Projects</span>
+            <span className="text-[10px] font-normal normal-case tracking-normal text-slate-500">
+              {openTasks.length} open
+            </span>
+          </summary>
+          <div className="mt-1 space-y-0.5">
+            <button
+              type="button"
+              onClick={() => selectProject('all')}
+              className={rowClass(selectedProjectFilter === 'all')}
+            >
+              <span className="flex items-center gap-2">
+                <Folder className="h-3.5 w-3.5 text-slate-400" />
+                <span>All Open Tasks</span>
+              </span>
+              <span className="text-[10px] text-slate-500">{openTasks.length}</span>
+            </button>
+
+            {orderedProjects.map((proj) => {
+              const count = openTasks.filter(
+                (t) => getTaskProject(t).id === proj.id
+              ).length;
+              const isSelected = selectedProjectFilter === proj.id;
+              return (
+                <button
+                  key={proj.id}
+                  type="button"
+                  onClick={() =>
+                    selectProject(!isMobile && isSelected ? 'all' : proj.id)
+                  }
+                  className={rowClass(isSelected)}
+                >
+                  <span className="flex items-center gap-2 truncate">
+                    <span
+                      className="h-2 w-2 rounded-full shrink-0"
+                      style={{ backgroundColor: proj.color }}
+                    />
+                    <span className="truncate">{proj.name}</span>
+                  </span>
+                  <span className="text-[10px] text-slate-500">{count}</span>
+                </button>
+              );
+            })}
+
+            {/* Compact type-to-create project input */}
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                if (newProjectName.trim()) {
+                  handleCreateProject(newProjectName);
+                }
+              }}
+              className="pt-1"
+            >
+              <label className="flex items-center gap-1.5 min-h-[36px] bg-[#1B1E26] border border-white/[0.06] focus-within:border-indigo-500/60 rounded-lg px-2 py-1">
+                <Plus className="h-3 w-3 text-slate-500 shrink-0" aria-hidden="true" />
+                <span className="sr-only">New project name</span>
+                <input
+                  type="text"
+                  value={newProjectName}
+                  onChange={(e) => setNewProjectName(e.target.value)}
+                  placeholder="New project"
+                  enterKeyHint="done"
+                  className="w-full bg-transparent text-base md:text-xs text-white placeholder:text-slate-500 focus:outline-none"
+                />
+              </label>
+            </form>
+          </div>
+        </details>
+
+        {/* Day Planning Tools (closed by default) */}
+        <details className="group">
+          <summary className={sidebarSummaryClass}>
+            <ChevronRight className={sidebarChevronClass} aria-hidden="true" />
+            <span>Day Planning Tools</span>
+          </summary>
+          <div className="mt-1 space-y-0.5">
+            <button
+              type="button"
+              onClick={() => {
+                closeDrawer();
+                setTranscriptStatusMsg(null);
+                setActiveModal('transcript_plan');
+              }}
+              className={toolClass}
+            >
+              <FileText className="h-3.5 w-3.5 text-indigo-400" />
+              <span>Paste Transcript / Plan Day</span>
+            </button>
+
+            {customProjects.length > 0 && (
+              <button
+                type="button"
+                disabled={isPlanningTranscript}
+                onClick={() => {
+                  closeDrawer();
+                  runTranscriptPlanner('classify_only');
+                }}
+                className={toolClass}
+                title="Use project instructions to sort tasks sitting in General"
+              >
+                <Wand2 className="h-3.5 w-3.5 text-amber-400" />
+                <span>{isPlanningTranscript ? 'Sorting...' : 'Auto-Sort General Tasks'}</span>
+              </button>
+            )}
+
+            <button
+              type="button"
+              onClick={() => {
+                closeDrawer();
+                openFocusMode();
+              }}
+              className={toolClass}
+            >
+              <Play className="h-3.5 w-3.5 text-emerald-400 fill-current" />
+              <span>Focus Timer</span>
+            </button>
+
+            {!isMobile && (
+              <button
+                type="button"
+                aria-pressed={showCalendarPane}
+                onClick={() => setShowCalendarPane((v) => !v)}
+                className={`${toolClass} justify-between`}
+              >
+                <span className="flex items-center gap-2">
+                  <CalendarIcon className="h-3.5 w-3.5 text-indigo-400" />
+                  <span>Calendar Timeline</span>
+                </span>
+                <span className="text-[10px] text-slate-400">
+                  {showCalendarPane ? 'On' : 'Off'}
+                </span>
+              </button>
+            )}
+          </div>
+        </details>
+      </div>
+    );
+  };
   return (
     <div className="h-[100dvh] w-screen flex flex-col xl:flex-row bg-[#111318] text-slate-100 font-sans overflow-hidden pb-[calc(4.25rem+env(safe-area-inset-bottom))] xl:pb-0">
       {/* 1. LEFT NAVIGATION RAIL & USER PROJECTS (Desktop) */}
@@ -1924,191 +2099,49 @@ export default function ProjectPlannerWorkspace() {
             </button>
           </div>
 
-          {/* Workspace Switcher: Tasks vs Notes vs AI CEO */}
+          {/* Workspace Switcher: Tasks vs Briefs & Approvals vs Notes */}
           <nav
             aria-label="Workspace switcher"
-            className="grid grid-cols-3 gap-1 p-1 rounded-xl bg-[#111318] border border-white/[0.06]"
+            className="flex flex-col gap-0.5 p-1 rounded-xl bg-[#111318] border border-white/[0.06]"
           >
-            <button
-              type="button"
-              aria-current={activeWorkspace === 'tasks' ? 'page' : undefined}
-              onClick={() => setActiveWorkspace('tasks')}
-              className={`flex items-center justify-center gap-1 py-1.5 px-1 rounded-lg text-[11px] font-medium transition-colors ${
-                activeWorkspace === 'tasks'
-                  ? 'bg-indigo-600 text-white shadow-sm'
-                  : 'text-slate-400 hover:text-slate-200'
-              }`}
-            >
-              <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
-              <span className="truncate">Tasks</span>
-            </button>
-            <button
-              type="button"
-              aria-current={activeWorkspace === 'notes' ? 'page' : undefined}
-              onClick={() => setActiveWorkspace('notes')}
-              className={`flex items-center justify-center gap-1 py-1.5 px-1 rounded-lg text-[11px] font-medium transition-colors ${
-                activeWorkspace === 'notes'
-                  ? 'bg-indigo-600 text-white shadow-sm'
-                  : 'text-slate-400 hover:text-slate-200'
-              }`}
-            >
-              <FileText className="h-3.5 w-3.5 shrink-0" />
-              <span className="truncate">Notes</span>
-            </button>
-            <button
-              type="button"
-              aria-current={activeWorkspace === 'ai_ceo' ? 'page' : undefined}
-              onClick={() => setActiveWorkspace('ai_ceo')}
-              className={`relative flex items-center justify-center gap-1 py-1.5 px-1 rounded-lg text-[11px] font-medium transition-colors ${
-                activeWorkspace === 'ai_ceo'
-                  ? 'bg-indigo-600 text-white shadow-sm'
-                  : 'text-slate-400 hover:text-slate-200'
-              }`}
-            >
-              <Bot className="h-3.5 w-3.5 shrink-0" />
-              <span className="truncate">AI CEO</span>
-              {needsApprovalCount > 0 && (
-                <span className="px-1 py-0.2 rounded-full bg-amber-500 text-slate-950 text-[9px] font-bold leading-tight">
-                  {needsApprovalCount}
-                </span>
-              )}
-            </button>
+            {(
+              [
+                { id: 'tasks', label: 'Tasks', Icon: CheckCircle2 },
+                { id: 'ai_ceo', label: 'Briefs & Approvals', Icon: Bot },
+                { id: 'notes', label: 'Notes', Icon: FileText },
+              ] as const
+            ).map(({ id, label, Icon }) => (
+              <button
+                key={id}
+                type="button"
+                aria-current={activeWorkspace === id ? 'page' : undefined}
+                onClick={() => setActiveWorkspace(id)}
+                className={`min-h-[36px] flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-xs font-medium transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:outline-indigo-400 ${
+                  activeWorkspace === id
+                    ? 'bg-indigo-600 text-white shadow-sm'
+                    : 'text-slate-400 hover:text-slate-200 hover:bg-white/[0.04]'
+                }`}
+              >
+                <Icon className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                <span className="flex-1 truncate text-left">{label}</span>
+                {id === 'ai_ceo' && needsApprovalCount > 0 && (
+                  <span
+                    className="px-1.5 rounded-full bg-amber-500 text-slate-950 text-[10px] font-bold leading-tight"
+                    aria-label={`${needsApprovalCount} awaiting approval`}
+                  >
+                    {needsApprovalCount}
+                  </span>
+                )}
+              </button>
+            ))}
           </nav>
 
-          {/* Primary Actions: Paste Transcript + Auto-Classify + Focus */}
-          <div className="space-y-1.5">
-            <button
-              type="button"
-              onClick={() => {
-                setTranscriptStatusMsg(null);
-                setActiveModal('transcript_plan');
-              }}
-              className="w-full flex items-center justify-center gap-2 px-3 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold shadow-sm transition-colors"
-            >
-              <FileText className="h-3.5 w-3.5" />
-              <span>Paste Transcript / Plan Day</span>
-            </button>
-
-            {customProjects.length > 0 && (
-              <button
-                type="button"
-                disabled={isPlanningTranscript}
-                onClick={() => runTranscriptPlanner('classify_only')}
-                className="w-full flex items-center justify-center gap-2 px-3 py-1.5 rounded-lg bg-white/[0.05] hover:bg-white/[0.09] text-slate-300 text-xs font-medium transition-colors disabled:opacity-50"
-                title="Use project instructions to classify tasks in General"
-              >
-                <Wand2 className="h-3.5 w-3.5 text-amber-400" />
-                <span>
-                  {isPlanningTranscript ? 'Classifying...' : 'Classify General by Rules'}
-                </span>
-              </button>
-            )}
-
-            <button
-              type="button"
-              onClick={() => openFocusMode()}
-              className="w-full flex items-center justify-between px-2.5 py-1.5 rounded-lg text-xs font-medium text-slate-400 hover:bg-white/[0.04] hover:text-slate-200 transition-colors"
-            >
-              <span className="flex items-center gap-2">
-                <Play className="h-3.5 w-3.5 text-emerald-400 fill-current" />
-                <span>Focus Mode</span>
-              </span>
-            </button>
-          </div>
-
-          {/* Projects List + Type to Create Project */}
-          <div className="space-y-1.5 pt-2 border-t border-white/[0.06]">
-            <div className="px-2 flex items-center justify-between">
-              <span className="text-[10px] font-semibold uppercase tracking-wider text-slate-500">
-                Projects
-              </span>
-              <span className="text-[10px] text-slate-500">{openTasks.length} open</span>
-            </div>
-
-            <button
-              type="button"
-              onClick={() => setSelectedProjectFilter('all')}
-              className={`w-full flex items-center justify-between px-2.5 py-1.5 rounded-lg text-xs transition-colors ${
-                selectedProjectFilter === 'all'
-                  ? 'bg-white/[0.08] text-white font-medium'
-                  : 'text-slate-400 hover:bg-white/[0.04] hover:text-slate-200'
-              }`}
-            >
-              <span className="flex items-center gap-2">
-                <Folder className="h-3.5 w-3.5 text-slate-400" />
-                <span>All Open Tasks</span>
-              </span>
-              <span className="text-[10px] text-slate-500">{openTasks.length}</span>
-            </button>
-
-            {orderedProjects.map((proj) => {
-              const count = openTasks.filter(
-                (t) => getTaskProject(t).id === proj.id
-              ).length;
-              const isSelected = selectedProjectFilter === proj.id;
-              return (
-                <button
-                  key={proj.id}
-                  type="button"
-                  onClick={() =>
-                    setSelectedProjectFilter(isSelected ? 'all' : proj.id)
-                  }
-                  className={`w-full flex items-center justify-between px-2.5 py-1.5 rounded-lg text-xs transition-colors ${
-                    isSelected
-                      ? 'bg-white/[0.08] text-white font-medium'
-                      : 'text-slate-400 hover:bg-white/[0.04] hover:text-slate-200'
-                  }`}
-                >
-                  <span className="flex items-center gap-2 truncate">
-                    <span
-                      className="h-2 w-2 rounded-full shrink-0"
-                      style={{ backgroundColor: proj.color }}
-                    />
-                    <span className="truncate">{proj.name}</span>
-                  </span>
-                  <span className="text-[10px] text-slate-500">{count}</span>
-                </button>
-              );
-            })}
-
-            {/* Type to Create a New Project */}
-            <form
-              onSubmit={(e) => {
-                e.preventDefault();
-                handleCreateProject(newProjectName);
-              }}
-              className="pt-1.5"
-            >
-              <div className="flex items-center gap-1.5 bg-[#1B1E26] border border-white/[0.06] focus-within:border-indigo-500/60 rounded-lg px-2 py-1">
-                <Plus className="h-3 w-3 text-slate-500 shrink-0" />
-                <input
-                  type="text"
-                  value={newProjectName}
-                  onChange={(e) => setNewProjectName(e.target.value)}
-                  placeholder="New project name..."
-                  className="w-full bg-transparent text-xs text-white placeholder:text-slate-500 focus:outline-none"
-                />
-              </div>
-            </form>
-          </div>
+          {renderSidebarSections('desktop')}
         </div>
 
-        {/* Bottom Panel Toggle & Daemon Status */}
-        <div className="p-3 border-t border-white/[0.06] space-y-2 text-[11px] text-slate-500">
-          <button
-            type="button"
-            onClick={() => setShowCalendarPane((v) => !v)}
-            className="w-full flex items-center justify-between px-2 py-1.5 rounded-lg bg-white/[0.04] hover:bg-white/[0.08] text-slate-300 text-xs"
-          >
-            <span className="flex items-center gap-2">
-              <CalendarIcon className="h-3.5 w-3.5 text-indigo-400" />
-              <span>Calendar Timeline</span>
-            </span>
-            <span className="text-[10px] text-slate-400">
-              {showCalendarPane ? 'On' : 'Off'}
-            </span>
-          </button>
-          <p className="text-[10px] text-slate-500 px-1">
+        {/* Bottom note */}
+        <div className="p-3 border-t border-white/[0.06] text-[10px] text-slate-500">
+          <p className="px-1">
             All new tasks land in General until you create and assign projects.
           </p>
         </div>
@@ -2156,17 +2189,6 @@ export default function ProjectPlannerWorkspace() {
                 Click any project title to rename it, add classification instructions, or drag tasks onto the calendar.
               </p>
             </div>
-            <button
-              type="button"
-              onClick={() => {
-                setTranscriptStatusMsg(null);
-                setActiveModal('transcript_plan');
-              }}
-              className="xl:hidden flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-indigo-600 text-white text-xs font-semibold shrink-0"
-            >
-              <FileText className="h-3.5 w-3.5" />
-              <span>Plan</span>
-            </button>
           </div>
 
           <div className="flex items-center gap-2.5">
@@ -2208,7 +2230,20 @@ export default function ProjectPlannerWorkspace() {
 
         {/* Scrollable Project Groups */}
         <div className="flex-1 overflow-y-auto p-5 space-y-5">
-          <SynapseAnchorBanner state={synapseAnchor} onSave={handleUpdateSynapseAnchor} />
+          <details className="group rounded-xl bg-[#151820] border border-white/[0.06]">
+            <summary className="list-none [&::-webkit-details-marker]:hidden cursor-pointer select-none min-h-[36px] flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold text-slate-300 hover:text-white hover:bg-white/[0.04] focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-indigo-400 transition-colors">
+              <ChevronRight className="h-3.5 w-3.5 shrink-0 text-slate-500 transition-transform group-open:rotate-90" aria-hidden="true" />
+              <span className="flex-1 truncate">My Why &amp; Weekly Goal</span>
+              {synapseAnchor.currentGoal?.text && (
+                <span className="hidden sm:inline max-w-[50%] truncate text-[11px] font-normal text-slate-500 group-open:hidden">
+                  {synapseAnchor.currentGoal.text}
+                </span>
+              )}
+            </summary>
+            <div className="p-3 pt-1.5">
+              <SynapseAnchorBanner state={synapseAnchor} onSave={handleUpdateSynapseAnchor} />
+            </div>
+          </details>
           {visibleProjectGroups.map((proj) => {
             const projTasks = openTasks.filter(
               (t) => getTaskProject(t).id === proj.id
@@ -3382,7 +3417,7 @@ export default function ProjectPlannerWorkspace() {
           }`}
         >
           <Bot className="h-5 w-5 mb-0.5" />
-          <span>AI CEO</span>
+          <span className="text-center leading-tight">Briefs &amp; Approvals</span>
           {needsApprovalCount > 0 && (
             <span className="absolute top-1 right-2 px-1 rounded-full bg-amber-500 text-slate-950 text-[9px] font-bold leading-tight">
               {needsApprovalCount}
@@ -3427,132 +3462,7 @@ export default function ProjectPlannerWorkspace() {
                 </button>
               </div>
 
-              <div className="space-y-2">
-                <button
-                  type="button"
-                  onClick={() => {
-                    setMobileMenuOpen(false);
-                    setTranscriptStatusMsg(null);
-                    setActiveModal('transcript_plan');
-                  }}
-                  className="w-full flex items-center justify-center gap-2 px-3 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold"
-                >
-                  <FileText className="h-3.5 w-3.5" />
-                  <span>Paste Transcript / Plan Day</span>
-                </button>
-
-                {customProjects.length > 0 && (
-                  <button
-                    type="button"
-                    disabled={isPlanningTranscript}
-                    onClick={() => {
-                      setMobileMenuOpen(false);
-                      runTranscriptPlanner('classify_only');
-                    }}
-                    className="w-full flex items-center justify-center gap-2 px-3 py-2 rounded-lg bg-white/[0.05] text-slate-200 text-xs font-medium"
-                  >
-                    <Wand2 className="h-3.5 w-3.5 text-amber-400" />
-                    <span>Classify General by Rules</span>
-                  </button>
-                )}
-
-                <button
-                  type="button"
-                  onClick={() => {
-                    setMobileMenuOpen(false);
-                    openFocusMode();
-                  }}
-                  className="w-full flex items-center gap-2 px-3 py-2 rounded-lg bg-white/[0.04] text-slate-200 text-xs font-medium"
-                >
-                  <Play className="h-3.5 w-3.5 text-emerald-400 fill-current" />
-                  <span>Focus Mode</span>
-                </button>
-              </div>
-
-              <div className="space-y-1.5 pt-2 border-t border-white/[0.06]">
-                <div className="px-1 flex items-center justify-between">
-                  <span className="text-[10px] font-semibold uppercase tracking-wider text-slate-500">
-                    Projects
-                  </span>
-                  <span className="text-[10px] text-slate-500">{openTasks.length} open</span>
-                </div>
-
-                <button
-                  type="button"
-                  onClick={() => {
-                    setSelectedProjectFilter('all');
-                    setMobileTab('tasks');
-                    setActiveWorkspace('tasks');
-                    setMobileMenuOpen(false);
-                  }}
-                  className={`w-full flex items-center justify-between px-2.5 py-2 rounded-lg text-xs ${
-                    selectedProjectFilter === 'all'
-                      ? 'bg-white/[0.08] text-white font-medium'
-                      : 'text-slate-300 hover:bg-white/[0.04]'
-                  }`}
-                >
-                  <span className="flex items-center gap-2">
-                    <Folder className="h-3.5 w-3.5 text-slate-400" />
-                    <span>All Open Tasks</span>
-                  </span>
-                  <span className="text-[10px] text-slate-500">{openTasks.length}</span>
-                </button>
-
-                {orderedProjects.map((proj) => {
-                  const count = openTasks.filter((t) => getTaskProject(t).id === proj.id).length;
-                  return (
-                    <button
-                      key={proj.id}
-                      type="button"
-                      onClick={() => {
-                        setSelectedProjectFilter(proj.id);
-                        setMobileTab('tasks');
-                        setActiveWorkspace('tasks');
-                        setMobileMenuOpen(false);
-                      }}
-                      className={`w-full flex items-center justify-between px-2.5 py-2 rounded-lg text-xs ${
-                        selectedProjectFilter === proj.id
-                          ? 'bg-white/[0.08] text-white font-medium'
-                          : 'text-slate-300 hover:bg-white/[0.04]'
-                      }`}
-                    >
-                      <span className="flex items-center gap-2 truncate">
-                        <span
-                          className="h-2 w-2 rounded-full shrink-0"
-                          style={{ backgroundColor: proj.color }}
-                        />
-                        <span className="truncate">{proj.name}</span>
-                      </span>
-                      <span className="text-[10px] text-slate-500">{count}</span>
-                    </button>
-                  );
-                })}
-
-                <form
-                  onSubmit={(e) => {
-                    e.preventDefault();
-                    if (newProjectName.trim()) {
-                      handleCreateProject(newProjectName);
-                    }
-                  }}
-                  className="pt-2 flex items-center gap-1.5"
-                >
-                  <input
-                    type="text"
-                    value={newProjectName}
-                    onChange={(e) => setNewProjectName(e.target.value)}
-                    placeholder="+ New project..."
-                    className="flex-1 bg-[#1B1E26] border border-white/[0.08] rounded-lg px-2.5 py-1.5 text-base md:text-xs text-white placeholder:text-slate-500 focus:outline-none"
-                  />
-                  <button
-                    type="submit"
-                    disabled={!newProjectName.trim()}
-                    className="px-2.5 py-2 rounded-lg bg-indigo-600 text-white text-xs font-semibold disabled:opacity-40"
-                  >
-                    Add
-                  </button>
-                </form>
-              </div>
+              {renderSidebarSections('mobile')}
             </div>
 
             <button
@@ -3871,7 +3781,7 @@ export default function ProjectPlannerWorkspace() {
             }}
             className="px-2 py-1 rounded-md bg-indigo-600 hover:bg-indigo-500 text-white text-[11px] font-semibold"
           >
-            Open AI CEO
+            Open Briefs & Approvals
           </button>
           <button
             type="button"

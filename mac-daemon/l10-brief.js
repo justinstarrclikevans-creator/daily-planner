@@ -264,6 +264,7 @@ RULES:
 - Use only the data below. Do not invent numbers, names, or commitments. If a scorecard number is unknown, write "needs update".
 - Quote Justin's running-agenda items EXACTLY as written (they are his verbatim words) — do not paraphrase them.
 - No exclamation points. Scannable Markdown, ~1 page.
+- PLAIN INFORMATION ONLY: Never output code blocks, backticks, JSON, database/table names, eval IDs, or file paths. Write in clear everyday English.
 
 FORMAT:
 # ${cfg.label} Pre-Meeting Brief — ${dateStr}

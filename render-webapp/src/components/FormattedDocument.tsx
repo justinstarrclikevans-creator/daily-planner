@@ -66,7 +66,33 @@ export function unwrapBriefMarkdown(raw: string | null | undefined): string {
     text = unwrapped.trim();
   }
 
-  return stripOuterMarkdownFence(text);
+  return stripTechnicalArtifacts(stripOuterMarkdownFence(text));
+}
+
+const TECHNICAL_TABLE_NAMES: Array<[RegExp, string]> = [
+  [/`?\bclass_facilitation_evaluations\b`?/gi, 'classroom feedback'],
+  [/`?\bcase_management_evaluations\b`?/gi, 'case management feedback'],
+];
+
+/**
+ * Remove technical leftovers that should never reach a human-readable brief:
+ * fenced code markers, database table names, raw /Users/... file paths and #evalId tags.
+ * Verbatim quotes and their [MM:SS] timestamps are left untouched.
+ */
+export function stripTechnicalArtifacts(raw: string): string {
+  let text = raw;
+  // Fenced code markers (keep the inner text as plain prose).
+  text = text.replace(/^[ \t]*(?:```|~~~)[^\n]*$/gm, '');
+  for (const [re, plain] of TECHNICAL_TABLE_NAMES) text = text.replace(re, plain);
+  // Raw local file paths, optionally wrapped in backticks or parentheses.
+  text = text.replace(/\(?`?(?:~|\/Users)\/[^\s`)\]]+`?\)?/g, '');
+  // Eval ID tags such as "#evalId", "#evalId=42", "#eval-42", "(#eval 42)".
+  const EVAL_TAG = String.raw`#eval(?:[_-]?id)?(?:\s*[:=#-]?\s*\d+)?\b`;
+  text = text.replace(new RegExp(String.raw`[ \t]*\(\s*${EVAL_TAG}\s*\)`, 'gi'), '');
+  text = text.replace(new RegExp(EVAL_TAG, 'gi'), '');
+  // Tidy whitespace left behind by removals.
+  text = text.replace(/[ \t]+([.,;:])/g, '$1').replace(/[ \t]{2,}/g, ' ').replace(/\n{3,}/g, '\n\n');
+  return text.trim();
 }
 
 /** Plain-text preview of Markdown content for compact list cards. */
@@ -156,18 +182,13 @@ const markdownComponents: Components = {
       {children}
     </a>
   ),
+  // Code is never shown as code: render as normal sans-serif prose (no monospace pills or terminal boxes).
   pre: ({ children }) => (
-    <pre className="my-3 overflow-x-auto rounded-xl bg-[#0D0F14] border border-white/[0.06] p-3.5 text-[0.8125rem] leading-[1.6] text-slate-200 [&>code]:bg-transparent [&>code]:p-0 [&>code]:text-inherit">
+    <div className="my-2 font-sans text-[0.9375rem] leading-[1.68] text-slate-200 whitespace-pre-wrap [text-wrap:pretty]">
       {children}
-    </pre>
+    </div>
   ),
-  code: ({ children, className }) => (
-    <code
-      className={`rounded-md bg-white/[0.07] px-1.5 py-0.5 font-mono text-[0.85em] text-emerald-200 ${className || ''}`}
-    >
-      {children}
-    </code>
-  ),
+  code: ({ children }) => <span className="font-sans">{children}</span>,
   table: ({ children }) => (
     <div className="my-3 overflow-x-auto rounded-xl border border-white/[0.08]">
       <table className="w-full border-collapse text-left text-sm">{children}</table>

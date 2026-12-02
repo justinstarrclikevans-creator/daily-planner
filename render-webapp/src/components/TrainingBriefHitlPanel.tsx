@@ -66,19 +66,19 @@ type RuleScope = 'classroom' | 'case_management' | 'both';
 const DECISIONS: { value: TrainingBriefHitlDecision; label: string; icon: React.ReactNode; active: string }[] = [
   {
     value: 'approve',
-    label: 'Approve',
+    label: 'Looks Good',
     icon: <Check className="h-3 w-3" />,
     active: 'bg-emerald-600 border-emerald-500 text-white',
   },
   {
     value: 'override',
-    label: 'Override',
+    label: 'Rewrite This Feedback',
     icon: <Pencil className="h-3 w-3" />,
     active: 'bg-amber-600 border-amber-500 text-white',
   },
   {
     value: 'flag_retrain',
-    label: 'Flag for Coaching',
+    label: 'Flag for 1-on-1 Coaching',
     icon: <Flag className="h-3 w-3" />,
     active: 'bg-rose-600 border-rose-500 text-white',
   },
@@ -419,14 +419,14 @@ function HitlItemCard({
             onChange={(e) => onUpdate({ supervisorCorrection: e.target.value })}
             placeholder={
               item.decision === 'override'
-                ? 'What should the corrected feedback say? (appended to the evaluation record)'
-                : 'Optional note for the AI Trainer log...'
+                ? 'What should the corrected feedback say? (added to the staff feedback record)'
+                : 'Optional note for the AI Coach...'
             }
             className="w-full bg-[#111318] border border-white/[0.08] rounded-lg px-3 py-2 text-base sm:text-xs text-white focus:outline-none focus:border-amber-400"
           />
           {needsCorrection && (
             <span className="text-[11px] text-amber-400">
-              Add a correction — overrides with no note are logged but not written to the evaluation.
+              Add the rewritten feedback — without it, nothing is changed on the staff feedback record.
             </span>
           )}
           {(item.decision === 'override' || item.decision === 'flag_retrain') && (
@@ -442,9 +442,9 @@ function HitlItemCard({
                 aria-describedby={`${baseId}-kb-hint`}
                 className="h-4 w-4 accent-indigo-500"
               />
-              <span>Save correction to Training-Agent</span>
+              <span>Teach AI Coach to remember this correction for future sessions</span>
               <span id={`${baseId}-kb-hint`} className="sr-only">
-                Saves your correction verbatim to the Training-Agent daily-briefs knowledge base when the brief is approved.
+                Saves your correction word-for-word to your AI Coach rules when the brief is approved.
               </span>
             </label>
           )}
@@ -729,7 +729,7 @@ export default function TrainingBriefHitlPanel({
       >
         <span className="inline-flex items-center gap-2 text-[11px] font-semibold uppercase tracking-wider text-slate-300">
           <ShieldCheck className="h-3.5 w-3.5 text-indigo-400" />
-          Human-in-the-Loop Review (Class Facilitation &amp; Case Management)
+          Staff Coaching Feedback to Review
         </span>
         <span className="inline-flex items-center gap-2 text-[11px] text-slate-400 shrink-0">
           {reviewed}/{total} reviewed
@@ -828,8 +828,8 @@ export default function TrainingBriefHitlPanel({
             <p className="text-[11px] text-slate-500">No sessions for this center in this brief.</p>
           )}
           <p className="text-[11px] text-slate-500">
-            Decisions are saved when you tap Save HITL Review. Overrides with a correction are appended to the Turn90
-            evaluation record; every reviewed item is logged for the AI Trainer.
+            Your choices are saved when you tap Save Review. Rewritten feedback is added to the staff member&rsquo;s feedback
+            record, and every item you review helps the AI Coach learn.
           </p>
         </div>
       )}
