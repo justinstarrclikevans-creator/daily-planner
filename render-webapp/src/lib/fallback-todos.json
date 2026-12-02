@@ -534,5 +534,13 @@
     "priority": "none",
     "dueDate": null,
     "appleReminderId": "E8DC1D09-7122-4014-AD75-815BE82BE969"
+  },
+  {
+    "title": "Send candidate resume and background details to Vicky Hays at Smithey",
+    "notes": "Vicky requested a resume or information regarding the candidate's background experience and work done at Turn90.",
+    "listName": "General",
+    "priority": "none",
+    "dueDate": null,
+    "appleReminderId": "57FB476A-CC72-4D8B-82F6-0BB73C4B5A4A"
   }
 ]
