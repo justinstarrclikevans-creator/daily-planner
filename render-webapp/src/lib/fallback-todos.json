@@ -520,11 +520,19 @@
     "appleReminderId": "AF3A500B-02AE-4A9F-814E-938A9E401531"
   },
   {
-    "title": "Create some snap handouts for the app",
+    "title": "Create some synapse handouts for the app",
     "notes": "",
     "listName": "General",
     "priority": "none",
     "dueDate": null,
     "appleReminderId": "A367AC13-751E-4283-B365-C6025778E4DF"
+  },
+  {
+    "title": "Develop android app for synapse and resource app",
+    "notes": "",
+    "listName": "General",
+    "priority": "none",
+    "dueDate": null,
+    "appleReminderId": "C7836AD1-A05A-4353-84C1-78A4A9F841EA"
   }
 ]
