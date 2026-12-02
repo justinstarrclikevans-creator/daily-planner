@@ -790,6 +790,18 @@ function oneLine(text, max = 280) {
   return s.length > max ? `${s.slice(0, max)}…` : s;
 }
 
+/** All Turn90 eval row ids behind a HITL item (full-day classroom cards carry AM + PM ids in evalIds). */
+function hitlTargetIds(raw) {
+  return (Array.isArray(raw?.evalIds) && raw.evalIds.length ? raw.evalIds : [raw?.evalId])
+    .map(Number)
+    .filter((n) => Number.isSafeInteger(n) && n > 0);
+}
+
+function formatHitlEvalIds(item) {
+  const targetIds = hitlTargetIds(item);
+  return targetIds.length > 1 ? targetIds.map((id) => `#${id}`).join(', ') : `#${item.evalId}`;
+}
+
 function formatHitlLogEntry(item, kind, dateStr, overrideApplied) {
   const isClassroom = kind === 'classroom';
   const decisionLabel =
@@ -798,7 +810,7 @@ function formatHitlLogEntry(item, kind, dateStr, overrideApplied) {
   const aiText = isClassroom ? item.coachingFeedback || item.summary : item.feedback || item.summary;
   const lines = [
     `### ${dateStr} — ${isClassroom ? 'Class Facilitation' : 'Case Management'} — ${decisionLabel}`,
-    `- **Eval:** ${isClassroom ? 'class_facilitation_evaluations' : 'case_management_evaluations'} #${item.evalId}` +
+    `- **Eval:** ${isClassroom ? 'class_facilitation_evaluations' : 'case_management_evaluations'} ${formatHitlEvalIds(item)}` +
       ` | **${isClassroom ? 'Facilitator' : 'Case Manager'}:** ${oneLine(person, 80) || 'unknown'}` +
       ` | **Location:** ${oneLine(item.location, 80) || 'unknown'} | **Session date:** ${oneLine(item.sessionDate, 20) || 'unknown'}`,
   ];
@@ -844,22 +856,29 @@ function processTrainingBriefHitl(payload, { jobId } = {}) {
     const items = Array.isArray(payload?.[key]) ? payload[key] : [];
     for (const raw of items) {
       if (!raw || !HITL_DECISIONS.has(raw.decision)) continue;
-      const evalId = Number(raw.evalId);
-      if (!Number.isSafeInteger(evalId) || evalId <= 0) {
+      const targetIds = hitlTargetIds(raw);
+      if (!targetIds.length) {
         errors.push(`${kind}: skipped item with invalid evalId ${raw.evalId}`);
         continue;
       }
+      const evalId = Number.isSafeInteger(Number(raw.evalId)) && Number(raw.evalId) > 0 ? Number(raw.evalId) : targetIds[0];
       const item = { ...raw, evalId, supervisorCorrection: String(raw.supervisorCorrection || '').trim().slice(0, 4000) };
       summary.reviewedCount++;
       if (item.decision === 'flag_retrain') summary.flaggedCount++;
 
       let overrideApplied = false;
       if (item.decision === 'override' && item.supervisorCorrection) {
-        try {
-          overrideApplied = appendHitlOverrideToSqlite({ table, column, evalId, correction: item.supervisorCorrection, dateStr });
-          if (overrideApplied) summary.overridesApplied++;
-        } catch (e) {
-          errors.push(`${kind} #${evalId}: override not written (${String(e.message || e).split('\n')[0]})`);
+        // Full-day classroom cards: write the override to every underlying AM/PM row.
+        for (const id of targetIds) {
+          try {
+            const applied = appendHitlOverrideToSqlite({ table, column, evalId: id, correction: item.supervisorCorrection, dateStr });
+            if (applied) {
+              overrideApplied = true;
+              summary.overridesApplied++;
+            }
+          } catch (e) {
+            errors.push(`${kind} #${id}: override not written (${String(e.message || e).split('\n')[0]})`);
+          }
         }
       }
       logEntries.push(formatHitlLogEntry(item, kind, dateStr, overrideApplied));
@@ -908,7 +927,7 @@ function saveTrainingCorrectionsToKnowledgeBase(payload, { jobId } = {}) {
         marker,
         text:
           `${marker}\n### ${label} — ${decisionLabel} — ${oneLine(item[personKey], 80) || 'unknown'}\n` +
-          `- **Eval:** #${item.evalId} | **Location:** ${oneLine(item.location, 80) || 'unknown'} | **Session date:** ${
+          `- **Eval:** ${formatHitlEvalIds(item)} | **Location:** ${oneLine(item.location, 80) || 'unknown'} | **Session date:** ${
             oneLine(item.sessionDate, 20) || 'unknown'
           }\n` +
           (item.sessionTitle ? `- **Session:** ${oneLine(item.sessionTitle, 160)}\n` : '') +
@@ -1405,10 +1424,11 @@ async function executeApprovedJob(job) {
       const messageText = String(payload.messageText || '').trim();
       let userId = payload.slackUserId || null;
       let channelId = payload.slackChannelId || null;
+      let handle = payload.slackHandle || '';
       const recipientName = String(payload.recipientName || '').trim();
 
-      // If Justin edited the recipient on the card, re-resolve before sending.
-      if (recipientName && payload.recipientEdited === true) {
+      // Re-resolve if Justin edited the recipient on the card, or if the card was staged without a Slack ID.
+      if ((recipientName && payload.recipientEdited === true) || (!userId && !channelId && recipientName)) {
         const resolved = await resolveSlackRecipient(recipientName);
         if (!resolved.ok) {
           await markJobFailed(currentJob.id, resolved.error || `Could not resolve Slack user "${recipientName}".`);
@@ -1416,6 +1436,7 @@ async function executeApprovedJob(job) {
         }
         userId = resolved.userId;
         channelId = resolved.channelId;
+        handle = resolved.handle || handle;
       }
 
       if (!messageText) {
@@ -1437,6 +1458,7 @@ async function executeApprovedJob(job) {
         action: 'slack_sent',
         recipientName,
         slackUserId: sendRes.userId || userId,
+        slackHandle: handle || undefined,
         channel: sendRes.channel,
         messageTs: sendRes.ts,
       });

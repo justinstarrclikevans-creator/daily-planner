@@ -13,7 +13,8 @@ const { execFileSync } = require('child_process');
 
 const { supabase } = require('./supabase');
 const { callGeminiWithRetry } = require('./gemini-helper');
-const { stripScores } = require('./training-brief');
+const { stripScores, _internals: trainingBriefInternals } = require('./training-brief');
+const { detectShiftLabel } = trainingBriefInternals;
 const { coachingRulesPromptBlock } = require('./coaching-rules');
 
 const TURN90_SQLITE_DB_PATH = '/Users/justinevans/Desktop/Turn90/docs/lscmi/audio-interview-app/data/app_database.sqlite';
@@ -75,11 +76,40 @@ function clip(str, max) {
 }
 
 /** Clip a transcript at a line boundary so no [MM:SS] line is cut mid-quote. */
-function clipTranscript(text) {
+function clipTranscript(text, max = MAX_TRANSCRIPT_CHARS) {
   const s = String(text || '').trim();
-  if (s.length <= MAX_TRANSCRIPT_CHARS) return { text: s, truncated: false };
-  const cut = s.lastIndexOf('\n', MAX_TRANSCRIPT_CHARS);
-  return { text: s.slice(0, cut > 0 ? cut : MAX_TRANSCRIPT_CHARS), truncated: true };
+  if (s.length <= max) return { text: s, truncated: false };
+  const cut = s.lastIndexOf('\n', max);
+  return { text: s.slice(0, cut > 0 ? cut : max), truncated: true };
+}
+
+/** "MORNING (AM)" / "AFTERNOON (PM)" / "SESSION n" heading label for one row of a full-day card. */
+function shiftHeading(row, idx) {
+  const shift = detectShiftLabel(row?.session_title);
+  if (shift === 'AM') return { tag: 'AM', heading: 'MORNING (AM)' };
+  if (shift === 'PM') return { tag: 'PM', heading: 'AFTERNOON (PM)' };
+  return { tag: `Session ${idx + 1}`, heading: `SESSION ${idx + 1}` };
+}
+
+/**
+ * Full-day (multi-row) transcript: one labeled block per shift, MAX_TRANSCRIPT_CHARS split evenly across the
+ * non-empty transcripts (each clipped on a line boundary).
+ */
+function buildMultiTranscript(rows) {
+  const withText = rows
+    .map((r, idx) => ({ r, ...shiftHeading(r, idx), text: String(r?.transcript_text || '').trim() }))
+    .filter((x) => x.text);
+  if (!withText.length) return { text: '', truncated: false };
+  const budget = Math.floor(MAX_TRANSCRIPT_CHARS / withText.length);
+  let truncated = false;
+  const text = withText
+    .map((x) => {
+      const clipped = clipTranscript(x.text, budget);
+      if (clipped.truncated) truncated = true;
+      return `=== ${x.heading} — ${x.r.session_title || 'Untitled session'} ===\n${clipped.text}`;
+    })
+    .join('\n\n');
+  return { text, truncated };
 }
 
 /**
@@ -118,11 +148,27 @@ function priorTurns(qaThread, currentId) {
     .slice(-4);
 }
 
-function buildPrompt({ listKey, item, row, qa, transcript, transcriptTruncated }) {
+function buildPrompt({ listKey, item, row, rows = [], qa, transcript, transcriptTruncated }) {
   const isClassroom = listKey === 'classroomHitlItems';
   const scrub = (t) => (isClassroom ? stripScores(t) : String(t || ''));
+  const multi = Array.isArray(rows) && rows.length > 1;
 
-  const meta = isClassroom
+  const meta = multi
+    ? [
+        `Session type: ${isClassroom ? 'Class facilitation' : 'Case management'} — full-day combined evaluation (${rows.length} sessions)`,
+        isClassroom
+          ? `Facilitator: ${rows[0]?.facilitator_name || item.facilitator || 'Unknown'}`
+          : `Case manager: ${rows[0]?.cm_name || item.caseManager || 'Unknown'}`,
+        `Location: ${rows[0]?.location || item.location || 'Unknown'}`,
+        `Card title: ${item.sessionTitle || 'Unknown'}`,
+        `Date: ${item.sessionDate || rows[0]?.class_date || rows[0]?.created_at || 'Unknown'}`,
+        ...rows.map((r, idx) => {
+          const { heading } = shiftHeading(r, idx);
+          const hc = r?.class_headcount != null ? `, headcount ${r.class_headcount}` : '';
+          return `${heading}: ${r?.session_title || 'Untitled session'}${hc}`;
+        }),
+      ]
+    : isClassroom
     ? [
         `Session type: Class facilitation`,
         `Facilitator: ${row?.facilitator_name || item.facilitator || 'Unknown'}`,
@@ -142,7 +188,20 @@ function buildPrompt({ listKey, item, row, qa, transcript, transcriptTruncated }
         `Date: ${row?.created_at || item.sessionDate || 'Unknown'}`,
       ];
 
-  const feedbackBlocks = isClassroom
+  const combinedFeedback = isClassroom ? item.coachingFeedback : item.feedback;
+  const feedbackBlocks = multi
+    ? [
+        ['Combined full-day card summary', scrub(item.summary)],
+        [`Combined full-day card ${isClassroom ? 'coaching feedback' : 'feedback'}`, scrub(combinedFeedback)],
+        ...rows.flatMap((r, idx) => {
+          const { heading } = shiftHeading(r, idx);
+          return [
+            [`${heading} stored summary`, scrub(r?.summary_markdown)],
+            [`${heading} stored ${isClassroom ? 'coaching feedback' : 'feedback'}`, scrub(isClassroom ? r?.coaching_feedback : r?.feedback)],
+          ];
+        }),
+      ]
+    : isClassroom
     ? [
         ['AI evaluation summary', scrub(row?.summary_markdown || item.summary)],
         ['AI coaching feedback', scrub(row?.coaching_feedback || item.coachingFeedback)],
@@ -165,7 +224,9 @@ function buildPrompt({ listKey, item, row, qa, transcript, transcriptTruncated }
     .join('\n\n');
 
   const rules = [
-    'Answer ONLY from the stored transcript and evaluation feedback for this one session below. Do not use outside knowledge.',
+    multi
+      ? `Answer ONLY from the stored transcripts and evaluation feedback for the ${rows.length} sessions below (one facilitator, one day). Do not use outside knowledge.`
+      : 'Answer ONLY from the stored transcript and evaluation feedback for this one session below. Do not use outside knowledge.',
     'Whenever the transcript contains evidence, cite exact verbatim quotes (6–35 words each) copied character-for-character from the transcript, prefixed with their [MM:SS] timestamp, e.g. [12:04] Facilitator: "…". Never paraphrase inside quotation marks and never invent timestamps.',
     transcript
       ? 'If the transcript does not contain the answer, say so clearly (e.g. "The transcript does not show …") rather than guessing.'
@@ -173,13 +234,18 @@ function buildPrompt({ listKey, item, row, qa, transcript, transcriptTruncated }
     isClassroom
       ? 'ZERO numeric scores: never mention points, ratings, "/5", "/10", "/100", percentages, rubric numbers, or any numeric score — describe performance qualitatively only.'
       : '',
+    multi
+      ? 'Multiple shifts are present: tag every cited timestamp with its shift right after the timestamp, e.g. [12:04] (AM) Facilitator: "…" or [31:13] (PM) Facilitator: "…". Only cite a timestamp from the transcript block it appears in.'
+      : '',
     'Zero example leakage: never pull examples, scripts, or wording from manuals, playbooks, curricula, or reference documents — only what was actually said in this session.',
     'Tone: concise and direct, written for a supervisor. 2–6 sentences or a few short bullets. No preamble.',
   ].filter(Boolean);
 
-  return `You are the Turn90 SYNAPSE training assistant answering a supervisor's clarifying question about one recorded ${
-    isClassroom ? 'class facilitation' : 'case management'
-  } session and its AI coaching feedback.
+  return `You are the Turn90 SYNAPSE training assistant answering a supervisor's clarifying question about ${
+    multi
+      ? `one full day of recorded ${isClassroom ? 'class facilitation' : 'case management'} (${rows.length} sessions, combined into one card)`
+      : `one recorded ${isClassroom ? 'class facilitation' : 'case management'} session`
+  } and its AI coaching feedback.
 
 RULES:
 ${rules.map((r, i) => `${i + 1}. ${r}`).join('\n')}
@@ -191,7 +257,7 @@ ${meta.filter(Boolean).join('\n')}
 ## Stored evaluation feedback
 ${feedbackText || '(none recorded)'}
 ${prior ? `\n## Earlier Q&A on this session (for follow-up context)\n${prior}\n` : ''}
-## Full session transcript${transcriptTruncated ? ' (clipped — later portion of the session omitted; say so if the answer may be in the omitted part)' : ''}
+## Full session transcript${multi ? 's (labeled per shift)' : ''}${transcriptTruncated ? ' (clipped — later portion of the session omitted; say so if the answer may be in the omitted part)' : ''}
 ${transcript || '(transcript unavailable)'}
 
 ## Supervisor question
@@ -201,16 +267,31 @@ Answer:`;
 }
 
 async function answerQuestion({ listKey, item, qa }) {
-  let row = null;
-  try {
-    row = fetchEvaluationRow(listKey, item.evalId);
-  } catch (e) {
-    console.error('[HITL Q&A] SQLite read failed:', String(e.message || e).split('\n')[0]);
+  // Full-day classroom cards carry every underlying AM/PM row id in evalIds.
+  const evalIds = Array.isArray(item.evalIds) && item.evalIds.length ? item.evalIds : [item.evalId];
+  const rows = [];
+  for (const id of evalIds) {
+    const n = Number(id);
+    if (!Number.isSafeInteger(n) || n <= 0) continue;
+    try {
+      const r = fetchEvaluationRow(listKey, n);
+      if (r) rows.push(r);
+    } catch (e) {
+      console.error(`[HITL Q&A] SQLite read failed for #${n}:`, String(e.message || e).split('\n')[0]);
+    }
   }
-  const { text: transcript, truncated } = clipTranscript(row?.transcript_text);
+  // Morning before afternoon, then id.
+  const shiftRank = { AM: 0, PM: 1 };
+  rows.sort(
+    (a, b) =>
+      (shiftRank[detectShiftLabel(a.session_title)] ?? 2) - (shiftRank[detectShiftLabel(b.session_title)] ?? 2) ||
+      Number(a.id) - Number(b.id)
+  );
+  const row = rows[0] || null;
+  const { text: transcript, truncated } = rows.length > 1 ? buildMultiTranscript(rows) : clipTranscript(row?.transcript_text);
   const transcriptFound = Boolean(transcript);
 
-  const prompt = buildPrompt({ listKey, item, row, qa, transcript, transcriptTruncated: truncated });
+  const prompt = buildPrompt({ listKey, item, row, rows, qa, transcript, transcriptTruncated: truncated });
   const res = await callGeminiWithRetry({ model: 'gemini-3.8-flash', contents: prompt, config: { temperature: 0.2 } }, 2);
   let answer = String(res?.text || '').trim();
   if (!answer) throw new Error('Gemini returned an empty response or credits are exhausted.');
@@ -350,5 +431,5 @@ async function scanOnce() {
 module.exports = {
   processPendingHitlQuestions,
   drainPendingHitlQuestions,
-  _internals: { fetchEvaluationRow, buildPrompt, clipTranscript, LISTS },
+  _internals: { fetchEvaluationRow, buildPrompt, clipTranscript, buildMultiTranscript, LISTS },
 };

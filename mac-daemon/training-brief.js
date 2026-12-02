@@ -516,19 +516,194 @@ async function fetchPreviouslyBriefedEvalIds(supabaseClient, currentJobId) {
         }
         for (const row of data || []) {
             const payload = row.output_payload || {};
-            for (const item of Array.isArray(payload.classroomHitlItems) ? payload.classroomHitlItems : []) {
-                const id = Number(item?.evalId);
-                if (Number.isInteger(id)) classroomEvalIds.add(id);
-            }
-            for (const item of Array.isArray(payload.cmHitlItems) ? payload.cmHitlItems : []) {
-                const id = Number(item?.evalId);
-                if (Number.isInteger(id)) cmEvalIds.add(id);
-            }
+            // Full-day combined classroom cards carry every underlying AM/PM row id in evalIds.
+            const collect = (items, target) => {
+                for (const item of Array.isArray(items) ? items : []) {
+                    const id = Number(item?.evalId);
+                    if (Number.isInteger(id)) target.add(id);
+                    for (const extra of Array.isArray(item?.evalIds) ? item.evalIds : []) {
+                        const n = Number(extra);
+                        if (Number.isInteger(n)) target.add(n);
+                    }
+                }
+            };
+            collect(payload.classroomHitlItems, classroomEvalIds);
+            collect(payload.cmHitlItems, cmEvalIds);
         }
     } catch (e) {
         console.error('[Training Brief] fetchPreviouslyBriefedEvalIds failed:', e.message);
     }
     return { classroomEvalIds, cmEvalIds };
+}
+
+// ---------------------------------------------------------------------------
+// Full-day classroom cards: one HITL item per facilitator per center per day
+// ---------------------------------------------------------------------------
+
+/** 'AM' / 'PM' / '' from a session title like "Columbia Morning (AM) - 2026-11-30 - Module 5: Low Frustration". */
+function detectShiftLabel(sessionTitle) {
+    const title = String(sessionTitle || '');
+    if (/\bmorning\b|\(am\)/i.test(title)) return 'AM';
+    if (/\bafternoon\b|\(pm\)/i.test(title)) return 'PM';
+    return '';
+}
+
+/** "Module 5: Low Frustration" from "Center Morning (AM) - 2026-11-30 - Module 5: Low Frustration"; '' if absent. */
+function extractModuleLabel(sessionTitle) {
+    const m = String(sessionTitle || '').match(/\bModule\s+\d+\b.*$/i);
+    return m ? m[0].trim() : '';
+}
+
+const TIMESTAMP_RE = /\[(\d{1,2}:\d{2}(?::\d{2})?)\](?!\s*\((?:AM|PM)\))/g;
+
+/** Tag every untagged [MM:SS] with its shift label, e.g. "[08:21]" -> "[08:21] (AM)". */
+function tagTimestamps(text, label) {
+    if (!label) return String(text || '');
+    return String(text || '').replace(TIMESTAMP_RE, `[$1] (${label})`);
+}
+
+/** Every [MM:SS] (optionally followed by a shift tag) in the model output must exist in that shift's source text. */
+function timestampsGrounded(text, sessions) {
+    const re = /\[(\d{1,2}:\d{2}(?::\d{2})?)\](?:\s*\(([^)]+)\))?/g;
+    let m;
+    while ((m = re.exec(String(text || '')))) {
+        const ts = `[${m[1]}]`;
+        const tag = (m[2] || '').trim();
+        const pool = sessions.filter((sess) => !tag || sess.label === tag);
+        const searchIn = pool.length ? pool : sessions;
+        if (!searchIn.some((sess) => `${sess.summary}\n${sess.coachingFeedback}`.includes(ts))) return false;
+    }
+    return true;
+}
+
+function deterministicFullDayFeedback(sessions) {
+    const heading = (sess) =>
+        sess.shift === 'AM' ? '**Morning (AM):**' : sess.shift === 'PM' ? '**Afternoon (PM):**' : `**${sess.sessionTitle || sess.label}:**`;
+    const summary = sessions
+        .filter((sess) => sess.summary.trim())
+        .map((sess) => `${heading(sess)} ${tagTimestamps(sess.summary.trim(), sess.label)}`)
+        .join('\n\n');
+    const coachingFeedback = sessions
+        .filter((sess) => sess.coachingFeedback.trim())
+        .map((sess) => `${heading(sess)}\n\n${tagTimestamps(sess.coachingFeedback.trim(), sess.label)}`)
+        .join('\n\n');
+    return {
+        summary: scrubClassroomScores(stripScores(summary)),
+        coachingFeedback: scrubClassroomScores(stripScores(coachingFeedback)),
+    };
+}
+
+const FULL_DAY_RESPONSE_SCHEMA = {
+    type: Type.OBJECT,
+    properties: {
+        summary: { type: Type.STRING },
+        coachingFeedback: { type: Type.STRING },
+    },
+    required: ['summary', 'coachingFeedback'],
+};
+
+async function synthesizeFullDayFeedback(sorted) {
+    const sessions = sorted.map((r, idx) => {
+        const shift = detectShiftLabel(r.sessionTitle);
+        return {
+            shift,
+            label: shift || `Session ${idx + 1}`,
+            sessionTitle: String(r.sessionTitle || ''),
+            summary: stripScores(r.summary || ''),
+            coachingFeedback: stripScores(r.coachingFeedback || ''),
+        };
+    });
+    const labels = Array.from(new Set(sessions.map((sess) => sess.label)));
+    const exampleTag = labels.includes('AM') ? '[08:21] (AM) "..."' : `[08:21] (${labels[0]}) "..."`;
+    const prompt = `You are the Turn90 & SYNAPSE training lead. Combine all classes taught by this facilitator on this date into ONE unified full-day coaching feedback.
+
+${groundingRules()}
+- Zero example leakage: never cite examples, names or dialogue from manuals, skills or reference documents — only from the session feedback below.
+- Classroom facilitation is qualitative only: zero numeric scores, ratings, percentages or rankings.
+
+OUTPUT:
+- "summary": 2-4 plain-English sentences covering the full day across shifts (module(s), participation and talk-time patterns, and any differences between ${labels.join(' and ')}).
+- "coachingFeedback": clean Markdown with exactly these two bold headings:
+  **What Went Well (Full Day):**
+  **How to Improve — Do's & Don'ts (Full Day):**
+  Merge overlapping themes across shifts into concise bullets. Include 1-2 "Try Asking This Next Time:" prompts.
+- Every [MM:SS] quote MUST be copied verbatim from the source sessions below and tagged with its shift label in parentheses right after the timestamp, e.g. ${exampleTag}. Never invent or alter a timestamp or quote. If unsure, leave the quote out.
+
+SOURCE SESSIONS (${sessions.length}):
+${sessions
+    .map(
+        (sess) => `=== ${sess.label} — ${sess.sessionTitle} ===
+Summary:
+${sess.summary || '(none)'}
+
+Coaching feedback:
+${sess.coachingFeedback || '(none)'}`
+    )
+    .join('\n\n')}`;
+
+    try {
+        const response = await callGeminiWithRetry({
+            model: 'gemini-3.8-flash',
+            contents: prompt,
+            config: {
+                temperature: 0.2,
+                responseMimeType: 'application/json',
+                responseSchema: FULL_DAY_RESPONSE_SCHEMA,
+            },
+        });
+        const parsed = tryParseObject(response.text || '') || {};
+        const summary = scrubClassroomScores(stripScores(String(parsed.summary || ''))).trim();
+        const coachingFeedback = scrubClassroomScores(stripScores(String(parsed.coachingFeedback || ''))).trim();
+        if (summary && coachingFeedback && timestampsGrounded(`${summary}\n${coachingFeedback}`, sessions)) {
+            return { summary, coachingFeedback };
+        }
+        console.warn('[Training Brief] Full-day synthesis empty or cited an ungrounded timestamp — using deterministic merge.');
+    } catch (e) {
+        console.error('[Training Brief] Full-day synthesis failed — using deterministic merge:', e.message);
+    }
+    return deterministicFullDayFeedback(sessions);
+}
+
+/**
+ * Collapse classroom rows into one card per facilitator + center + session date (e.g. AM + PM → "Full Day (AM & PM)").
+ * Preserves newest-first group order. Single-session groups pass through with evalIds: [evalId].
+ */
+async function combineClassroomRowsByFacilitatorDay(rows) {
+    const groups = new Map();
+    for (const r of rows || []) {
+        if (!r) continue;
+        const key = `${String(r.facilitator || '').trim().toLowerCase()}|${(
+            canonicalCenter(r.location) || String(r.location || '').trim()
+        ).toLowerCase()}|${r.sessionDate || 'unknown'}`;
+        if (!groups.has(key)) groups.set(key, []);
+        groups.get(key).push(r);
+    }
+
+    const shiftRank = { AM: 0, PM: 1 };
+    const combined = [];
+    for (const group of groups.values()) {
+        if (group.length === 1) {
+            const row = group[0];
+            combined.push({ ...row, evalIds: row.evalId != null ? [row.evalId] : [], sessionCount: 1 });
+            continue;
+        }
+        const sorted = [...group].sort((a, b) => {
+            const ra = shiftRank[detectShiftLabel(a.sessionTitle)] ?? 2;
+            const rb = shiftRank[detectShiftLabel(b.sessionTitle)] ?? 2;
+            if (ra !== rb) return ra - rb;
+            return (a.evalId ?? Number.MAX_SAFE_INTEGER) - (b.evalId ?? Number.MAX_SAFE_INTEGER);
+        });
+        const evalIds = sorted.map((r) => r.evalId).filter((id) => Number.isInteger(id));
+        const evalId = evalIds[0] ?? sorted[0].evalId;
+        const centerLabel = canonicalCenter(sorted[0].location) || sorted[0].location || 'Center';
+        const shifts = sorted.map((r) => detectShiftLabel(r.sessionTitle)).filter(Boolean);
+        const shiftPart = shifts.length >= 2 ? 'Full Day (AM & PM)' : shifts[0] || `${sorted.length} Sessions`;
+        const modules = Array.from(new Set(sorted.map((r) => extractModuleLabel(r.sessionTitle)).filter(Boolean)));
+        const sessionTitle = [`${centerLabel} ${shiftPart}`, sorted[0].sessionDate, modules.join(' / ')].filter(Boolean).join(' - ');
+        const { summary, coachingFeedback } = await synthesizeFullDayFeedback(sorted);
+        combined.push({ ...sorted[0], evalId, evalIds, sessionCount: sorted.length, sessionTitle, summary, coachingFeedback });
+    }
+    return combined;
 }
 
 /**
@@ -577,11 +752,17 @@ async function generateDailyTrainingBrief({
         if (scope !== 'case_management') classroom.windowLabel = `${classroom.windowLabel} — new since last brief`;
         if (scope !== 'classroom_center') caseMgmt.windowLabel = `${caseMgmt.windowLabel} — new since last brief`;
     }
+    // One card per facilitator per center per day (AM + PM classes merged into a single full-day evaluation).
+    const rawClassroomCount = classroom.rows.length;
+    if (scope !== 'case_management' && classroom.rows.length > 0) {
+        classroom.rows = await combineClassroomRowsByFacilitatorDay(classroom.rows);
+    }
     const dropbox = scope === 'combined' ? fetchDropboxClassroomFeedback(4) : [];
     const caseCache = scope === 'classroom_center' ? [] : fetchCaseFeedbackCache(15);
 
     const sourceCounts = {
         classroomEvaluations: classroom.rows.length,
+        classroomRawSessions: rawClassroomCount,
         caseManagementEvaluations: caseMgmt.rows.length,
         dropboxFeedbackDocs: dropbox.length,
         caseFeedbackCacheEntries: caseCache.length,
@@ -713,6 +894,8 @@ function buildHitlItems(classroomRows, cmRows, limit = HITL_ITEM_LIMIT) {
             location: r.location || '',
             sessionTitle: r.sessionTitle || '',
             facilitator: r.facilitator || '',
+            evalIds: Array.isArray(r.evalIds) && r.evalIds.length ? r.evalIds : [r.evalId],
+            ...(r.sessionCount && r.sessionCount > 1 ? { sessionCount: r.sessionCount } : {}),
             summary: scrubClassroomScores(r.summary || ''),
             coachingFeedback: scrubClassroomScores(r.coachingFeedback || ''),
             decision: null,
@@ -741,6 +924,7 @@ function buildHitlItems(classroomRows, cmRows, limit = HITL_ITEM_LIMIT) {
 module.exports = {
     generateDailyTrainingBrief,
     fetchPreviouslyBriefedEvalIds,
+    combineClassroomRowsByFacilitatorDay,
     extractTrainingBriefPayload,
     stripOuterMarkdownFence,
     stripScores,
@@ -758,6 +942,9 @@ module.exports = {
         extractTrainingBriefPayload,
         buildHitlItems,
         fetchPreviouslyBriefedEvalIds,
+        combineClassroomRowsByFacilitatorDay,
+        detectShiftLabel,
+        extractModuleLabel,
         isPrisonProgramLocation,
         groundingRules,
     },

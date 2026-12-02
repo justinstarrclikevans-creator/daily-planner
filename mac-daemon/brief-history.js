@@ -100,6 +100,7 @@ function hitlUnitsFromPayload(payload) {
         units.push({
             kind: 'classroom',
             evalId: i.evalId != null ? String(i.evalId) : '',
+            evalIds: Array.isArray(i.evalIds) && i.evalIds.length ? i.evalIds.map(String) : (i.evalId != null ? [String(i.evalId)] : []),
             person: String(i.facilitator || '').trim(),
             center: canonicalCenterName(i.location),
             sessionDate: String(i.sessionDate || '').slice(0, 10),
@@ -112,6 +113,7 @@ function hitlUnitsFromPayload(payload) {
         units.push({
             kind: 'case_management',
             evalId: i.evalId != null ? String(i.evalId) : '',
+            evalIds: Array.isArray(i.evalIds) && i.evalIds.length ? i.evalIds.map(String) : (i.evalId != null ? [String(i.evalId)] : []),
             person: String(i.caseManager || '').trim(),
             center: canonicalCenterName(i.location),
             sessionDate: String(i.sessionDate || '').slice(0, 10),
@@ -155,6 +157,7 @@ function extractCandidateIssues({ jobType, currentMarkdown, currentPayload }) {
                     center: unit.center,
                     sessionDate: unit.sessionDate,
                     evalId: unit.evalId,
+                    evalIds: unit.evalIds,
                     kind: unit.kind,
                     fromHitl: true,
                 });
@@ -251,6 +254,7 @@ function unitEligibleForCandidate(candidate, unit) {
     const who = normPerson(candidate.person);
     if (!who || normPerson(unit.person) !== who) return false;
     if (candidate.evalId && unit.evalId && String(candidate.evalId) === String(unit.evalId)) return false;
+    if (Array.isArray(candidate.evalIds) && Array.isArray(unit.evalIds) && candidate.evalIds.some((id) => unit.evalIds.includes(id))) return false;
     if (candidate.sessionDate && unit.sessionDate && candidate.sessionDate === unit.sessionDate) return false;
     return true;
 }

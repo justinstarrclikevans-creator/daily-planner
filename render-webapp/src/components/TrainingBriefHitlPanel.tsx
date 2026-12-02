@@ -203,7 +203,11 @@ function HitlQaSection({
     <div>
       {expanded && (
         <div id={`${baseId}-qa`} className="space-y-2 rounded-lg border border-indigo-500/25 bg-indigo-950/20 p-2">
-          <p className="text-[10px] text-indigo-200/80">Reads full [MM:SS] session transcript • Sends nothing externally</p>
+          <p className="text-[10px] text-indigo-200/80">
+            {(item.evalIds?.length ?? 0) > 1
+              ? 'Reads full [MM:SS] AM & PM transcripts • Sends nothing externally'
+              : 'Reads full [MM:SS] session transcript • Sends nothing externally'}
+          </p>
           {thread.length > 0 && (
             <ul className="space-y-1.5">
               {thread.map((qa) => (
@@ -304,6 +308,11 @@ function HitlItemCard({
         {!isClassroom && item.sessionType && (
           <span className="px-1.5 py-0.5 rounded bg-sky-500/15 text-sky-300 text-[10px] font-semibold">
             {item.sessionType}
+          </span>
+        )}
+        {isClassroom && ((item.evalIds?.length ?? 0) > 1 || (item.sessionCount ?? 0) > 1) && (
+          <span className="px-1.5 py-0.5 rounded bg-indigo-500/15 text-indigo-300 text-[10px] font-semibold">
+            Full Day ({item.evalIds?.length || item.sessionCount} classes)
           </span>
         )}
       </div>

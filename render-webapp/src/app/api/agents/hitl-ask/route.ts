@@ -65,6 +65,7 @@ function buildFallbackPrompt(
   reason: 'daemon_offline' | 'quick_summary'
 ): string {
   const isClassroom = listKey === 'classroomHitlItems';
+  const fullDay = (item.evalIds?.length ?? 0) > 1;
   const scrub = (t?: string) => (isClassroom ? stripScores(t) : String(t || '').trim());
   const blocks: [string, string][] = isClassroom
     ? [
@@ -98,6 +99,9 @@ function buildFallbackPrompt(
     isClassroom
       ? 'ZERO numeric scores: never mention points, ratings, "/5", "/10", "/100", percentages, rubric numbers, or any numeric score — describe performance qualitatively only.'
       : '',
+    fullDay
+      ? 'This is a full-day combined evaluation: preserve the (AM) / (PM) label that follows any quoted [MM:SS] timestamp, e.g. [08:21] (AM) "…".'
+      : '',
     'Zero example leakage: never pull examples, scripts, or wording from manuals, playbooks, curricula, or reference documents.',
     'Tone: concise and direct, written for a supervisor. 2–6 sentences or a few short bullets. No preamble.',
   ].filter(Boolean);
@@ -114,7 +118,9 @@ ${rules.map((r, i) => `${i + 1}. ${r}`).join('\n')}
 ${person}
 Location: ${item.location || 'Unknown'}
 Session title: ${item.sessionTitle || 'Unknown'}
-Date: ${item.sessionDate || 'Unknown'}${!isClassroom && item.sessionType ? `\nSession type: ${item.sessionType}` : ''}
+Date: ${item.sessionDate || 'Unknown'}${
+    fullDay ? `\nFull-day combined evaluation (${item.evalIds!.length} classes — AM & PM)` : ''
+  }${!isClassroom && item.sessionType ? `\nSession type: ${item.sessionType}` : ''}
 
 ## Stored evaluation feedback
 ${feedback || '(none recorded)'}

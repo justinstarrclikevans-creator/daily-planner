@@ -96,21 +96,37 @@
     {
       "tag": "matt",
       "label": "Matt",
-      "keywords": ["matt", "matthew"]
+      "fullName": "Matt Carlisle",
+      "slackUserId": "U0AL7RCBKCG",
+      "slackChannelId": "D0AKBFR1Y5U",
+      "slackHandle": "matt",
+      "keywords": ["matt", "matthew", "matt carlisle"]
     },
     {
       "tag": "jenn",
       "label": "Jenn",
-      "keywords": ["jenn", "jennifer"]
+      "fullName": "Jenn Jeanquart",
+      "slackUserId": "U095JP2TY85",
+      "slackChannelId": "D095ZPS9VNF",
+      "slackHandle": "jenn",
+      "keywords": ["jenn", "jennifer", "jenn jeanquart", "jennifer jeanquart"]
     },
     {
       "tag": "sean",
       "label": "Sean",
+      "fullName": "Sean McGowan",
+      "slackUserId": "U0C7N978T8F",
+      "slackChannelId": "D0CBZJ3DP2P",
+      "slackHandle": "sean",
       "keywords": ["sean", "sean mcgowan"]
     },
     {
       "tag": "daisy",
       "label": "Daisy",
+      "fullName": "Daisy Boynton",
+      "slackUserId": "U09899UUBAS",
+      "slackChannelId": "D098ERQD2NB",
+      "slackHandle": "intern",
       "keywords": ["daisy", "daisy boynton"]
     },
     {
@@ -121,7 +137,11 @@
     {
       "tag": "amy",
       "label": "Amy",
-      "keywords": ["amy"]
+      "fullName": "Amy Barch",
+      "slackUserId": "U02AGAUDSFL",
+      "slackChannelId": "D02AD9YEJH3",
+      "slackHandle": "abarch",
+      "keywords": ["amy", "amy barch", "abarch"]
     },
     {
       "tag": "tammy",
@@ -146,12 +166,20 @@
     {
       "tag": "kat",
       "label": "Kat",
-      "keywords": ["kat"]
+      "fullName": "Kat Norsworthy",
+      "slackUserId": "U08DCV62X7D",
+      "slackChannelId": "D08DNGPS99R",
+      "slackHandle": "kat",
+      "keywords": ["kat", "kat norsworthy", "kathryn norsworthy"]
     },
     {
       "tag": "tb",
       "label": "TB",
-      "keywords": ["tb"]
+      "fullName": "Terrence Brown",
+      "slackUserId": "U05Q28J97FH",
+      "slackChannelId": "D05QVDLBBK3",
+      "slackHandle": "terrence.brown",
+      "keywords": ["tb", "terrence", "terrence brown", "terrence.brown"]
     },
     {
       "tag": "isiah",
@@ -181,17 +209,119 @@
     {
       "tag": "kevin",
       "label": "Coach Kevin",
-      "keywords": ["kevin", "coach kevin"]
+      "fullName": "Kevin Huey",
+      "slackUserId": "U01MKG2B88H",
+      "slackChannelId": "D02A1JLGHQF",
+      "slackHandle": "khuey",
+      "keywords": ["kevin", "coach kevin", "kevin huey", "khuey"]
     },
     {
       "tag": "terrance",
       "label": "Terrance",
-      "keywords": ["terrance"]
+      "fullName": "Terrance Ferrell",
+      "slackUserId": "U02AUUYQMSM",
+      "slackChannelId": "D02AGGN3T43",
+      "slackHandle": "tferrell",
+      "keywords": ["terrance", "terrance ferrell", "tferrell"]
     },
     {
       "tag": "diyoung",
       "label": "Diyoung",
-      "keywords": ["diyoung"]
+      "fullName": "Diyoung Dantzler",
+      "slackUserId": "U09GUAS9VHA",
+      "slackChannelId": "D09GTG42B1T",
+      "slackHandle": "diyoung",
+      "keywords": ["diyoung", "diyoung dantzler"]
+    },
+    {
+      "tag": "brenda",
+      "label": "Brenda",
+      "fullName": "Brenda",
+      "slackUserId": "U09BZJTMA57",
+      "slackChannelId": "D09LNM3G3C7",
+      "slackHandle": "brenda",
+      "keywords": ["brenda"]
+    },
+    {
+      "tag": "maura",
+      "label": "Maura",
+      "fullName": "Maura Langston",
+      "slackUserId": "U02EJCUT8SX",
+      "slackChannelId": "D02EJR1EP1R",
+      "slackHandle": "mlangston",
+      "keywords": ["maura", "maura langston", "mlangston"]
+    },
+    {
+      "tag": "lex",
+      "label": "Lex",
+      "fullName": "Lex",
+      "slackUserId": "U03P4PK3E4U",
+      "slackChannelId": "D03P4PKA4P6",
+      "slackHandle": "lex",
+      "keywords": ["lex"]
+    },
+    {
+      "tag": "liberty",
+      "label": "Liberty",
+      "fullName": "Liberty",
+      "slackUserId": "U08PDJ1Q8AC",
+      "slackChannelId": "D08NR951XEJ",
+      "slackHandle": "liberty",
+      "keywords": ["liberty"]
+    },
+    {
+      "tag": "heather",
+      "label": "Heather",
+      "fullName": "Heather",
+      "slackUserId": "U07TEGL3TK4",
+      "slackChannelId": "D07U6628SP2",
+      "slackHandle": "heather",
+      "keywords": ["heather"]
+    },
+    {
+      "tag": "stephanie",
+      "label": "Stephanie",
+      "fullName": "Stephanie",
+      "slackUserId": "U06V8JQAS1L",
+      "slackChannelId": "D06V0PBM6JK",
+      "slackHandle": "stephanie",
+      "keywords": ["stephanie"]
+    },
+    {
+      "tag": "rachael",
+      "label": "Rachael",
+      "fullName": "Rachael",
+      "slackUserId": "U096WHETBS5",
+      "slackChannelId": "D097P4Z788J",
+      "slackHandle": "rachael",
+      "keywords": ["rachael"]
+    },
+    {
+      "tag": "trent",
+      "label": "Trent",
+      "fullName": "Trent",
+      "slackUserId": "U0BDSNZNRUG",
+      "slackChannelId": "D0C11UL44U9",
+      "slackHandle": "trent",
+      "keywords": ["trent"]
+    },
+    {
+      "tag": "malik",
+      "label": "Malik",
+      "fullName": "Malik",
+      "slackUserId": "U0409AX6UJH",
+      "slackChannelId": "D040EPCJRM2",
+      "slackHandle": "malik",
+      "keywords": ["malik"]
+    },
+    {
+      "tag": "matthew-brannon",
+      "label": "Matthew Brannon",
+      "fullName": "Matthew Brannon",
+      "slackUserId": "U0B919QHS21",
+      "slackChannelId": null,
+      "slackHandle": "matthew.brannon710",
+      "keywords": ["matthew brannon", "matthew.brannon710"]
     }
   ],
   "projects": [

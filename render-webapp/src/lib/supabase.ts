@@ -385,6 +385,10 @@ export type TrainingBriefHitlListKey = 'classroomHitlItems' | 'cmHitlItems';
 /** Human-in-the-Loop review item for training_brief jobs (classroomHitlItems / cmHitlItems). */
 export type TrainingBriefHitlItem = {
   evalId: number;
+  /** Full-day classroom cards: every underlying Turn90 eval row id (AM + PM). Single-session items carry [evalId]. */
+  evalIds?: number[];
+  /** Number of classes merged into this card (only present when > 1). */
+  sessionCount?: number;
   type: 'classroom' | 'case_management';
   sessionDate: string;
   location: string;
