@@ -112,6 +112,58 @@ async function hasJobToday(jobType, matchPayload = null) {
     });
 }
 
+const SUPERSEDABLE_BRIEF_JOB_TYPES = new Set(['training_brief', 'l10_brief']);
+
+/**
+ * Auto-archive older unreviewed brief drafts (needs_approval) of the same jobType (and same l10Type for
+ * l10_brief) created on prior dates, so only today's brief sits in Needs You.
+ */
+async function supersedePriorUnreviewedBriefs(jobType, outputPayload = {}) {
+    if (!supabase || !SUPERSEDABLE_BRIEF_JOB_TYPES.has(jobType)) return 0;
+    const today = todayEastern();
+    try {
+        const { data, error } = await supabase
+            .from('agent_jobs')
+            .select('id, created_at, output_payload, execution_result')
+            .eq('job_type', jobType)
+            .eq('status', 'needs_approval')
+            .order('created_at', { ascending: false })
+            .limit(200);
+        if (error) {
+            console.error(`[Scheduler] Could not load prior ${jobType} drafts to supersede:`, error.message);
+            return 0;
+        }
+        const stale = (data || []).filter(row => {
+            const payload = row.output_payload || {};
+            if (jobType === 'l10_brief' && (payload.l10Type || null) !== (outputPayload.l10Type || null)) return false;
+            const briefDate = typeof payload.briefDate === 'string' ? payload.briefDate : '';
+            const createdDay = row.created_at ? todayEastern(new Date(row.created_at)) : '';
+            return (briefDate && briefDate < today) || (createdDay && createdDay < today);
+        });
+        if (stale.length === 0) return 0;
+        const nowIso = new Date().toISOString();
+        let archived = 0;
+        for (const row of stale) {
+            const { error: updErr } = await supabase
+                .from('agent_jobs')
+                .update({
+                    status: 'rejected',
+                    execution_result: { ...(row.execution_result || {}), autoArchivedSuperseded: true, supersededOn: today },
+                    updated_at: nowIso
+                })
+                .eq('id', row.id)
+                .eq('status', 'needs_approval');
+            if (updErr) console.error(`[Scheduler] Failed superseding ${jobType} ${row.id}:`, updErr.message);
+            else archived += 1;
+        }
+        if (archived) console.log(`[Scheduler] Auto-archived ${archived} superseded ${jobType} draft(s) from prior dates.`);
+        return archived;
+    } catch (e) {
+        console.error(`[Scheduler] Error superseding prior ${jobType} drafts:`, e.message);
+        return 0;
+    }
+}
+
 async function queueScheduledJob({ jobType, title, prompt, outputPayload = {}, dedupeKey = null }) {
     if (!supabase) return null;
     try {
@@ -119,6 +171,7 @@ async function queueScheduledJob({ jobType, title, prompt, outputPayload = {}, d
             console.log(`[Scheduler] ${jobType} already created today; skipping.`);
             return null;
         }
+        await supersedePriorUnreviewedBriefs(jobType, outputPayload);
         const nowIso = new Date().toISOString();
         const row = {
             id: crypto.randomUUID(),
@@ -148,33 +201,16 @@ async function queueScheduledJob({ jobType, title, prompt, outputPayload = {}, d
     }
 }
 
-const CLASSROOM_BRIEF_CENTERS = ['Charleston', 'Columbia', 'Spartanburg'];
-
-/** Daily HITL briefs: one classroom brief per center + one case management brief (all needs_approval drafts). */
+/** Daily HITL brief: ONE consolidated Classroom (Charleston, Columbia, Spartanburg) + CM brief of newly recorded sessions. */
 async function queueDailyTrainingBrief() {
     const today = todayEastern();
-    const queued = [];
-    for (const center of CLASSROOM_BRIEF_CENTERS) {
-        queued.push(
-            await queueScheduledJob({
-                jobType: 'training_brief',
-                title: `Classroom HITL Brief — ${center} (${today})`,
-                prompt: `Generate the Daily Classroom HITL Brief for the ${center} center from local Turn90 feedback sources.`,
-                outputPayload: { days: 7, briefScope: 'classroom_center', center },
-                dedupeKey: { briefScope: 'classroom_center', center }
-            })
-        );
-    }
-    queued.push(
-        await queueScheduledJob({
-            jobType: 'training_brief',
-            title: `Case Management HITL Brief — ${today}`,
-            prompt: 'Generate the Daily Case Management HITL Brief from local Turn90 feedback sources.',
-            outputPayload: { days: 7, briefScope: 'case_management' },
-            dedupeKey: { briefScope: 'case_management' }
-        })
-    );
-    return queued.filter(Boolean);
+    return queueScheduledJob({
+        jobType: 'training_brief',
+        title: `Daily Training & CM HITL Brief — ${today}`,
+        prompt: 'Generate the consolidated Daily Classroom (Charleston, Columbia, Spartanburg) & Case Management HITL Brief for newly recorded sessions.',
+        outputPayload: { days: 7, briefScope: 'combined', newOnly: true },
+        dedupeKey: { briefScope: 'combined' }
+    });
 }
 
 function queueL10Brief(l10Type) {

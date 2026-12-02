@@ -11,6 +11,7 @@ const { callGeminiWithRetry } = require('./gemini-helper');
 const { ensureDir, todayEastern, TRAINER_DAILY_BRIEFS_DIR } = require('./vault-notes');
 const { supabase } = require('./supabase');
 const { detectRecurringIssues, prependRecurringIssuesSection } = require('./brief-history');
+const { coachingRulesPromptBlock } = require('./coaching-rules');
 
 const SQLITE_DB_PATH = '/Users/justinevans/Desktop/Turn90/docs/lscmi/audio-interview-app/data/app_database.sqlite';
 const DROPBOX_FEEDBACK_DIR = '/Users/justinevans/Library/CloudStorage/Dropbox/Classroom Feedback';
@@ -77,11 +78,20 @@ function locationMatchesCenter(location, center) {
     });
 }
 
+/** True when an evaluation's location belongs to the Prison Program (never surfaced as a classroom HITL item). */
+function isPrisonProgramLocation(location) {
+    const loc = String(location || '').trim().toLowerCase();
+    if (!loc) return false;
+    return CENTER_ALIASES['Prison Program'].some((alias) =>
+        alias.length <= 4 ? new RegExp(`(^|[^a-z])${alias}([^a-z]|$)`).test(loc) : loc.includes(alias)
+    );
+}
+
 function centerSlug(center) {
     return String(center || '').trim().toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'center';
 }
 
-function fetchClassroomEvaluations(days, { center = null } = {}) {
+function fetchClassroomEvaluations(days, { center = null, limit = 12, allowFallback = true } = {}) {
     // Deliberately exclude every numeric score column — classroom scores are never shown.
     const cols = `id, location, session_title, facilitator_name, class_date, created_at, class_headcount,
         detected_session_type, summary_markdown, coaching_feedback`;
@@ -103,9 +113,9 @@ function fetchClassroomEvaluations(days, { center = null } = {}) {
         rows = sqliteJson(
             `SELECT ${cols} FROM class_facilitation_evaluations
              WHERE ${statusFilter} AND ${windowSql}
-             ORDER BY COALESCE(class_date, created_at) DESC LIMIT 12;`
+             ORDER BY COALESCE(class_date, created_at) DESC LIMIT ${Number(limit)};`
         );
-        if (rows.length === 0) {
+        if (rows.length === 0 && allowFallback) {
             rows = sqliteJson(
                 `SELECT ${cols} FROM class_facilitation_evaluations WHERE ${statusFilter}
                  ORDER BY COALESCE(class_date, created_at) DESC LIMIT 8;`
@@ -129,16 +139,16 @@ function fetchClassroomEvaluations(days, { center = null } = {}) {
     };
 }
 
-function fetchCaseManagementEvaluations(days) {
+function fetchCaseManagementEvaluations(days, { limit = 10, allowFallback = true } = {}) {
     const cols = `id, location, session_title, cm_name, session_type, created_at, summary_markdown, feedback,
         next_session_recommendations, referrals_detected, apricot_notes`;
     let rows = sqliteJson(
         `SELECT ${cols} FROM case_management_evaluations
          WHERE date(created_at) >= date('now', '-${Number(days)} days')
-         ORDER BY created_at DESC LIMIT 10;`
+         ORDER BY created_at DESC LIMIT ${Number(limit)};`
     );
     let windowLabel = `last ${days} days`;
-    if (rows.length === 0) {
+    if (rows.length === 0 && allowFallback) {
         rows = sqliteJson(`SELECT ${cols} FROM case_management_evaluations ORDER BY created_at DESC LIMIT 5;`);
         windowLabel = 'most recent 5 evaluations (none in window — actual session dates shown)';
     }
@@ -361,10 +371,15 @@ const TRAINING_RESPONSE_SCHEMA = {
     required: ['briefMarkdown', 'proposedSlackCheckins'],
 };
 
-const GROUNDING_RULES = `GROUNDING RULES (non-negotiable):
+const BASE_GROUNDING_RULES = `GROUNDING RULES (non-negotiable):
 - Use ONLY the source data below. Never invent sessions, people, quotes, or dates. When citing a session, use its actual sessionDate/location/facilitator.
 - NEVER include numeric scores, percentages, ratings or rankings for classroom facilitation. Describe quality qualitatively only.
 - Be specific and practical; reference what actually happened.`;
+
+/** Grounding rules + Justin's saved supervisor coaching rules (re-read on every brief so new rules apply immediately). */
+function groundingRules() {
+    return `${BASE_GROUNDING_RULES}${coachingRulesPromptBlock()}`;
+}
 
 const CHECKIN_INSTRUCTIONS = `Also propose 1-3 OPTIONAL Slack coaching check-ins to specific staff mentioned in the data, written in Justin's supportive, direct voice (first person, short, specific, no exclamation points, no scores).
 
@@ -388,12 +403,12 @@ const CM_SECTIONS = `## Case Management & Briefcase Trends
 ### 9 Waitlist Items (Briefcase)
 (which of the 9 Briefcase/Apricot waitlist items are being missed or done well)`;
 
-function buildTrainingPrompt({ scope, center, dateStr, classroom, caseMgmt, dropbox, caseCache }) {
+function buildTrainingPrompt({ scope, center, dateStr, classroom, caseMgmt, dropbox, caseCache, newOnly = false }) {
     if (scope === 'classroom_center') {
         return `You are the Turn90 & SYNAPSE training lead writing Justin Evans's Daily Classroom HITL Brief for the ${center} center for ${dateStr}.
 Scope this brief STRICTLY to ${center} classroom facilitation. Do not discuss other centers or case management.
 
-${GROUNDING_RULES}
+${groundingRules()}
 
 FORMAT "briefMarkdown" EXACTLY with these sections:
 # Classroom HITL Brief — ${center} (${dateStr})
@@ -414,7 +429,7 @@ ${JSON.stringify(classroom.rows)}
         return `You are the Turn90 & SYNAPSE training lead writing Justin Evans's Daily Case Management HITL Brief for ${dateStr}.
 Scope this brief STRICTLY to case management (Briefcase/Apricot). Do not discuss classroom facilitation.
 
-${GROUNDING_RULES}
+${groundingRules()}
 
 FORMAT "briefMarkdown" EXACTLY with these sections:
 # Case Management HITL Brief — ${dateStr}
@@ -437,20 +452,21 @@ ACTIVE BRIEFCASE PACING REPORT (explicitly flag active First Shift participants 
 ${readBriefcasePacingFlags() || '(not available)'}
 `;
     }
-    return `You are the Turn90 & SYNAPSE training lead writing Justin Evans's Daily Classroom & Case Management Training Brief for ${dateStr}.
-Turn90 runs 5 centers: Charleston, Columbia, Spartanburg, Reentry Navigation, Prison Program.
+    return `You are the Turn90 & SYNAPSE training lead writing Justin Evans's consolidated Daily Training & CM HITL Brief for ${dateStr}.
+Turn90 runs 5 centers: Charleston, Columbia, Spartanburg, Reentry Navigation, Prison Program. Classroom sessions below cover Charleston, Columbia and Spartanburg${newOnly ? ', and include ONLY sessions recorded since the last brief' : ''}.
 
-${GROUNDING_RULES}
+${groundingRules()}
+
+KEEP IT CONCISE: every session already has its own structured HITL review card (full summary + coaching feedback) shown next to this brief.
+Do NOT repeat per-session summaries or long walls of text — synthesize across sessions only.
 
 FORMAT "briefMarkdown" EXACTLY with these sections:
-# Daily Classroom & Case Management Training Brief — ${dateStr}
+# Daily Training & CM HITL Brief — ${dateStr}
 _Sources: (one line listing what data window was used, e.g. "${classroom.windowLabel}" for classroom, "${caseMgmt.windowLabel}" for case management)_
-## Cross-Center Training Focus Today
-(1 focus, 2-3 sentences, tied to evidence)
-${CLASSROOM_SECTIONS}
-${CM_SECTIONS}
-## Suggested Micro-Drills for Turn90 & SYNAPSE Training
-(3-5 numbered 5-10 minute drills)
+## 30-Second Executive Summary
+(3-5 short bullets MAX, one line each: the cross-center patterns, wins, and risks Justin must know — name the facilitator/case manager, center and sessionDate for each)
+## Suggested Micro-Drills
+(2-3 numbered 5-10 minute drills, one line each)
 
 ${CHECKIN_INSTRUCTIONS.replace('specific staff mentioned in the data', 'specific staff mentioned in the data (facilitators or case managers)')}
 
@@ -471,12 +487,62 @@ ${readBriefcasePacingFlags() || '(not available)'}
 `;
 }
 
+const HITL_ITEM_LIMIT = 15;
+const PRIOR_BRIEF_SCAN_LIMIT = 30;
+
+/**
+ * Evaluation ids already surfaced as HITL items in prior training briefs (last 30 needs_approval /
+ * approved / executed rows, excluding the current job). Never throws — on error returns empty sets
+ * (so a Supabase hiccup re-briefs sessions rather than silently dropping new ones).
+ */
+async function fetchPreviouslyBriefedEvalIds(supabaseClient, currentJobId) {
+    const classroomEvalIds = new Set();
+    const cmEvalIds = new Set();
+    if (!supabaseClient) return { classroomEvalIds, cmEvalIds };
+    try {
+        let query = supabaseClient
+            .from('agent_jobs')
+            .select('id, output_payload')
+            .eq('job_type', 'training_brief')
+            .in('status', ['needs_approval', 'approved', 'executed'])
+            .order('created_at', { ascending: false })
+            .limit(PRIOR_BRIEF_SCAN_LIMIT);
+        if (currentJobId) query = query.neq('id', currentJobId);
+        const { data, error } = await query;
+        if (error) {
+            console.error('[Training Brief] Could not load previously briefed eval ids:', error.message);
+            return { classroomEvalIds, cmEvalIds };
+        }
+        for (const row of data || []) {
+            const payload = row.output_payload || {};
+            for (const item of Array.isArray(payload.classroomHitlItems) ? payload.classroomHitlItems : []) {
+                const id = Number(item?.evalId);
+                if (Number.isInteger(id)) classroomEvalIds.add(id);
+            }
+            for (const item of Array.isArray(payload.cmHitlItems) ? payload.cmHitlItems : []) {
+                const id = Number(item?.evalId);
+                if (Number.isInteger(id)) cmEvalIds.add(id);
+            }
+        }
+    } catch (e) {
+        console.error('[Training Brief] fetchPreviouslyBriefedEvalIds failed:', e.message);
+    }
+    return { classroomEvalIds, cmEvalIds };
+}
+
 /**
  * Generate a training brief.
- * briefScope: 'combined' (legacy single brief), 'classroom_center' (one center's classroom evals only),
- * or 'case_management' (CM evals + case feedback cache only).
+ * briefScope: 'combined' (consolidated Charleston/Columbia/Spartanburg classroom + CM HITL brief),
+ * 'classroom_center' (legacy: one center's classroom evals only), or 'case_management' (legacy: CM only).
+ * newOnly (default true): only sessions whose evalId has not appeared in a prior brief's HITL items.
  */
-async function generateDailyTrainingBrief({ days = 7, briefScope = 'combined', center = null, currentJobId = null } = {}) {
+async function generateDailyTrainingBrief({
+    days = 7,
+    briefScope = 'combined',
+    center = null,
+    currentJobId = null,
+    newOnly = true,
+} = {}) {
     const dateStr = todayEastern();
     const scope = ['classroom_center', 'case_management'].includes(briefScope) ? briefScope : 'combined';
     const centerName = scope === 'classroom_center' ? canonicalCenter(center) || String(center || '').trim() : null;
@@ -485,8 +551,31 @@ async function generateDailyTrainingBrief({ days = 7, briefScope = 'combined', c
     }
 
     const emptySet = { windowLabel: 'not in scope', rows: [] };
-    const classroom = scope === 'case_management' ? emptySet : fetchClassroomEvaluations(days, { center: centerName });
-    const caseMgmt = scope === 'classroom_center' ? emptySet : fetchCaseManagementEvaluations(days);
+    const filterNew = newOnly !== false;
+    const classroom =
+        scope === 'case_management'
+            ? emptySet
+            : fetchClassroomEvaluations(days, {
+                  center: centerName,
+                  limit: scope === 'combined' && filterNew ? 60 : 12,
+                  // New-only briefs never fall back to stale out-of-window sessions.
+                  allowFallback: !filterNew,
+              });
+    const caseMgmt =
+        scope === 'classroom_center'
+            ? emptySet
+            : fetchCaseManagementEvaluations(days, { limit: filterNew ? 40 : 10, allowFallback: !filterNew });
+
+    // Prison Program sessions are never classroom HITL items.
+    classroom.rows = classroom.rows.filter((r) => !isPrisonProgramLocation(r.location));
+
+    if (filterNew) {
+        const { classroomEvalIds, cmEvalIds } = await fetchPreviouslyBriefedEvalIds(supabase, currentJobId);
+        classroom.rows = classroom.rows.filter((r) => r.evalId == null || !classroomEvalIds.has(r.evalId)).slice(0, HITL_ITEM_LIMIT);
+        caseMgmt.rows = caseMgmt.rows.filter((r) => r.evalId == null || !cmEvalIds.has(r.evalId)).slice(0, HITL_ITEM_LIMIT);
+        if (scope !== 'case_management') classroom.windowLabel = `${classroom.windowLabel} — new since last brief`;
+        if (scope !== 'classroom_center') caseMgmt.windowLabel = `${caseMgmt.windowLabel} — new since last brief`;
+    }
     const dropbox = scope === 'combined' ? fetchDropboxClassroomFeedback(4) : [];
     const caseCache = scope === 'classroom_center' ? [] : fetchCaseFeedbackCache(15);
 
@@ -496,7 +585,25 @@ async function generateDailyTrainingBrief({ days = 7, briefScope = 'combined', c
         dropboxFeedbackDocs: dropbox.length,
         caseFeedbackCacheEntries: caseCache.length,
     };
-    console.log(`[Training Brief] (${scope}${centerName ? `: ${centerName}` : ''}) Sources:`, JSON.stringify(sourceCounts));
+    console.log(`[Training Brief] (${scope}${centerName ? `: ${centerName}` : ''}${filterNew ? ', new only' : ''}) Sources:`, JSON.stringify(sourceCounts));
+
+    // Quiet day: nothing new recorded since the last brief → archive without an inbox card.
+    if (filterNew && classroom.rows.length === 0 && caseMgmt.rows.length === 0) {
+        console.log('[Training Brief] No new classroom or CM sessions since the last brief.');
+        return {
+            noNewSessions: true,
+            output_markdown: `# Daily Training & CM HITL Brief — ${dateStr}\n\nNo new classroom or case management sessions recorded since the last brief.`,
+            output_payload: {
+                briefDate: dateStr,
+                briefScope: scope,
+                sourceCounts,
+                classroomHitlItems: [],
+                cmHitlItems: [],
+                proposedSlackCheckins: [],
+                recurringIssues: [],
+            },
+        };
+    }
 
     let briefMarkdown = '';
     let proposedSlackCheckins = [];
@@ -509,7 +616,7 @@ async function generateDailyTrainingBrief({ days = 7, briefScope = 'combined', c
     } else if (totalSources === 0) {
         briefMarkdown = `# Daily Classroom & Case Management Training Brief — ${dateStr}\n\n_No local feedback sources were readable today (SQLite DB, Dropbox Classroom Feedback, case feedback cache). Nothing was generated to avoid fabricating content._`;
     } else {
-        const prompt = buildTrainingPrompt({ scope, center: centerName, dateStr, classroom, caseMgmt, dropbox, caseCache });
+        const prompt = buildTrainingPrompt({ scope, center: centerName, dateStr, classroom, caseMgmt, dropbox, caseCache, newOnly: filterNew });
         const response = await callGeminiWithRetry({
             model: 'gemini-3.8-flash',
             contents: prompt,
@@ -536,7 +643,7 @@ async function generateDailyTrainingBrief({ days = 7, briefScope = 'combined', c
 
     briefMarkdown = scrubClassroomScores(briefMarkdown);
 
-    const built = buildHitlItems(classroom.rows, caseMgmt.rows);
+    const built = buildHitlItems(classroom.rows, caseMgmt.rows, HITL_ITEM_LIMIT);
     const classroomHitlItems = scope === 'case_management' ? [] : built.classroomHitlItems;
     const cmHitlItems = scope === 'classroom_center' ? [] : built.cmHitlItems;
 
@@ -545,6 +652,7 @@ async function generateDailyTrainingBrief({ days = 7, briefScope = 'combined', c
         briefScope: scope,
         ...(centerName ? { center: centerName } : {}),
         sourceCounts,
+        newOnly: filterNew,
         classroomWindow: classroom.windowLabel,
         caseManagementWindow: caseMgmt.windowLabel,
         proposedSlackCheckins,
@@ -590,12 +698,12 @@ async function generateDailyTrainingBrief({ days = 7, briefScope = 'combined', c
 }
 
 /**
- * Structured Human-in-the-Loop review items (6 most recent of each). Rows are already ordered newest-first.
- * Classroom items are strictly qualitative — no numeric scores ever.
+ * Structured Human-in-the-Loop review items (15 most recent of each). Rows are already ordered newest-first.
+ * Classroom items are strictly qualitative — no numeric scores ever; Prison Program is never a classroom item.
  */
-function buildHitlItems(classroomRows, cmRows, limit = 6) {
+function buildHitlItems(classroomRows, cmRows, limit = HITL_ITEM_LIMIT) {
     const classroomHitlItems = (classroomRows || [])
-        .filter((r) => r && r.evalId != null)
+        .filter((r) => r && r.evalId != null && !isPrisonProgramLocation(r.location))
         .slice(0, limit)
         .map((r) => ({
             evalId: r.evalId,
@@ -631,6 +739,7 @@ function buildHitlItems(classroomRows, cmRows, limit = 6) {
 
 module.exports = {
     generateDailyTrainingBrief,
+    fetchPreviouslyBriefedEvalIds,
     extractTrainingBriefPayload,
     stripOuterMarkdownFence,
     stripScores,
@@ -647,5 +756,8 @@ module.exports = {
         scrubClassroomScores,
         extractTrainingBriefPayload,
         buildHitlItems,
+        fetchPreviouslyBriefedEvalIds,
+        isPrisonProgramLocation,
+        groundingRules,
     },
 };

@@ -10,6 +10,7 @@ import {
   LeadRecord,
   Project,
   L10HitlItems,
+  ProposedSlackCheckin,
   RerunCoworkerConfig,
   TrainingBriefHitlItem,
   TrainingBriefHitlListKey,
@@ -71,16 +72,24 @@ const ARCHIVED_BRIEF_STATUSES = ['executed', 'rejected'];
 type BriefCategoryId = 'classroom' | 'case_management' | 'program_archive';
 
 const BRIEF_CATEGORIES: { id: BriefCategoryId; label: string }[] = [
-  { id: 'classroom', label: 'Classroom HITL (By Center)' },
+  { id: 'classroom', label: 'Classroom & CM HITL (By Center)' },
   { id: 'case_management', label: 'Case Management HITL' },
   { id: 'program_archive', label: 'Program Briefs Archive' },
 ];
 
-/** Per-center classroom + CM HITL briefs get their own lanes; L10s and combined/legacy briefs go to the archive. */
+/** Classroom (per-center + consolidated) and CM HITL briefs get their own lanes; L10s and legacy briefs go to the archive. */
 function getBriefCategory(job: AgentJob): BriefCategoryId {
   const scope = (job.output_payload?.briefScope || 'combined') as BriefScope;
   if (job.job_type === 'training_brief' && scope === 'classroom_center') return 'classroom';
   if (job.job_type === 'training_brief' && scope === 'case_management') return 'case_management';
+  // Consolidated Daily Training & CM HITL brief (center-tabbed HITL cards) lives with the classroom lane.
+  if (job.job_type === 'training_brief' && scope === 'combined') {
+    const p = job.output_payload || {};
+    const hasHitl =
+      (Array.isArray(p.classroomHitlItems) && p.classroomHitlItems.length > 0) ||
+      (Array.isArray(p.cmHitlItems) && p.cmHitlItems.length > 0);
+    if (hasHitl) return 'classroom';
+  }
   return 'program_archive';
 }
 
@@ -89,7 +98,21 @@ function getRecurringIssues(payload: Record<string, any> | null | undefined): Re
   return Array.isArray(list) ? list.filter((r) => r && typeof r.issue === 'string' && r.issue.trim()) : [];
 }
 
-/** Prominent amber/rose alert for flags that also appeared in prior briefs of the same scope. */
+/** Who label for a recurring issue: explicit person (or legacy entity) — never duplicated with the center. */
+function recurringWho(r: RecurringIssue): string {
+  const person = String(r.person || '').trim();
+  if (person) return person;
+  const entity = String(r.entity || '').trim();
+  const center = String(r.center || '').trim();
+  // Legacy entities look like "Matt Carlisle — Spartanburg"; strip the center so it is not shown twice.
+  if (!center) return entity;
+  const parts = entity.split(/\s+[—-]\s+/);
+  return parts.length > 1 && parts[parts.length - 1].toLowerCase() === center.toLowerCase()
+    ? parts.slice(0, -1).join(' — ')
+    : entity;
+}
+
+/** Prominent amber/rose alert for flags that also appeared in prior briefs — always with Who + When. */
 function RecurringIssuesBanner({ issues }: { issues: RecurringIssue[] }) {
   if (!issues.length) return null;
   const maxCount = Math.max(...issues.map((r) => Number(r.occurrences) || 0));
@@ -108,27 +131,151 @@ function RecurringIssuesBanner({ issues }: { issues: RecurringIssue[] }) {
           Recurring Issues ({issues.length})
         </h4>
       </div>
-      <ul className="space-y-1.5">
-        {issues.map((r, i) => (
-          <li key={`${r.issue}-${i}`} className="text-xs text-slate-200 leading-snug">
-            <div className="flex items-start gap-2 flex-wrap">
-              <span
-                className={`shrink-0 px-1.5 py-0.5 rounded-md text-[10px] font-bold ${
-                  (Number(r.occurrences) || 0) >= 3 ? 'bg-rose-500/25 text-rose-200' : 'bg-amber-500/25 text-amber-200'
-                }`}
-              >
-                {r.occurrences}× · since {r.firstSeenDate || 'earlier'}
-              </span>
-              <span className="min-w-0 break-words">
+      <ul className="space-y-2">
+        {issues.map((r, i) => {
+          const who = recurringWho(r);
+          const center = String(r.center || '').trim();
+          const dates =
+            Array.isArray(r.sessionDates) && r.sessionDates.length
+              ? r.sessionDates
+              : [r.firstSeenDate, r.lastSeenDate].filter((d, idx, arr) => d && arr.indexOf(d) === idx);
+          const hot = (Number(r.occurrences) || 0) >= 3;
+          return (
+            <li key={`${r.issue}-${i}`} className="text-xs text-slate-200 leading-snug space-y-1">
+              <div className="flex items-center gap-1.5 flex-wrap">
+                <span className="shrink-0 px-2 py-0.5 rounded-md text-[11px] font-bold bg-white text-slate-950">
+                  [{[who || 'Unattributed', center].filter(Boolean).join(' • ')}]
+                </span>
+                {dates.length > 0 && (
+                  <span className="shrink-0 px-2 py-0.5 rounded-md text-[11px] font-bold bg-slate-950 text-white border border-white/30">
+                    Dates: {dates.join(', ')}
+                  </span>
+                )}
+                <span
+                  className={`shrink-0 px-1.5 py-0.5 rounded-md text-[10px] font-bold ${
+                    hot ? 'bg-rose-500/25 text-rose-200' : 'bg-amber-500/25 text-amber-200'
+                  }`}
+                >
+                  {r.occurrences}×
+                </span>
+              </div>
+              <p className="break-words truncate sm:whitespace-normal" title={r.issue}>
                 {r.issue}
-                {r.entity ? <span className="text-slate-400"> — {r.entity}</span> : null}
-              </span>
-            </div>
-            {r.evidence && <p className="mt-0.5 pl-1 text-[11px] text-slate-500 italic break-words">Prior: {r.evidence}</p>}
-          </li>
-        ))}
+              </p>
+              {r.evidence && <p className="pl-1 text-[11px] text-slate-500 italic break-words">Prior: {r.evidence}</p>}
+            </li>
+          );
+        })}
       </ul>
     </section>
+  );
+}
+
+type ApprovalEffectTone = 'send' | 'stage' | 'internal';
+type ApprovalEffect = { banner: string; tone: ApprovalEffectTone; buttonLabel?: string };
+
+function firstNameOf(name: string): string {
+  const n = String(name || '').trim();
+  if (!n) return '';
+  if (n.includes('@')) return n.split('@')[0];
+  return n.split(/\s+/)[0];
+}
+
+/**
+ * Plain-language "What Approving Will Do" for every Needs You card — so Justin knows 100% whether
+ * an email or Slack is sent. Returns null for job types without an explicit callout.
+ */
+function getApprovalEffect(
+  job: AgentJob,
+  payload: Record<string, unknown>,
+  opts: {
+    emailDraft: { to: string };
+    slackDraft: { recipientName: string };
+    l10Items?: L10HitlItems | null;
+  }
+): ApprovalEffect | null {
+  if (isEmailJob(job)) {
+    const to = String(opts.emailDraft.to || payload.to || '').trim() || 'recipient';
+    const toName = String(payload.toName || '').trim();
+    const shortName = firstNameOf(toName || to) || 'Recipient';
+    return {
+      tone: 'send',
+      banner: `✉️ SENDS EMAIL IMMEDIATELY: Sends 1 Gmail message to ${toName || to} (${to}).`,
+      buttonLabel: `Send Email to ${shortName}`,
+    };
+  }
+  if (isSlackJob(job)) {
+    const recipient =
+      String(opts.slackDraft.recipientName || payload.recipientName || payload.recipientQuery || '').trim() || 'recipient';
+    return {
+      tone: 'send',
+      banner: `💬 SENDS SLACK DM IMMEDIATELY: Sends 1 Slack message to ${recipient}.`,
+      buttonLabel: `Send Slack DM to ${recipient}`,
+    };
+  }
+  switch (job.job_type) {
+    case 'training_brief': {
+      const checked = (
+        (Array.isArray(payload.proposedSlackCheckins) ? payload.proposedSlackCheckins : []) as ProposedSlackCheckin[]
+      ).filter((c) => c && c.selected === true);
+      const k = checked.length;
+      if (k === 0) {
+        return {
+          tone: 'internal',
+          banner: '🔒 INTERNAL SAVE ONLY — Will NOT email or Slack anyone. Saves your HITL decisions and archives this brief.',
+          buttonLabel: 'Save HITL Review (No Messages Sent)',
+        };
+      }
+      const names = checked.map((c) => String(c.recipientName || '').trim()).filter(Boolean).join(', ');
+      return {
+        tone: 'stage',
+        banner: `📋 STAGES ${k} SLACK DRAFT(S) (${names}) — Will NOT send Slack messages yet; each becomes its own 1-tap Slack card.`,
+        buttonLabel: `Save Review & Stage ${k} Slack Draft${k > 1 ? 's' : ''}`,
+      };
+    }
+    case 'l10_brief': {
+      const items = opts.l10Items;
+      const t = (items?.suggestedTodos || []).filter((i) => i.decision === 'add_todo').length;
+      const sCount =
+        (items?.suggestedTodos || []).filter((i) => i.decision === 'stage_outreach').length +
+        (items?.openLoops || []).filter((i) => i.decision === 'stage_checkin').length;
+      return {
+        tone: sCount > 0 ? 'stage' : 'internal',
+        banner: `✅ INTERNAL + STAGING: Adds ${t} To-Do(s) to your list${
+          sCount > 0 ? ` and stages ${sCount} draft message card(s) (nothing sent yet)` : ' — Will NOT email or Slack anyone'
+        }.`,
+        buttonLabel: `Save L10 Decisions (${t} To-Dos${sCount > 0 ? `, ${sCount} Drafts` : ', No Messages'})`,
+      };
+    }
+    case 'code_change':
+      return {
+        tone: 'internal',
+        banner: `💻 LOCAL GIT COMMIT${payload.pushOnApprove ? ' + PUSH' : ' ONLY'} — Will NOT email or Slack anyone.`,
+      };
+    case 'knowledge_promote':
+      return { tone: 'internal', banner: '🧠 LOCAL KNOWLEDGE BASE SAVE — Will NOT email or Slack anyone.' };
+    default:
+      return null;
+  }
+}
+
+const APPROVAL_EFFECT_CLASSES: Record<ApprovalEffectTone, string> = {
+  send: 'bg-rose-500/15 border-rose-400/50 text-rose-100',
+  stage: 'bg-amber-500/15 border-amber-400/50 text-amber-100',
+  internal: 'bg-emerald-500/10 border-emerald-400/40 text-emerald-100',
+};
+
+function ApprovalEffectBanner({ effect }: { effect: ApprovalEffect | null }) {
+  if (!effect) return null;
+  return (
+    <div
+      role="note"
+      aria-label="What approving will do"
+      className={`rounded-xl border px-3 py-2.5 text-xs leading-snug ${APPROVAL_EFFECT_CLASSES[effect.tone]}`}
+    >
+      <span className="block text-[10px] font-bold uppercase tracking-wider opacity-80">What Approving Will Do:</span>
+      <span className="font-semibold break-words">{effect.banner}</span>
+    </div>
   );
 }
 
@@ -290,6 +437,7 @@ const JOB_TYPE_LABELS: Record<string, string> = {
   training_brief: 'Training Brief',
   l10_brief: 'L10 Brief',
   knowledge_promote: 'Knowledge',
+  knowledge_rule_save: 'Coaching Rule',
 };
 
 const JOB_TYPE_PILL_CLASSES: Record<string, string> = {
@@ -299,6 +447,7 @@ const JOB_TYPE_PILL_CLASSES: Record<string, string> = {
   training_brief: 'bg-emerald-500/20 text-emerald-300',
   l10_brief: 'bg-amber-500/15 text-amber-200',
   knowledge_promote: 'bg-teal-500/20 text-teal-300',
+  knowledge_rule_save: 'bg-indigo-500/20 text-indigo-300',
 };
 
 function getJobTypeLabel(job: AgentJob): string {
@@ -2025,6 +2174,17 @@ export default function AICeoWorkspace({
                 const isL10Brief = job.job_type === 'l10_brief';
                 const isKnowledgePromote = job.job_type === 'knowledge_promote';
                 const summaryLine = getJobSummary(job, payload);
+                const approvalEffect = isFailed
+                  ? null
+                  : getApprovalEffect(job, payload, {
+                      emailDraft,
+                      slackDraft,
+                      l10Items: isL10Brief ? getL10ItemsForJob(job) : null,
+                    });
+                const hasStructuredHitlCards =
+                  isTrainingBrief &&
+                  ((Array.isArray(payload.classroomHitlItems) && payload.classroomHitlItems.length > 0) ||
+                    (Array.isArray(payload.cmHitlItems) && payload.cmHitlItems.length > 0));
                 const detailsOpen = Boolean(expandedDetailIds[job.id]);
                 const detailsRegionId = `job-details-${job.id}`;
 
@@ -2299,6 +2459,7 @@ export default function AICeoWorkspace({
                     {isTrainingBrief && (
                       <TrainingBriefHitlPanel
                         jobId={job.id}
+                        sourceJobId={job.id}
                         classroomItems={
                           Array.isArray(payload.classroomHitlItems)
                             ? (payload.classroomHitlItems as TrainingBriefHitlItem[])
@@ -2373,7 +2534,10 @@ export default function AICeoWorkspace({
                       <div id={detailsRegionId} hidden={!detailsOpen} className="mt-3 space-y-3.5">
                         {!emailMode && !slackMode && !isEditing && (isTrainingBrief || isL10Brief ? (
                       (() => {
-                        const briefExpanded = expandedNeedsBriefIds[job.id] !== false;
+                        // Collapsed by default when structured HITL cards exist — the cards + action banner are the scannable view.
+                        const briefExpanded = hasStructuredHitlCards
+                          ? expandedNeedsBriefIds[job.id] === true
+                          : expandedNeedsBriefIds[job.id] !== false;
                         const briefRegionId = `needs-brief-${job.id}`;
                         return (
                           <div className="rounded-xl bg-[#111318] border border-white/[0.06]">
@@ -2653,6 +2817,9 @@ export default function AICeoWorkspace({
                       </form>
                     )}
 
+                    {/* Explicit side-effect callout: exactly what tapping Approve will (and will NOT) send */}
+                    <ApprovalEffectBanner effect={approvalEffect} />
+
                     {/* Action Footer */}
                     <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 pt-1 border-t border-white/[0.06]">
                       {!emailMode && !slackMode && !isCodeChange && !isTrainingBrief && !isL10Brief && !isKnowledgePromote && coworkers.length > 0 ? (
@@ -2745,6 +2912,8 @@ export default function AICeoWorkspace({
                             <span>
                               {isBusy
                                 ? 'Submitting...'
+                                : approvalEffect?.buttonLabel
+                                ? approvalEffect.buttonLabel
                                 : emailMode
                                 ? 'Approve & Auto-Send'
                                 : slackMode
@@ -2974,6 +3143,7 @@ export default function AICeoWorkspace({
                       {isTraining && canReview && (
                         <TrainingBriefHitlPanel
                           jobId={`briefs-${job.id}`}
+                          sourceJobId={job.id}
                           classroomItems={Array.isArray(payload.classroomHitlItems) ? (payload.classroomHitlItems as TrainingBriefHitlItem[]) : []}
                           cmItems={Array.isArray(payload.cmHitlItems) ? (payload.cmHitlItems as TrainingBriefHitlItem[]) : []}
                           onChange={(listKey, nextItems) => updateJobPayloadDraft(job, { [listKey]: nextItems })}

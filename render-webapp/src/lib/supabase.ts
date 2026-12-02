@@ -330,7 +330,8 @@ export type AgentJobType =
   | 'code_change'
   | 'training_brief'
   | 'l10_brief'
-  | 'knowledge_promote';
+  | 'knowledge_promote'
+  | 'knowledge_rule_save';
 
 export type CodeChangeRepo = 'todo' | 'turn90' | 'synapse' | 'liturgy' | 'resource';
 
@@ -413,6 +414,12 @@ export type RecurringIssue = {
   firstSeenDate: string;
   lastSeenDate: string;
   evidence: string;
+  /** Who: facilitator / case manager name (e.g. "Matt Carlisle"). */
+  person?: string;
+  /** Where: canonical center (e.g. "Spartanburg"). */
+  center?: string;
+  /** When: sorted distinct session dates across prior + current hits. */
+  sessionDates?: string[];
 };
 
 export type BriefScope = 'classroom_center' | 'case_management' | 'program_archive' | 'combined';

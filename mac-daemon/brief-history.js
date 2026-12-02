@@ -60,13 +60,78 @@ function bulletLines(markdown, headingRe = null) {
     return out;
 }
 
+const KNOWN_CENTERS = ['Charleston', 'Columbia', 'Spartanburg', 'Reentry Navigation', 'Prison Program'];
+
+/** Canonical center name when the free-text location names one; otherwise the trimmed location. */
+function canonicalCenterName(location) {
+    const loc = String(location || '').trim();
+    const lower = loc.toLowerCase();
+    return KNOWN_CENTERS.find((c) => lower.includes(c.toLowerCase())) || loc;
+}
+
+function normPerson(name) {
+    return String(name || '')
+        .toLowerCase()
+        .replace(/[^a-z\s]/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+}
+
+function whoLabel(person, center) {
+    return [String(person || '').trim(), String(center || '').trim()].filter(Boolean).join(' — ');
+}
+
+function feedbackBulletLines(text, max = 6) {
+    return String(text || '')
+        .split('\n')
+        .filter((l) => /^\s*(?:[-*+]|\d+[.)])\s+/.test(l))
+        .slice(0, max);
+}
+
+/**
+ * One "unit" per structured HITL session item: who (person/center), when (sessionDate), which session (evalId),
+ * and its feedback bullet lines. Used for both today's candidates and prior-brief evidence.
+ */
+function hitlUnitsFromPayload(payload) {
+    const p = payload || {};
+    const units = [];
+    for (const i of Array.isArray(p.classroomHitlItems) ? p.classroomHitlItems : []) {
+        if (!i) continue;
+        units.push({
+            kind: 'classroom',
+            evalId: i.evalId != null ? String(i.evalId) : '',
+            person: String(i.facilitator || '').trim(),
+            center: canonicalCenterName(i.location),
+            sessionDate: String(i.sessionDate || '').slice(0, 10),
+            lines: feedbackBulletLines(i.coachingFeedback),
+            text: String(i.coachingFeedback || ''),
+        });
+    }
+    for (const i of Array.isArray(p.cmHitlItems) ? p.cmHitlItems : []) {
+        if (!i) continue;
+        units.push({
+            kind: 'case_management',
+            evalId: i.evalId != null ? String(i.evalId) : '',
+            person: String(i.caseManager || '').trim(),
+            center: canonicalCenterName(i.location),
+            sessionDate: String(i.sessionDate || '').slice(0, 10),
+            lines: feedbackBulletLines(i.feedback),
+            text: String(i.feedback || ''),
+        });
+    }
+    return units;
+}
+
 /** Candidate "issues" from the current brief (flags, IDS issues, open loops, gaps / missing items). */
 function extractCandidateIssues({ jobType, currentMarkdown, currentPayload }) {
     const payload = currentPayload || {};
     const candidates = [];
     const push = (text, entity = '') => {
         const t = cleanLine(text);
-        if (t && t.length >= 12) candidates.push({ text: t.slice(0, 400), entity: String(entity || '').trim() });
+        if (t && t.length >= 12) {
+            const e = String(entity || '').trim();
+            candidates.push({ text: t.slice(0, 400), entity: e, person: e });
+        }
     };
 
     if (jobType === 'l10_brief') {
@@ -77,24 +142,31 @@ function extractCandidateIssues({ jobType, currentMarkdown, currentPayload }) {
             bulletLines(currentMarkdown, /\bIDS\b|Issues|Open Loops|Scorecard|Compliance/i).forEach((t) => push(t));
         }
     } else {
-        (payload.classroomHitlItems || []).forEach((i) => {
-            String(i.coachingFeedback || '')
-                .split('\n')
-                .filter((l) => /^\s*(?:[-*+]|\d+[.)])\s+/.test(l))
-                .slice(0, 6)
-                .forEach((l) => push(l, i.facilitator || i.location));
-        });
-        (payload.cmHitlItems || []).forEach((i) => {
-            String(i.feedback || '')
-                .split('\n')
-                .filter((l) => /^\s*(?:[-*+]|\d+[.)])\s+/.test(l))
-                .slice(0, 6)
-                .forEach((l) => push(l, i.caseManager || i.location));
-        });
-        bulletLines(
-            currentMarkdown,
-            /Improve|Don'?t|Gap|Miss|Template|Waitlist|Talk-?Time|Role-?Play|Focus|Coaching|Flag/i
-        ).forEach((t) => push(t));
+        // Strict Who + When: candidates come ONLY from structured HITL items (one per feedback bullet).
+        const hitlUnits = hitlUnitsFromPayload(payload);
+        for (const unit of hitlUnits) {
+            for (const line of unit.lines) {
+                const t = cleanLine(line);
+                if (!t || t.length < 12) continue;
+                candidates.push({
+                    text: t.slice(0, 400),
+                    entity: whoLabel(unit.person, unit.center),
+                    person: unit.person,
+                    center: unit.center,
+                    sessionDate: unit.sessionDate,
+                    evalId: unit.evalId,
+                    kind: unit.kind,
+                    fromHitl: true,
+                });
+            }
+        }
+        // Markdown bullets only when the brief has no structured HITL items at all.
+        if (!(payload.classroomHitlItems || []).length && !(payload.cmHitlItems || []).length) {
+            bulletLines(
+                currentMarkdown,
+                /Improve|Don'?t|Gap|Miss|Template|Waitlist|Talk-?Time|Role-?Play|Focus|Coaching|Flag/i
+            ).forEach((t) => push(t));
+        }
     }
 
     const seen = new Set();
@@ -127,19 +199,79 @@ async function fetchPriorBriefs({ supabase, jobType, briefScope, center, l10Type
     return (data || [])
         .filter((row) => {
             const p = row.output_payload || {};
-            if (!String(row.output_markdown || '').trim()) return false;
+            const hasHitl = (p.classroomHitlItems || []).length > 0 || (p.cmHitlItems || []).length > 0;
+            if (!String(row.output_markdown || '').trim() && !hasHitl) return false;
             if (jobType === 'l10_brief') return norm(p.l10Type || 'program') === norm(l10Type || 'program');
             const scope = p.briefScope || 'combined';
             if (briefScope === 'classroom_center') return scope === 'classroom_center' && norm(p.center) === norm(center);
             if (briefScope === 'case_management') return scope === 'case_management';
-            return scope === 'combined';
+            // Consolidated brief: HITL items carry their own who/where/when, so legacy per-center and CM briefs count too.
+            return true;
         })
-        .slice(0, PRIOR_BRIEF_LIMIT)
+        .slice(0, jobType === 'training_brief' && briefScope === 'combined' ? 20 : PRIOR_BRIEF_LIMIT)
         .map((row) => ({
             id: row.id,
             date: String(row.output_payload?.briefDate || row.created_at || '').slice(0, 10),
             markdown: String(row.output_markdown || ''),
+            hitlUnits: jobType === 'training_brief' ? hitlUnitsFromPayload(row.output_payload) : [],
         }));
+}
+
+/**
+ * Prior HITL session units, de-duplicated by (kind, evalId) so the same session re-shown in several briefs counts once.
+ * Each unit becomes a pseudo-"prior" ({ id, date, markdown }) whose date is the SESSION date (not the brief date).
+ */
+function priorHitlUnits(priors) {
+    const seen = new Set();
+    const out = [];
+    for (const prior of priors) {
+        for (const u of prior.hitlUnits || []) {
+            if (!u.text.trim()) continue;
+            const key = u.evalId ? `${u.kind}:${u.evalId}` : `${u.kind}:${normPerson(u.person)}:${u.sessionDate}`;
+            if (seen.has(key)) continue;
+            seen.add(key);
+            out.push({
+                ...u,
+                id: `${prior.id}:${u.kind}:${u.evalId || out.length}`,
+                date: u.sessionDate || prior.date,
+                markdown: u.text,
+            });
+        }
+    }
+    return out;
+}
+
+/**
+ * A prior HITL unit may only support a recurring issue for the SAME person (same kind of session) from a
+ * DIFFERENT session — different evalId AND different session date — so the same class is never flagged twice.
+ */
+function unitEligibleForCandidate(candidate, unit) {
+    if (!candidate.fromHitl) return true;
+    if (unit.kind !== candidate.kind) return false;
+    const who = normPerson(candidate.person);
+    if (!who || normPerson(unit.person) !== who) return false;
+    if (candidate.evalId && unit.evalId && String(candidate.evalId) === String(unit.evalId)) return false;
+    if (candidate.sessionDate && unit.sessionDate && candidate.sessionDate === unit.sessionDate) return false;
+    return true;
+}
+
+/** Attach Who + When fields to a recurring result given the supporting prior units/briefs. */
+function withWhoWhen(candidate, base, supportDates, todayStr) {
+    const currentDate = candidate.sessionDate || todayStr;
+    const sessionDates = [...new Set([...supportDates, currentDate].filter(Boolean))].sort();
+    const person = String(candidate.person || candidate.entity || '').trim();
+    const center = String(candidate.center || '').trim();
+    return {
+        ...base,
+        issue: candidate.text,
+        person,
+        center,
+        entity: whoLabel(person, center) || base.entity || '',
+        occurrences: sessionDates.length,
+        sessionDates,
+        firstSeenDate: sessionDates[0] || todayStr,
+        lastSeenDate: sessionDates[sessionDates.length - 1] || todayStr,
+    };
 }
 
 function overlapScore(aTokens, bTokens) {
@@ -177,19 +309,19 @@ function deterministicRecurring(candidates, priors, todayStr) {
         if (tokens.length < 3) continue;
         const hits = [];
         for (const { prior, lines } of priorLines) {
+            if (!unitEligibleForCandidate(c, prior)) continue;
             const m = bestPriorMatch(tokens, lines);
             if (m) hits.push({ date: prior.date, line: m.line });
         }
         if (!hits.length) continue;
-        const dates = hits.map((h) => h.date).filter(Boolean).sort();
-        results.push({
-            issue: c.text,
-            entity: c.entity || '',
-            occurrences: hits.length + 1,
-            firstSeenDate: dates[0] || todayStr,
-            lastSeenDate: todayStr,
-            evidence: `${hits[0].date}: "${hits[0].line.slice(0, 240)}"`,
-        });
+        results.push(
+            withWhoWhen(
+                c,
+                { evidence: `${hits[0].date}: "${hits[0].line.slice(0, 240)}"` },
+                hits.map((h) => h.date),
+                todayStr
+            )
+        );
     }
     return results;
 }
@@ -215,11 +347,21 @@ STRICT GROUNDING RULES:
 - Never invent issues, people, dates, or quotes. Never include numeric classroom scores.
 - If nothing recurs, return an empty list.
 
+- A prior brief only counts for a candidate if it is about the SAME person and a DIFFERENT session (different date). Never treat the same session as a repeat.
+
 TODAY'S CANDIDATE ISSUES (index: text [entity]):
 ${candidates.map((c, i) => `${i}: ${c.text}${c.entity ? ` [${c.entity}]` : ''}`).join('\n')}
 
 PRIOR BRIEFS:
-${priors.map((p) => `--- id=${p.id} date=${p.date} ---\n${p.markdown.slice(0, PRIOR_BRIEF_CHARS)}`).join('\n\n')}
+${priors
+    .map(
+        (p) =>
+            `--- id=${p.id} date=${p.date}${p.person ? ` who=${whoLabel(p.person, p.center)}` : ''} ---\n${p.markdown.slice(
+                0,
+                p.person ? 2000 : PRIOR_BRIEF_CHARS
+            )}`
+    )
+    .join('\n\n')}
 `;
     const response = await callGeminiWithRetry({
         model: 'gemini-3.8-flash',
@@ -271,20 +413,23 @@ ${priors.map((p) => `--- id=${p.id} date=${p.date} ---\n${p.markdown.slice(0, PR
         if (!cand) continue;
         const grounded = (r.evidenceQuotes || []).filter((q) => {
             const prior = byId.get(String(q.briefId));
-            return prior && evidenceIsGrounded(q.quote, prior.markdown);
+            return prior && unitEligibleForCandidate(cand, prior) && evidenceIsGrounded(q.quote, prior.markdown);
         });
         const uniqueBriefs = [...new Set(grounded.map((q) => String(q.briefId)))];
         if (!uniqueBriefs.length) continue;
-        const dates = uniqueBriefs.map((id) => byId.get(id).date).filter(Boolean).sort();
         const first = grounded[0];
-        out.push({
-            issue: cand.text,
-            entity: String(r.entity || cand.entity || '').trim(),
-            occurrences: uniqueBriefs.length + 1,
-            firstSeenDate: dates[0] || todayStr,
-            lastSeenDate: todayStr,
-            evidence: `${byId.get(String(first.briefId)).date}: "${String(first.quote).trim().slice(0, 240)}"`,
-        });
+        const entityFallback = cand.fromHitl ? cand : { ...cand, person: String(r.entity || cand.entity || '').trim() };
+        out.push(
+            withWhoWhen(
+                entityFallback,
+                {
+                    entity: String(r.entity || cand.entity || '').trim(),
+                    evidence: `${byId.get(String(first.briefId)).date}: "${String(first.quote).trim().slice(0, 240)}"`,
+                },
+                uniqueBriefs.map((id) => byId.get(id).date),
+                todayStr
+            )
+        );
     }
     return out;
 }
@@ -307,8 +452,19 @@ async function detectRecurringIssues({
     try {
         const candidates = extractCandidateIssues({ jobType, currentMarkdown, currentPayload });
         if (!candidates.length) return [];
-        const priors = await fetchPriorBriefs({ supabase, jobType, briefScope, center, l10Type, currentJobId });
-        if (!priors.length) return [];
+        const priorBriefs = await fetchPriorBriefs({ supabase, jobType, briefScope, center, l10Type, currentJobId });
+        if (!priorBriefs.length) return [];
+
+        // Training briefs with structured HITL candidates compare session-by-session (deduped by evalId),
+        // restricted to prior sessions by the same people — never against whole prior brief markdown.
+        let priors = priorBriefs;
+        if (candidates.some((c) => c.fromHitl)) {
+            const people = new Set(candidates.map((c) => normPerson(c.person)).filter(Boolean));
+            priors = priorHitlUnits(priorBriefs)
+                .filter((u) => people.has(normPerson(u.person)))
+                .slice(0, 40);
+            if (!priors.length) return [];
+        }
 
         let results = null;
         if (process.env.GEMINI_API_KEY) {
@@ -322,9 +478,12 @@ async function detectRecurringIssues({
         if (!results) results = fallback;
         else {
             // Merge deterministic hits the model missed (same issue text is de-duped).
-            const have = new Set(results.map((r) => r.issue.toLowerCase()));
-            for (const f of fallback) if (!have.has(f.issue.toLowerCase())) results.push(f);
+            const have = new Set(results.map((r) => `${r.issue.toLowerCase()}|${normPerson(r.person)}`));
+            for (const f of fallback) if (!have.has(`${f.issue.toLowerCase()}|${normPerson(f.person)}`)) results.push(f);
         }
+
+        // Never double-count: drop results that are only supported by the current session itself.
+        results = results.filter((r) => (r.sessionDates || []).length >= 2);
 
         return results
             .sort((a, b) => b.occurrences - a.occurrences || a.firstSeenDate.localeCompare(b.firstSeenDate))
@@ -347,10 +506,12 @@ function prependRecurringIssuesSection(markdown, recurringIssues) {
     const section = [
         '## ⚠️ Recurring Issues (Repeat Flags)',
         '',
-        ...recurringIssues.map(
-            (r) =>
-                `- **${escapeMdCell(r.issue)}**${r.entity ? ` — _${escapeMdCell(r.entity)}_` : ''} · seen **${r.occurrences}×** since ${r.firstSeenDate}\n  - Prior evidence: ${escapeMdCell(r.evidence)}`
-        ),
+        ...recurringIssues.map((r) => {
+            const who = [r.person || r.entity, r.center].map((v) => escapeMdCell(v)).filter(Boolean);
+            const uniqueWho = [...new Set(who)].join(' • ');
+            const dates = Array.isArray(r.sessionDates) && r.sessionDates.length ? r.sessionDates.join(', ') : `${r.firstSeenDate} → ${r.lastSeenDate}`;
+            return `- **[${uniqueWho || 'Unattributed'}]** ${escapeMdCell(r.issue)}\n  - **Who:** ${uniqueWho || 'Unattributed'} · **Dates:** ${dates} · seen **${r.occurrences}×**\n  - Prior evidence: ${escapeMdCell(r.evidence)}`;
+        }),
         '',
     ].join('\n');
     const lines = md.split('\n');
@@ -366,5 +527,15 @@ function prependRecurringIssuesSection(markdown, recurringIssues) {
 module.exports = {
     detectRecurringIssues,
     prependRecurringIssuesSection,
-    _internals: { extractCandidateIssues, deterministicRecurring, evidenceIsGrounded, tokenize, bulletLines },
+    _internals: {
+        extractCandidateIssues,
+        deterministicRecurring,
+        evidenceIsGrounded,
+        tokenize,
+        bulletLines,
+        hitlUnitsFromPayload,
+        priorHitlUnits,
+        unitEligibleForCandidate,
+        canonicalCenterName,
+    },
 };

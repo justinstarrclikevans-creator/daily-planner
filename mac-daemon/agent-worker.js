@@ -17,6 +17,7 @@ const { handleKnowledgePromoteDraft, executeKnowledgePromote, fixSttSpellings } 
 const { runCodeChangeJob, approveCodeChangeJob, estimateCodeChangeCredits } = require('./code-runner');
 const { execFileSync } = require('child_process');
 const { todayEastern, TRAINER_DAILY_BRIEFS_DIR } = require('./vault-notes');
+const { appendCoachingRule, normalizeRuleScope } = require('./coaching-rules');
 
 const CLAUDE_CODE_BIN = '/Users/justinevans/.local/bin/claude';
 const ANTIGRAVITY_API_BIN = '/Users/justinevans/.gemini/antigravity/bin/agentapi';
@@ -1248,9 +1249,28 @@ async function processQueuedJob(job) {
           briefScope: currentJob.output_payload?.briefScope || 'combined',
           center: currentJob.output_payload?.center || null,
           currentJobId: currentJob.id,
+          newOnly: currentJob.output_payload?.newOnly !== false,
         });
         result.output_payload = { ...(currentJob.output_payload || {}), ...(result.output_payload || {}) };
         delete result.output_payload.noteId;
+        if (result.noNewSessions === true) {
+          // Quiet day: archive straight to Briefs (executed) — zero Needs You clutter.
+          const nowIsoQuiet = new Date().toISOString();
+          await supabase
+            .from('agent_jobs')
+            .update({
+              status: 'executed',
+              executed_at: nowIsoQuiet,
+              output_markdown: result.output_markdown || '',
+              output_payload: result.output_payload,
+              execution_result: { action: 'training_brief_no_new_sessions', noNewSessions: true },
+              execution_error: '',
+              updated_at: nowIsoQuiet,
+            })
+            .eq('id', currentJob.id);
+          console.log(`[Agent Worker] No new sessions — archived "${currentJob.title}" without a Needs You card.`);
+          return;
+        }
         break;
       case 'l10_brief':
         result = await generateL10Brief(currentJob.output_payload?.l10Type === 'leadership' ? 'leadership' : 'program', {
@@ -1467,6 +1487,34 @@ async function executeApprovedJob(job) {
     if (currentJob.job_type === 'l10_brief') {
       const result = await processL10BriefApproval(currentJob);
       await markJobExecuted(currentJob.id, result);
+      return;
+    }
+
+    // 0c1. Supervisor coaching rule ("Change How Feedback Is Given") — local file append only. Never emails/Slacks.
+    if (currentJob.job_type === 'knowledge_rule_save') {
+      const ruleText = fixSttSpellings(String(payload.ruleText || '').trim()).trim();
+      if (!ruleText) {
+        await markJobFailed(currentJob.id, 'Coaching rule text is empty.');
+        return;
+      }
+      const scope = normalizeRuleScope(payload.scope);
+      const { files, errors } = appendCoachingRule({
+        ruleText,
+        scope,
+        sourceJobId: payload.sourceJobId || null,
+        jobId: currentJob.id,
+      });
+      if (files.length === 0) {
+        await markJobFailed(currentJob.id, `Could not save coaching rule: ${errors.join('; ')}`);
+        return;
+      }
+      await markJobExecuted(currentJob.id, {
+        action: 'coaching_rule_saved',
+        scope,
+        files,
+        ...(errors.length ? { errors } : {}),
+      });
+      console.log(`[Agent Worker] Saved supervisor coaching rule (${scope}) to ${files.length} file(s).`);
       return;
     }
 

@@ -14,6 +14,7 @@ const { execFileSync } = require('child_process');
 const { supabase } = require('./supabase');
 const { callGeminiWithRetry } = require('./gemini-helper');
 const { stripScores } = require('./training-brief');
+const { coachingRulesPromptBlock } = require('./coaching-rules');
 
 const TURN90_SQLITE_DB_PATH = '/Users/justinevans/Desktop/Turn90/docs/lscmi/audio-interview-app/data/app_database.sqlite';
 const MAX_TRANSCRIPT_CHARS = 120000;
@@ -182,6 +183,7 @@ function buildPrompt({ listKey, item, row, qa, transcript, transcriptTruncated }
 
 RULES:
 ${rules.map((r, i) => `${i + 1}. ${r}`).join('\n')}
+${coachingRulesPromptBlock()}
 
 ## Session
 ${meta.filter(Boolean).join('\n')}
