@@ -1,7 +1,13 @@
 const { google } = require('googleapis');
 const fs = require('fs');
 
-const code = "AQ.Ab8RN6IcCg0ZHzgemvtrQ-8oyseoCX5QSMOxKBT_aCyMXrHd6w";
+// Pass the one-time Google authorization code on the command line:
+//   node process-code.js "<code>"
+const code = process.argv[2];
+if (!code) {
+    console.error('Usage: node process-code.js "<authorization code>"');
+    process.exit(1);
+}
 const credentials = JSON.parse(fs.readFileSync('credentials.json'));
 const {client_secret, client_id, redirect_uris} = credentials.installed;
 
