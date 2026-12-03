@@ -3,7 +3,7 @@ const path = require('path');
 require('dotenv').config({ path: path.join(__dirname, '.env') });
 
 const { supabase } = require('./supabase');
-const { callGeminiWithRetry } = require('./gemini-helper');
+const { callGeminiWithRetry, getGeminiMonthlyBudgetStatus } = require('./gemini-helper');
 const { hasGmailSendScope, sendGmailEmail } = require('./google');
 const { isLeadOceanConfigured, searchPeople, enrichPerson } = require('./leadocean');
 const { isRerunMcpConfigured, triggerRerunWebhook, callRerunMcpTool } = require('./rerun');
@@ -176,6 +176,27 @@ async function saveDeliverableNote({ title, content, folder, source = 'ai_ceo' }
   return Array.isArray(data) ? data[0] : payload;
 }
 
+const FALLBACK_CALENDAR_PATH = path.join(__dirname, '..', 'render-webapp', 'src', 'lib', 'fallback-calendar.json');
+const MAX_HEARTBEAT_CALENDAR_EVENTS = 60;
+
+function readLiveCalendarEvents() {
+  try {
+    const parsed = JSON.parse(fs.readFileSync(FALLBACK_CALENDAR_PATH, 'utf8'));
+    return Array.isArray(parsed) ? parsed.slice(0, MAX_HEARTBEAT_CALENDAR_EVENTS) : null;
+  } catch (_) {
+    // null (not []) so the webapp keeps its own fallback instead of blanking the timeline
+    return null;
+  }
+}
+
+function safeGeminiBudgetStatus() {
+  try {
+    return getGeminiMonthlyBudgetStatus();
+  } catch (err) {
+    return { error: err.message };
+  }
+}
+
 async function updateDaemonHeartbeat() {
   if (!supabase) return;
   try {
@@ -191,6 +212,8 @@ async function updateDaemonHeartbeat() {
         fs.existsSync(LETTERLY_TOKENS_PATH) || Boolean((process.env.LETTERLY_ACCESS_TOKEN || '').trim()),
       claudeCodeReady: fs.existsSync(CLAUDE_CODE_BIN),
       antigravityApiReady: fs.existsSync(ANTIGRAVITY_API_BIN),
+      calendarEvents: readLiveCalendarEvents(),
+      geminiBudget: safeGeminiBudgetStatus(),
     };
 
     const { error } = await supabase.from('agent_settings').upsert(

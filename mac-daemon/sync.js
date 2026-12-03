@@ -3,7 +3,6 @@ const fs = require('fs');
 const path = require('path');
 require('dotenv').config({ path: path.join(__dirname, '.env') });
 const { getIncompleteReminders, getRecentCompletedReminders, addReminder, completeReminder } = require('./reminders');
-const { exec } = require('child_process');
 const { getRecentSlackMessages } = require('./slack');
 const { getRecentEmails, getTodaysCalendarEvents, upsertTaskCalendarEvent, deleteTaskCalendarEvent } = require('./google');
 const { extractTodos } = require('./ai');
@@ -744,16 +743,7 @@ async function syncAllRemindersToCloud(events = [], incomingReminders = null) {
             if (nextTodosJson !== prevTodosJson || nextCalJson !== prevCalJson) {
                 fs.writeFileSync(fallbackPath, nextTodosJson);
                 fs.writeFileSync(calendarFallbackPath, nextCalJson);
-                const repoRoot = path.join(__dirname, '..');
-                exec(
-                    'git add render-webapp/src/lib/fallback-todos.json render-webapp/src/lib/fallback-calendar.json && git commit -m "chore(sync): auto-sync reminders and calendar timeline feed" && git push origin HEAD:main',
-                    { cwd: repoRoot },
-                    (err) => {
-                        if (!err) {
-                            console.log("[Git Sync] Pushed updated reminders & calendar feed to Render (origin/main).");
-                        }
-                    }
-                );
+                console.log('[Sync] Updated local fallback-todos.json / fallback-calendar.json (auto-git push disabled).');
             }
         } catch (e) {
             // non-fatal

@@ -90,11 +90,23 @@ export async function GET() {
       }
     }
 
-    // 3. Load calendar events
-    if (!inMemoryCalendarEvents) {
-      inMemoryCalendarEvents = getFallbackCalendarEvents();
+    // 3. Load calendar events (live feed from mac-daemon heartbeat -> in-memory -> bundled fallback)
+    let calendarEvents: CalendarTimelineEvent[] = inMemoryCalendarEvents || getFallbackCalendarEvents();
+    const settingsRes = await supabaseFetch(
+      '/agent_settings?id=eq.default&select=daemon_capabilities&limit=1'
+    );
+    if (settingsRes && settingsRes.ok) {
+      try {
+        const rows = await settingsRes.json();
+        const row = Array.isArray(rows) ? rows[0] : null;
+        if (Array.isArray(row?.daemon_capabilities?.calendarEvents)) {
+          calendarEvents = row.daemon_capabilities.calendarEvents as CalendarTimelineEvent[];
+        }
+      } catch {
+        // keep fallback calendar events
+      }
     }
-    const calendarEvents = inMemoryCalendarEvents;
+    inMemoryCalendarEvents = calendarEvents;
 
     // 4. Query Supabase tasks first (primary source of truth)
     let tasks: Task[] = [];
@@ -250,6 +262,7 @@ export async function PATCH(req: NextRequest) {
     if (updates.priority !== undefined) dbPayload.priority = updates.priority;
     if (updates.subtasks !== undefined) dbPayload.subtasks = updates.subtasks;
     if (updates.list_name !== undefined) dbPayload.list_name = updates.list_name;
+    if (updates.listName !== undefined) dbPayload.list_name = updates.listName;
     if (updates.actual_seconds !== undefined) dbPayload.actual_seconds = updates.actual_seconds;
     if (updates.project_id !== undefined) dbPayload.project_id = updates.project_id;
     if (updates.projectId !== undefined) dbPayload.project_id = updates.projectId;
@@ -287,6 +300,12 @@ export async function PATCH(req: NextRequest) {
         title: updates.title !== undefined ? cleanTaskTitle(updates.title) : current.title,
         description: nextDesc.replace(/\s*#[a-zA-Z0-9_\-]+/g, '').trim(),
         status: updates.status !== undefined ? updates.status : current.status,
+        listName:
+          updates.list_name !== undefined
+            ? updates.list_name
+            : updates.listName !== undefined
+            ? updates.listName
+            : current.listName,
         dueDate:
           updates.due_date !== undefined
             ? updates.due_date
@@ -329,13 +348,14 @@ export async function POST(req: NextRequest) {
 
     const cleanedTitle = cleanTaskTitle(body.title || '');
     const cleanDesc = (body.description || '').replace(/\s*#[a-zA-Z0-9_\-]+/g, '').trim();
+    const resolvedListName = body.list_name || body.listName || 'General';
 
     const newTask: Task = {
       id: body.id || crypto.randomUUID(),
       projectId: body.project_id ?? body.projectId ?? null,
       title: cleanedTitle,
       description: cleanDesc,
-      listName: 'General',
+      listName: resolvedListName,
       status: body.status || 'pending',
       dueDate: body.due_date !== undefined ? body.due_date : null,
       estimatedMinutes: body.estimated_minutes || body.estimatedMinutes || 15,
@@ -354,7 +374,7 @@ export async function POST(req: NextRequest) {
         project_id: newTask.projectId,
         title: newTask.title,
         description: newTask.description,
-        list_name: 'General',
+        list_name: resolvedListName,
         status: newTask.status,
         source: body.source || 'web',
         due_date: newTask.dueDate,
