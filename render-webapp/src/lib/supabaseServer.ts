@@ -3,11 +3,14 @@ export const SUPABASE_URL =
   process.env.NEXT_PUBLIC_SUPABASE_URL ||
   'https://irlqhowgimaxmnpiocmp.supabase.co';
 
-export const SUPABASE_KEY =
-  process.env.SUPABASE_SERVICE_ROLE_KEY ||
-  process.env.SUPABASE_KEY ||
-  process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY ||
-  'sb_publishable_jpHLDOeJ9TqWdA-esBVqyA_v3u9C7Ay';
+// Server-only. The service role key bypasses RLS; anon/authenticated roles have no
+// table access (see supabase/migrations/*_lock_down_rls.sql). There is intentionally
+// no fallback to the public anon key. Never import this module from client code.
+export const SUPABASE_KEY = (process.env.SUPABASE_SERVICE_ROLE_KEY || '').trim();
+
+if (!SUPABASE_KEY && process.env.NEXT_PHASE !== 'phase-production-build') {
+  console.error('[supabase] SUPABASE_SERVICE_ROLE_KEY is not set; database calls are disabled.');
+}
 
 export async function supabaseFetch(
   path: string,

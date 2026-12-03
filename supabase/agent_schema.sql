@@ -88,18 +88,15 @@ alter table public.agent_ventures enable row level security;
 alter table public.agent_jobs enable row level security;
 alter table public.agent_settings enable row level security;
 
--- Permissive Policies matching existing ToDo Webapp tables
+-- Locked-down policies (see migrations/20261203000000_lock_down_rls.sql)
 drop policy if exists "Allow all operations for anon/authenticated" on public.agent_ventures;
-create policy "Allow all operations for anon/authenticated" on public.agent_ventures
-    for all using (true) with check (true);
+-- No policy: anon/authenticated get no access; only the service role (bypasses RLS) can use public.agent_ventures.
 
 drop policy if exists "Allow all operations for anon/authenticated" on public.agent_jobs;
-create policy "Allow all operations for anon/authenticated" on public.agent_jobs
-    for all using (true) with check (true);
+-- No policy: anon/authenticated get no access; only the service role (bypasses RLS) can use public.agent_jobs.
 
 drop policy if exists "Allow all operations for anon/authenticated" on public.agent_settings;
-create policy "Allow all operations for anon/authenticated" on public.agent_settings
-    for all using (true) with check (true);
+-- No policy: anon/authenticated get no access; only the service role (bypasses RLS) can use public.agent_settings.
 
 -- Seed Default Agent Settings
 insert into public.agent_settings (id)

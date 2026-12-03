@@ -720,9 +720,13 @@ async function syncAllRemindersToCloud(events = [], incomingReminders = null) {
 
         // 1. Direct push to local webapp if running
         try {
-            fetch('http://localhost:3000/api/sync/reminders', {
+            // The webapp requires auth on every /api route; machine callers send DAEMON_API_TOKEN.
+            const webappUrl = (process.env.WEBAPP_URL || 'http://localhost:3000').replace(/\/+$/, '');
+            const syncHeaders = { 'Content-Type': 'application/json' };
+            if (process.env.DAEMON_API_TOKEN) syncHeaders.Authorization = `Bearer ${process.env.DAEMON_API_TOKEN}`;
+            fetch(`${webappUrl}/api/sync/reminders`, {
                 method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
+                headers: syncHeaders,
                 body: JSON.stringify({ reminders, events })
             }).catch(() => null);
         } catch (e) {}

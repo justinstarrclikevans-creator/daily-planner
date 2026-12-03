@@ -132,24 +132,19 @@ alter table public.notes enable row level security;
 
 -- Policies (Drop first to avoid "policy already exists" error)
 drop policy if exists "Allow all operations for anon/authenticated" on public.projects;
-create policy "Allow all operations for anon/authenticated" on public.projects
-    for all using (true) with check (true);
+-- No policy: anon/authenticated get no access; only the service role (bypasses RLS) can use public.projects.
 
 drop policy if exists "Allow all operations for anon/authenticated" on public.ideas;
-create policy "Allow all operations for anon/authenticated" on public.ideas
-    for all using (true) with check (true);
+-- No policy: anon/authenticated get no access; only the service role (bypasses RLS) can use public.ideas.
 
 drop policy if exists "Allow all operations for anon/authenticated" on public.tasks;
-create policy "Allow all operations for anon/authenticated" on public.tasks
-    for all using (true) with check (true);
+-- No policy: anon/authenticated get no access; only the service role (bypasses RLS) can use public.tasks.
 
 drop policy if exists "Allow all operations for anon/authenticated" on public.routines;
-create policy "Allow all operations for anon/authenticated" on public.routines
-    for all using (true) with check (true);
+-- No policy: anon/authenticated get no access; only the service role (bypasses RLS) can use public.routines.
 
 drop policy if exists "Allow all operations for anon/authenticated" on public.notes;
-create policy "Allow all operations for anon/authenticated" on public.notes
-    for all using (true) with check (true);
+-- No policy: anon/authenticated get no access; only the service role (bypasses RLS) can use public.notes.
 
 -- Seed Default Projects
 insert into public.projects (name, slug, color, icon, goal)
@@ -295,16 +290,13 @@ alter table public.agent_jobs enable row level security;
 alter table public.agent_settings enable row level security;
 
 drop policy if exists "Allow all operations for anon/authenticated" on public.agent_ventures;
-create policy "Allow all operations for anon/authenticated" on public.agent_ventures
-    for all using (true) with check (true);
+-- No policy: anon/authenticated get no access; only the service role (bypasses RLS) can use public.agent_ventures.
 
 drop policy if exists "Allow all operations for anon/authenticated" on public.agent_jobs;
-create policy "Allow all operations for anon/authenticated" on public.agent_jobs
-    for all using (true) with check (true);
+-- No policy: anon/authenticated get no access; only the service role (bypasses RLS) can use public.agent_jobs.
 
 drop policy if exists "Allow all operations for anon/authenticated" on public.agent_settings;
-create policy "Allow all operations for anon/authenticated" on public.agent_settings
-    for all using (true) with check (true);
+-- No policy: anon/authenticated get no access; only the service role (bypasses RLS) can use public.agent_settings.
 
 insert into public.agent_settings (id)
 values ('default')

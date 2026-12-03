@@ -2,7 +2,12 @@ const { createClient } = require('@supabase/supabase-js');
 require('dotenv').config();
 
 const supabaseUrl = process.env.SUPABASE_URL;
-const supabaseKey = process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.SUPABASE_KEY || process.env.SUPABASE_ANON_KEY;
+// Service role key only: Row Level Security denies the anon/publishable key on every
+// table (supabase/migrations/*_lock_down_rls.sql). Keep this key in mac-daemon/.env only.
+const supabaseKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
+if (!supabaseKey && (process.env.SUPABASE_KEY || process.env.SUPABASE_ANON_KEY)) {
+    console.error("SUPABASE_KEY / SUPABASE_ANON_KEY are no longer used. Set SUPABASE_SERVICE_ROLE_KEY in mac-daemon/.env.");
+}
 
 let supabase = null;
 

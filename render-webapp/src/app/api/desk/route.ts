@@ -13,17 +13,10 @@ import {
   SunsamaChannel,
 } from '@/lib/supabase';
 
+import { SUPABASE_URL, SUPABASE_KEY } from '@/lib/supabaseServer';
+
 export const dynamic = 'force-dynamic';
 
-const SUPABASE_URL =
-  process.env.SUPABASE_URL ||
-  process.env.NEXT_PUBLIC_SUPABASE_URL ||
-  'https://irlqhowgimaxmnpiocmp.supabase.co';
-const SUPABASE_KEY =
-  process.env.SUPABASE_SERVICE_ROLE_KEY ||
-  process.env.SUPABASE_KEY ||
-  process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY ||
-  'sb_publishable_jpHLDOeJ9TqWdA-esBVqyA_v3u9C7Ay';
 
 let inMemoryTasks: Task[] | null = null;
 let inMemoryProjects: any[] | null = null;

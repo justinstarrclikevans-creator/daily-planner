@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { supabaseFetch, isMissingRelationResponse } from '@/lib/supabaseServer';
+import { checkWebhookSecret } from '@/lib/auth';
 
 export const dynamic = 'force-dynamic';
 
@@ -30,17 +31,15 @@ function is843fcSponsorProposal(title: string, content: string, prompt: string, 
 
 export async function POST(req: NextRequest) {
   try {
-    const expectedSecret = (process.env.RERUN_CALLBACK_SECRET || '').trim();
-    if (expectedSecret) {
-      const { searchParams } = new URL(req.url);
-      const provided =
-        req.headers.get('x-rerun-secret') ||
-        req.headers.get('authorization')?.replace(/^Bearer\s+/i, '') ||
-        searchParams.get('secret') ||
-        '';
-      if (provided !== expectedSecret) {
-        return NextResponse.json({ error: 'Unauthorized callback secret' }, { status: 401 });
-      }
+    // Fails closed: RERUN_CALLBACK_SECRET must be set, otherwise every call is rejected.
+    const { searchParams } = new URL(req.url);
+    const provided =
+      req.headers.get('x-rerun-secret') ||
+      req.headers.get('authorization')?.replace(/^Bearer\s+/i, '') ||
+      searchParams.get('secret') ||
+      '';
+    if (!checkWebhookSecret(provided, process.env.RERUN_CALLBACK_SECRET)) {
+      return NextResponse.json({ error: 'Unauthorized callback secret' }, { status: 401 });
     }
 
     const body = await req.json();

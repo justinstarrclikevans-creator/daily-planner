@@ -11,6 +11,8 @@ export const dynamic = 'force-dynamic';
 //  - Justin's words are stored verbatim (only obvious speech-to-text spelling fixes).
 
 const GEMINI_API_KEY = process.env.GEMINI_API_KEY;
+import { checkWebhookSecret } from '@/lib/auth';
+
 const WEBHOOK_SECRET = (process.env.LETTERLY_WEBHOOK_SECRET || '').trim();
 
 const L10_FOLDER = 'Turn90 Ops & Dual L10s';
@@ -362,21 +364,20 @@ export async function GET() {
     ok: true,
     endpoint: 'letterly-webhook',
     accepts: 'POST { id, title, transcription | text | content }',
-    secretRequired: Boolean(WEBHOOK_SECRET),
+    secretRequired: true,
   });
 }
 
 export async function POST(req: NextRequest) {
   try {
-    if (WEBHOOK_SECRET) {
-      const provided =
-        req.headers.get('x-letterly-secret') ||
-        req.headers.get('x-webhook-secret') ||
-        new URL(req.url).searchParams.get('secret') ||
-        '';
-      if (provided !== WEBHOOK_SECRET) {
-        return NextResponse.json({ ok: false, error: 'Unauthorized' }, { status: 401 });
-      }
+    // Fails closed: LETTERLY_WEBHOOK_SECRET must be set, otherwise every call is rejected.
+    const provided =
+      req.headers.get('x-letterly-secret') ||
+      req.headers.get('x-webhook-secret') ||
+      new URL(req.url).searchParams.get('secret') ||
+      '';
+    if (!checkWebhookSecret(provided, WEBHOOK_SECRET)) {
+      return NextResponse.json({ ok: false, error: 'Unauthorized' }, { status: 401 });
     }
 
     const body = await req.json().catch(() => ({}));

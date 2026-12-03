@@ -24,13 +24,14 @@ function loadSkillPrompt(skillName: string, variables: Record<string, string>): 
 }
 
 const SUPABASE_URL = process.env.SUPABASE_URL || process.env.NEXT_PUBLIC_SUPABASE_URL;
-const SUPABASE_KEY = process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.SUPABASE_ANON_KEY;
+// Service role only: RLS denies anon/authenticated access to every table.
+const SUPABASE_KEY = process.env.SUPABASE_SERVICE_ROLE_KEY;
 const GEMINI_API_KEY = process.env.GEMINI_API_KEY;
 
 // Helper for Supabase PostgREST queries
 async function supabaseFetch(path: string, options: RequestInit = {}) {
   if (!SUPABASE_URL || !SUPABASE_KEY) {
-    throw new Error('Missing required environment variables: SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY (or SUPABASE_ANON_KEY)');
+    throw new Error('Missing required environment variables: SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY');
   }
   const url = `${SUPABASE_URL}/rest/v1${path}`;
   const headers = {

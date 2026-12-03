@@ -2888,9 +2888,9 @@ export default function AICeoWorkspace({
                   </button>
                 </div>
                 <p className="text-[11px] text-slate-500">
-                  Paste into Letterly → Actions → Webhook. If <code className="text-slate-300">LETTERLY_WEBHOOK_SECRET</code>{' '}
-                  is set on Render, send it as the <code className="text-slate-300">x-letterly-secret</code> header (or{' '}
-                  <code className="text-slate-300">?secret=</code>). The Mac daemon also polls Letterly every 15 minutes.
+                  Paste into Letterly → Actions → Webhook. <code className="text-slate-300">LETTERLY_WEBHOOK_SECRET</code>{' '}
+                  must be set on Render (requests are rejected otherwise); send it as the{' '}
+                  <code className="text-slate-300">x-letterly-secret</code> header (or <code className="text-slate-300">?secret=</code>). The Mac daemon also polls Letterly every 15 minutes.
                 </p>
               </div>
             </section>
@@ -2922,6 +2922,7 @@ export default function AICeoWorkspace({
               </div>
               <pre className="rounded-xl bg-[#111318] border border-white/[0.06] p-3 text-[11px] font-mono text-slate-300 overflow-x-auto">
 {`POST ${originUrl}/api/agents/rerun-webhook
+X-Rerun-Secret: <RERUN_CALLBACK_SECRET>  (required)
 {
   "mode": "approval",
   "title": "Weekly Competitor Pulse from Rerun",

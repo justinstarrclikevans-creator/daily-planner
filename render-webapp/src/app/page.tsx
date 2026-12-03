@@ -2,7 +2,6 @@
 
 import React, { useEffect, useState, useCallback, useMemo, useRef } from 'react';
 import {
-  supabase,
   Task,
   Project,
   Note,
@@ -274,6 +273,12 @@ export default function ProjectPlannerWorkspace() {
     setSyncStatus('syncing');
     try {
       const res = await fetch('/api/desk', { cache: 'no-store' });
+      if (res.status === 401) {
+        // Session expired: full reload so the auth proxy serves the login page.
+        // eslint-disable-next-line @next/next/no-location-assign-relative-destination
+        window.location.href = '/login';
+        return;
+      }
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const json = await res.json();
       if (json.projects && Array.isArray(json.projects) && json.projects.length > 0) {
@@ -304,26 +309,11 @@ export default function ProjectPlannerWorkspace() {
       if (res.ok) {
         const json = await res.json();
         if (Array.isArray(json.notes)) {
-          setNotes(json.notes);
-          return;
+          setNotes(json.notes as Note[]);
         }
       }
-      const { data, error } = await supabase
-        .from('notes')
-        .select('*')
-        .order('updated_at', { ascending: false });
-      if (!error && Array.isArray(data)) {
-        setNotes(data as Note[]);
-      }
     } catch (err) {
-      console.warn('Notes fetch error, trying direct Supabase client:', err);
-      const { data } = await supabase
-        .from('notes')
-        .select('*')
-        .order('updated_at', { ascending: false });
-      if (Array.isArray(data)) {
-        setNotes(data as Note[]);
-      }
+      console.warn('Notes fetch error:', err);
     }
   }, []);
 
@@ -422,28 +412,29 @@ export default function ProjectPlannerWorkspace() {
       agentsReloadTimer = setTimeout(() => loadAgentData(), 350);
     };
 
-    const channel = supabase
-      .channel('planner-realtime-sync')
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'tasks' }, () => {
-        if (tasksReloadTimer) clearTimeout(tasksReloadTimer);
-        tasksReloadTimer = setTimeout(() => loadData(), 400);
-      })
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'notes' }, () => {
-        if (notesReloadTimer) clearTimeout(notesReloadTimer);
-        notesReloadTimer = setTimeout(() => loadNotes(), 400);
-      })
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'agent_jobs' }, scheduleAgentsReload)
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'agent_ventures' }, scheduleAgentsReload)
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'agent_settings' }, () => {
-        scheduleAgentsReload();
-        loadSynapseAnchor();
-      })
-      .subscribe();
+    // Polling replaces the old browser-side Supabase Realtime subscription: the
+    // browser no longer holds any Supabase key (RLS denies anon), so changes made
+    // by the Mac daemon / webhooks are picked up by periodic refetches instead.
+    const POLL_MS = 20000;
+    const refreshAll = () => {
+      if (document.visibilityState !== 'visible') return;
+      if (tasksReloadTimer) clearTimeout(tasksReloadTimer);
+      tasksReloadTimer = setTimeout(() => loadData(), 0);
+      if (notesReloadTimer) clearTimeout(notesReloadTimer);
+      notesReloadTimer = setTimeout(() => loadNotes(), 0);
+      scheduleAgentsReload();
+      loadSynapseAnchor();
+    };
+    const pollTimer = setInterval(refreshAll, POLL_MS);
+    document.addEventListener('visibilitychange', refreshAll);
+    window.addEventListener('focus', refreshAll);
     return () => {
       if (tasksReloadTimer) clearTimeout(tasksReloadTimer);
       if (notesReloadTimer) clearTimeout(notesReloadTimer);
       if (agentsReloadTimer) clearTimeout(agentsReloadTimer);
-      supabase.removeChannel(channel);
+      clearInterval(pollTimer);
+      document.removeEventListener('visibilitychange', refreshAll);
+      window.removeEventListener('focus', refreshAll);
     };
   }, [loadData, loadNotes, loadAgentData, loadSynapseAnchor]);
 
@@ -1412,27 +1403,6 @@ export default function ProjectPlannerWorkspace() {
           }
         } catch {}
 
-        if (!createdNote) {
-          const nowIso = new Date().toISOString();
-          const { data } = await supabase
-            .from('notes')
-            .insert([
-              {
-                id: crypto.randomUUID(),
-                title,
-                content,
-                folder,
-                source: 'task-export',
-                created_at: nowIso,
-                updated_at: nowIso,
-              },
-            ])
-            .select();
-          if (Array.isArray(data) && data[0]) {
-            createdNote = data[0] as Note;
-          }
-        }
-
         if (createdNote) {
           setNotes((prev) => [createdNote!, ...prev]);
           savedTitle = createdNote.title;
@@ -1458,17 +1428,6 @@ export default function ProjectPlannerWorkspace() {
             updatedNote = json.note || null;
           }
         } catch {}
-
-        if (!updatedNote) {
-          const { data } = await supabase
-            .from('notes')
-            .update({ content: nextContent, updated_at: new Date().toISOString() })
-            .eq('id', existing.id)
-            .select();
-          if (Array.isArray(data) && data[0]) {
-            updatedNote = data[0] as Note;
-          }
-        }
 
         if (updatedNote) {
           setNotes((prev) =>

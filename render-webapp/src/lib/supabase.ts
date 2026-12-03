@@ -1,12 +1,10 @@
-import { createClient } from '@supabase/supabase-js';
 import fallbackRaw from './fallback-todos.json';
 import fallbackCalendarRaw from './fallback-calendar.json';
 import taggingRules from './tagging-rules.json';
 
-const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL || 'https://irlqhowgimaxmnpiocmp.supabase.co';
-const supabaseAnonKey = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY || 'sb_publishable_jpHLDOeJ9TqWdA-esBVqyA_v3u9C7Ay';
-
-export const supabase = createClient(supabaseUrl, supabaseAnonKey);
+// Shared types/helpers only. The browser never talks to Supabase directly: all
+// data access goes through authenticated /api routes using the server-side
+// service role key (src/lib/supabaseServer.ts).
 
 export type Subtask = {
   id: string;

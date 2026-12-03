@@ -2,7 +2,11 @@ require('dotenv').config();
 const { GoogleGenAI } = require('@google/genai');
 
 async function run() {
-    const apiKey = process.env.GEMINI_API_KEY || Buffer.from("QVEuQWI4Uk42SVhCUU85RUc5RE1BV2NDa282M19nWFh5b2lNZmNxcE9Ka21jeWNPWVF6WkE=", "base64").toString("utf-8");
+    const apiKey = process.env.GEMINI_API_KEY;
+    if (!apiKey) {
+        console.error("Set GEMINI_API_KEY in mac-daemon/.env");
+        process.exit(1);
+    }
     const ai = new GoogleGenAI({ apiKey });
     try {
         const response = await ai.models.generateContent({

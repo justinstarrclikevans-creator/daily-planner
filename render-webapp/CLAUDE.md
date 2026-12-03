@@ -44,5 +44,7 @@ The service is configured via `render.yaml` (`rootDir: render-webapp`):
 ### Required Environment Variables
 Set the following in the Render dashboard or `.env`:
 - `SUPABASE_URL` (or `NEXT_PUBLIC_SUPABASE_URL`)
-- `SUPABASE_SERVICE_ROLE_KEY` (or `SUPABASE_ANON_KEY`)
+- `SUPABASE_SERVICE_ROLE_KEY` (required; there is no anon-key fallback)
+- `APP_PASSWORD`, `SESSION_SECRET`, `DAEMON_API_TOKEN` (login + machine auth; see `../SECURITY_SETUP.md`)
+- `LETTERLY_WEBHOOK_SECRET`, `RERUN_CALLBACK_SECRET` (webhooks reject requests when unset)
 - `GEMINI_API_KEY`

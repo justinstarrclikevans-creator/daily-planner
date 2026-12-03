@@ -7,7 +7,6 @@ import {
   KnowledgePromotePayload,
   KnowledgeTargetRepo,
   Note,
-  supabase,
 } from '@/lib/supabase';
 import {
   FileText,
@@ -244,22 +243,6 @@ export default function NotesWorkspace({
             savedNote = json.note || null;
           }
         } catch {}
-
-        if (!savedNote) {
-          const { data } = await supabase
-            .from('notes')
-            .update({
-              title: titleToSave,
-              folder: folderToSave,
-              content: contentToSave,
-              updated_at: new Date().toISOString(),
-            })
-            .eq('id', noteId)
-            .select();
-          if (Array.isArray(data) && data[0]) {
-            savedNote = data[0] as Note;
-          }
-        }
 
         if (savedNote) {
           onNotesChange((prev) =>

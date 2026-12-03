@@ -10,7 +10,18 @@ services:
     envVars:
       - key: NEXT_PUBLIC_SUPABASE_URL
         value: https://irlqhowgimaxmnpiocmp.supabase.co
-      - key: NEXT_PUBLIC_SUPABASE_ANON_KEY
-        value: sb_publishable_jpHLDOeJ9TqWdA-esBVqyA_v3u9C7Ay
+      # Secrets: set these in the Render dashboard (see SECURITY_SETUP.md).
+      - key: SUPABASE_SERVICE_ROLE_KEY
+        sync: false
+      - key: APP_PASSWORD
+        sync: false
+      - key: SESSION_SECRET
+        sync: false
+      - key: DAEMON_API_TOKEN
+        sync: false
+      - key: LETTERLY_WEBHOOK_SECRET
+        sync: false
+      - key: RERUN_CALLBACK_SECRET
+        sync: false
       - key: NODE_VERSION
         value: 20.18.0
