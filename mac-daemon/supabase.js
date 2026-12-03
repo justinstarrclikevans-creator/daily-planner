@@ -102,7 +102,7 @@ async function syncTaskToSupabase(task, appleReminderId = null) {
         };
 
         // Check if task already exists by apple_reminder_id or exact title
-        let query = supabase.from('tasks').select('id');
+        let query = supabase.from('tasks').select('id, list_name, due_date, project_id, in_play_queue');
         if (appleReminderId) {
             query = query.eq('apple_reminder_id', appleReminderId);
         } else {
@@ -112,9 +112,22 @@ async function syncTaskToSupabase(task, appleReminderId = null) {
         const { data: existing } = await query;
 
         if (existing && existing.length > 0) {
+            const prev = existing[0];
+            const updatePayload = { ...baseTaskPayload };
+            const prevIsArea = String(prev.list_name || '').trim().toLowerCase().startsWith('area:');
+            const incomingIsArea = String(task.listName || '').trim().toLowerCase().startsWith('area:');
+            if (prevIsArea && !incomingIsArea) {
+                updatePayload.list_name = prev.list_name;
+            }
+            if (!task.dueDate && prev.due_date) {
+                updatePayload.due_date = prev.due_date;
+            }
+            if (!inPlayQueue && prev.in_play_queue) {
+                updatePayload.in_play_queue = prev.in_play_queue;
+            }
             const { data, error } = await supabase
                 .from('tasks')
-                .update(baseTaskPayload)
+                .update(updatePayload)
                 .eq('id', existing[0].id)
                 .select();
             if (error) {

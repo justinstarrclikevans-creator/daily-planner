@@ -19,6 +19,12 @@ import {
   SynapseAnchorState,
   getEasternDateKey,
 } from '@/lib/supabase';
+import {
+  WORK_AREAS,
+  WorkAreaId,
+  classifyTaskArea,
+  formatAreaListName,
+} from '@/lib/workAreas';
 import NotesWorkspace from '@/components/NotesWorkspace';
 import AICeoWorkspace from '@/components/AICeoWorkspace';
 import SynapseAnchorBanner from '@/components/SynapseAnchorBanner';
@@ -38,14 +44,43 @@ import {
   Search,
   CheckCircle2,
   AlertTriangle,
-  Pencil,
   Undo2,
   FileText,
-  Wand2,
   Menu,
   Bot,
   ChevronRight,
+  Code2,
+  Mail,
+  MessageSquare,
+  Phone,
+  ClipboardList,
+  PenLine,
+  Home,
+  Inbox,
 } from 'lucide-react';
+
+function renderAreaIcon(areaId: WorkAreaId, className: string = 'h-3.5 w-3.5') {
+  switch (areaId) {
+    case 'coding':
+      return <Code2 className={className} />;
+    case 'emails':
+      return <Mail className={className} />;
+    case 'slack':
+      return <MessageSquare className={className} />;
+    case 'calls':
+      return <Phone className={className} />;
+    case 'admin':
+      return <ClipboardList className={className} />;
+    case 'research':
+      return <Search className={className} />;
+    case 'writing':
+      return <PenLine className={className} />;
+    case 'personal':
+      return <Home className={className} />;
+    default:
+      return <Inbox className={className} />;
+  }
+}
 
 type ActiveModal = 'none' | 'transcript_plan' | 'focus_mode';
 
@@ -180,20 +215,13 @@ export default function ProjectPlannerWorkspace() {
   const [noteCompleteTask, setNoteCompleteTask] = useState<boolean>(false);
   const [isSavingTaskToNote, setIsSavingTaskToNote] = useState<boolean>(false);
   const [notes, setNotes] = useState<Note[]>([]);
-  const [selectedProjectFilter, setSelectedProjectFilter] = useState<string>('all'); // 'all' | 'general' | project.id
+  const [selectedAreaFilter, setSelectedAreaFilter] = useState<'all' | WorkAreaId>('all');
   const [taskSearch, setTaskSearch] = useState<string>('');
   const [showCalendarPane, setShowCalendarPane] = useState<boolean>(true);
   const [timelineDayBucket, setTimelineDayBucket] = useState<'today' | 'tomorrow' | 'later'>('today');
 
-  // Project Creation / Inline Editing
-  const [newProjectName, setNewProjectName] = useState<string>('');
-  const [editingProjectId, setEditingProjectId] = useState<string | null>(null);
-  const [editingProjectTitle, setEditingProjectTitle] = useState<string>('');
-  const [editingInstructionsId, setEditingInstructionsId] = useState<string | null>(null);
-  const [editingInstructionsText, setEditingInstructionsText] = useState<string>('');
-
-  // Inline Task Creation per Project Group
-  const [addingInProjectId, setAddingInProjectId] = useState<string | null>(null);
+  // Inline Task Creation per Work Area
+  const [addingInAreaId, setAddingInAreaId] = useState<WorkAreaId | null>(null);
   const [newTaskTitle, setNewTaskTitle] = useState<string>('');
 
   // Task Detail Modal / Inspector
@@ -507,6 +535,12 @@ export default function ProjectPlannerWorkspace() {
             return {
               ...t,
               ...updates,
+              listName:
+                updates.list_name !== undefined
+                  ? updates.list_name
+                  : updates.listName !== undefined
+                  ? updates.listName
+                  : t.listName,
               projectId:
                 updates.project_id !== undefined
                   ? updates.project_id
@@ -556,7 +590,7 @@ export default function ProjectPlannerWorkspace() {
     []
   );
 
-  // Project Helpers
+  // Project Helpers (used by AICeoWorkspace ventures)
   const generalProject = useMemo(
     () =>
       projects.find((p) => p.slug === 'general' || p.name.toLowerCase() === 'general') ||
@@ -569,94 +603,11 @@ export default function ProjectPlannerWorkspace() {
     [projects, generalProject]
   );
 
-  const getTaskProject = useCallback(
-    (task: Task): Project => {
-      if (task.projectId) {
-        const found = projects.find((p) => p.id === task.projectId);
-        if (found) return found;
-      }
-      return generalProject;
+  const handleAssignTaskArea = useCallback(
+    async (task: Task, areaId: WorkAreaId) => {
+      await patchTask(task.id, { list_name: formatAreaListName(areaId) });
     },
-    [projects, generalProject]
-  );
-
-  const handleCreateProject = useCallback(
-    async (name: string, instructions: string = '') => {
-      const clean = name.trim();
-      if (!clean) return null;
-
-      const existing = projects.find(
-        (p) => p.name.toLowerCase() === clean.toLowerCase()
-      );
-      if (existing) return existing;
-
-      try {
-        const res = await fetch('/api/projects', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ name: clean, instructions }),
-        });
-        const json = await res.json();
-        if (json.projects && Array.isArray(json.projects)) {
-          setProjects(json.projects);
-        } else if (json.project) {
-          setProjects((prev) => [...prev, json.project]);
-        }
-        setNewProjectName('');
-        return json.project || null;
-      } catch (err) {
-        console.error('Error creating project:', err);
-        return null;
-      }
-    },
-    [projects]
-  );
-
-  const handleRenameProject = useCallback(async (projectId: string, newName: string) => {
-    const clean = newName.trim();
-    setEditingProjectId(null);
-    if (!clean) return;
-
-    setProjects((prev) =>
-      prev.map((p) => (p.id === projectId ? { ...p, name: clean } : p))
-    );
-    try {
-      await fetch('/api/projects', {
-        method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ id: projectId, name: clean }),
-      });
-    } catch (err) {
-      console.error('Error renaming project:', err);
-    }
-  }, []);
-
-  const handleSaveProjectInstructions = useCallback(
-    async (projectId: string, instructions: string) => {
-      setEditingInstructionsId(null);
-      setProjects((prev) =>
-        prev.map((p) => (p.id === projectId ? { ...p, instructions } : p))
-      );
-      try {
-        await fetch('/api/projects', {
-          method: 'PATCH',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ id: projectId, instructions }),
-        });
-      } catch (err) {
-        console.error('Error updating project instructions:', err);
-      }
-    },
-    []
-  );
-
-  const handleAssignTaskProject = useCallback(
-    async (task: Task, targetProjectId: string | null) => {
-      const normalizedId =
-        !targetProjectId || targetProjectId === generalProject.id ? null : targetProjectId;
-      await patchTask(task.id, { project_id: normalizedId });
-    },
-    [generalProject.id, patchTask]
+    [patchTask]
   );
 
   // Date Helpers
@@ -915,12 +866,12 @@ export default function ProjectPlannerWorkspace() {
     [patchTask, scheduleCompletionFlush]
   );
 
-  // Create Task inside a Project Group
-  const handleCreateTaskInProject = useCallback(
-    async (projectId: string) => {
+  // Create Task inside a Work Area
+  const handleCreateTaskInArea = useCallback(
+    async (areaId: WorkAreaId) => {
       const raw = newTaskTitle.trim();
       if (!raw) {
-        setAddingInProjectId(null);
+        setAddingInAreaId(null);
         return;
       }
 
@@ -931,7 +882,7 @@ export default function ProjectPlannerWorkspace() {
       }
 
       const titleClean = cleanTaskTitle(raw.replace(/\b\d+m\b/gi, '').trim());
-      const normalizedProjId = projectId === generalProject.id ? null : projectId;
+      const areaListName = formatAreaListName(areaId);
 
       const desc = buildTaskDescription({
         cleanNotes: '',
@@ -944,10 +895,10 @@ export default function ProjectPlannerWorkspace() {
       const tempId = crypto.randomUUID();
       const created: Task = {
         id: tempId,
-        projectId: normalizedProjId,
+        projectId: null,
         title: titleClean,
         description: desc,
-        listName: 'General',
+        listName: areaListName,
         status: 'pending',
         dueDate: null,
         estimatedMinutes: duration,
@@ -960,7 +911,7 @@ export default function ProjectPlannerWorkspace() {
 
       setTasks((prev) => [created, ...prev]);
       setNewTaskTitle('');
-      setAddingInProjectId(null);
+      setAddingInAreaId(null);
 
       try {
         await fetch('/api/desk', {
@@ -968,10 +919,10 @@ export default function ProjectPlannerWorkspace() {
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             id: tempId,
-            project_id: normalizedProjId,
+            project_id: null,
             title: titleClean,
             description: desc,
-            list_name: 'General',
+            list_name: areaListName,
             status: 'pending',
             due_date: null,
             estimated_minutes: duration,
@@ -984,7 +935,7 @@ export default function ProjectPlannerWorkspace() {
         console.error('Error creating task:', err);
       }
     },
-    [newTaskTitle, generalProject.id]
+    [newTaskTitle]
   );
 
   // Quick-add directly at a 15-minute calendar slot
@@ -1000,12 +951,8 @@ export default function ProjectPlannerWorkspace() {
         0
       );
       const due = slotDate.toISOString();
-      const targetProjId =
-        selectedProjectFilter !== 'all' &&
-        selectedProjectFilter !== 'general' &&
-        selectedProjectFilter !== generalProject.id
-          ? selectedProjectFilter
-          : null;
+      const targetListName =
+        selectedAreaFilter !== 'all' ? formatAreaListName(selectedAreaFilter) : 'General';
 
       const desc = buildTaskDescription({
         cleanNotes: '',
@@ -1018,10 +965,10 @@ export default function ProjectPlannerWorkspace() {
       const tempId = crypto.randomUUID();
       const created: Task = {
         id: tempId,
-        projectId: targetProjId,
+        projectId: null,
         title: 'New scheduled task',
         description: desc,
-        listName: 'General',
+        listName: targetListName,
         status: 'pending',
         dueDate: due,
         estimatedMinutes: 15,
@@ -1041,10 +988,10 @@ export default function ProjectPlannerWorkspace() {
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             id: tempId,
-            project_id: targetProjId,
+            project_id: null,
             title: created.title,
             description: desc,
-            list_name: 'General',
+            list_name: targetListName,
             status: 'pending',
             due_date: due,
             estimated_minutes: 15,
@@ -1057,7 +1004,7 @@ export default function ProjectPlannerWorkspace() {
         console.error('Error creating slot task:', err);
       }
     },
-    [activeTimelineDate, timelineDayBucket, selectedProjectFilter, generalProject.id]
+    [activeTimelineDate, timelineDayBucket, selectedAreaFilter]
   );
 
   // Delete Task or Calendar Event
@@ -1147,36 +1094,11 @@ export default function ProjectPlannerWorkspace() {
           throw new Error(json.error || 'Failed to run planner');
         }
 
-        // 1. Create any new projects mentioned
-        const updatedProjectList = [...projects];
-        for (const np of json.newProjects || []) {
-          if (!np?.name) continue;
-          const exists = updatedProjectList.find(
-            (p) => p.name.toLowerCase() === String(np.name).toLowerCase()
-          );
-          if (!exists) {
-            const createdProj = await handleCreateProject(np.name, np.instructions || '');
-            if (createdProj) updatedProjectList.push(createdProj);
-          }
-        }
-
-        const resolveProjectId = (projName?: string | null): string | null | undefined => {
-          if (!projName) return undefined;
-          const lower = projName.toLowerCase().trim();
-          if (lower === 'general') return null;
-          const found = updatedProjectList.find((p) => p.name.toLowerCase() === lower);
-          return found ? found.id : undefined;
-        };
-
-        // 2. Apply task updates (project assignment, timebox slot, or unscheduling back to open)
+        // 1. Apply task updates (timebox slot, duration, or unscheduling back to open)
         for (const upd of json.taskUpdates || []) {
           const targetTask = tasks.find((t) => t.id === upd.taskId);
           if (!targetTask) continue;
           const patchPayload: Record<string, any> = {};
-          const resolvedProjId = resolveProjectId(upd.projectName);
-          if (resolvedProjId !== undefined) {
-            patchPayload.project_id = resolvedProjId;
-          }
           if (upd.dueDate !== undefined) {
             patchPayload.due_date = upd.dueDate;
             patchPayload.in_play_queue = Boolean(upd.dueDate);
@@ -1189,11 +1111,10 @@ export default function ProjectPlannerWorkspace() {
           }
         }
 
-        // 3. Create any brand-new tasks extracted from transcript
+        // 2. Create any brand-new tasks extracted from transcript
         for (const nt of json.newTasks || []) {
           if (!nt?.title) continue;
           const newId = crypto.randomUUID();
-          const projId = resolveProjectId(nt.projectName) ?? null;
           const mins = Math.max(5, Number(nt.estimatedMinutes || 15));
           const titleClean = cleanTaskTitle(nt.title);
           const desc = buildTaskDescription({
@@ -1205,7 +1126,7 @@ export default function ProjectPlannerWorkspace() {
           });
           const createdTask: Task = {
             id: newId,
-            projectId: projId,
+            projectId: null,
             title: titleClean,
             description: desc,
             listName: 'General',
@@ -1224,7 +1145,7 @@ export default function ProjectPlannerWorkspace() {
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
               id: newId,
-              project_id: projId,
+              project_id: null,
               title: titleClean,
               description: desc,
               list_name: 'General',
@@ -1249,7 +1170,7 @@ export default function ProjectPlannerWorkspace() {
         setIsPlanningTranscript(false);
       }
     },
-    [transcriptText, projects, tasks, calendarEvents, now, handleCreateProject, patchTask]
+    [transcriptText, projects, tasks, calendarEvents, now, patchTask]
   );
 
   // Auto-Slot Unscheduled Today/Open Tasks into Free 15m/5m Calendar Gaps
@@ -1340,17 +1261,43 @@ export default function ProjectPlannerWorkspace() {
     });
   }, [tasks, taskSearch]);
 
-  // Ordered Project Groups: General first, then user-created projects
+  // Ordered Projects (for AICeoWorkspace)
   const orderedProjects = useMemo(
     () => [generalProject, ...customProjects],
     [generalProject, customProjects]
   );
 
-  const visibleProjectGroups = useMemo(() => {
-    if (selectedProjectFilter === 'all') return orderedProjects;
-    if (selectedProjectFilter === 'general') return [generalProject];
-    return orderedProjects.filter((p) => p.id === selectedProjectFilter);
-  }, [selectedProjectFilter, orderedProjects, generalProject]);
+  // Group Open Tasks by Work Area (Coding, Emails, Phone Calls, etc.)
+  const tasksByArea = useMemo(() => {
+    const grouped: Record<WorkAreaId, Task[]> = {
+      coding: [],
+      emails: [],
+      slack: [],
+      calls: [],
+      admin: [],
+      research: [],
+      writing: [],
+      personal: [],
+      other: [],
+    };
+    for (const t of openTasks) {
+      const area = classifyTaskArea(t);
+      grouped[area.id].push(t);
+    }
+    return grouped;
+  }, [openTasks]);
+
+  const visibleAreas = useMemo(() => {
+    if (selectedAreaFilter !== 'all') {
+      const found = WORK_AREAS.find((a) => a.id === selectedAreaFilter);
+      return found ? [found] : WORK_AREAS;
+    }
+    if (draggedTaskId) {
+      return WORK_AREAS;
+    }
+    const nonEmpty = WORK_AREAS.filter((a) => tasksByArea[a.id].length > 0);
+    return nonEmpty.length > 0 ? nonEmpty : [WORK_AREAS[0]];
+  }, [selectedAreaFilter, draggedTaskId, tasksByArea]);
 
   // Inspector Task (supports both tasks and calendar events)
   const inspectingTask = useMemo(() => {
@@ -1387,7 +1334,7 @@ export default function ProjectPlannerWorkspace() {
 
   const formatTaskAsNoteBlock = useCallback(
     (task: Task, includeHeading: boolean = true) => {
-      const proj = getTaskProject(task);
+      const area = classifyTaskArea(task);
       const cleanNotes = extractCleanNotes(task.description);
       const lines: string[] = [];
 
@@ -1396,7 +1343,7 @@ export default function ProjectPlannerWorkspace() {
       }
 
       const meta: string[] = [];
-      if (proj?.name) meta.push(`Project: ${proj.name}`);
+      if (area?.name) meta.push(`Area: ${area.name}`);
       meta.push(`Status: ${task.status}`);
       meta.push(`Duration: ${task.estimatedMinutes || 15}m`);
       if (task.dueDate) {
@@ -1423,21 +1370,20 @@ export default function ProjectPlannerWorkspace() {
 
       return lines.join('\n').trim();
     },
-    [getTaskProject]
+    []
   );
 
   const openSendTaskToNoteModal = useCallback(
     (task: Task) => {
-      const proj = getTaskProject(task);
       setNoteTargetTaskId(task.id);
       setNoteActionMode('new');
       setNoteNewTitle(task.title);
-      setNoteNewFolder(proj.name && proj.name !== 'General' ? proj.name : 'Notes');
+      setNoteNewFolder('Notes');
       setNoteExistingId(notes[0]?.id || '');
       setNoteExistingSearch('');
       setNoteCompleteTask(false);
     },
-    [getTaskProject, notes]
+    [notes]
   );
 
   const handleSaveTaskToNote = useCallback(async () => {
@@ -1700,7 +1646,7 @@ export default function ProjectPlannerWorkspace() {
 
   // Render Task Card inside Project Group
   const renderTaskCard = (task: Task) => {
-    const taskProj = getTaskProject(task);
+    const taskArea = classifyTaskArea(task);
     const timeboxed = isTimeboxedDate(task.dueDate);
     const isCompleting = Boolean(completingTaskIds[task.id]);
     const displayMinutes =
@@ -1811,29 +1757,29 @@ export default function ProjectPlannerWorkspace() {
           </div>
         </div>
 
-        {/* Footer: Project Selector + Scheduled Slot Badge (with Move back to Open) + Duration */}
+        {/* Footer: Work Area Selector + Scheduled Slot Badge (with Move back to Open) + Duration */}
         <div
           className="mt-2.5 pl-6 flex items-center justify-between gap-2 text-[11px]"
           onClick={(e) => e.stopPropagation()}
         >
           <div className="flex items-center gap-2 min-w-0 flex-wrap">
-            {/* Project Assignment Selector */}
+            {/* Work Area Assignment Selector */}
             <div className="relative inline-flex items-center">
               <select
-                aria-label="Assign project"
-                value={taskProj.id}
-                onChange={(e) => handleAssignTaskProject(task, e.target.value)}
+                aria-label="Assign area"
+                value={taskArea.id}
+                onChange={(e) => handleAssignTaskArea(task, e.target.value as WorkAreaId)}
                 className="appearance-none bg-white/[0.04] hover:bg-white/[0.08] text-slate-300 rounded-md pl-4 pr-2.5 py-0.5 text-[11px] font-medium cursor-pointer focus:outline-none border border-transparent hover:border-white/10"
               >
-                {orderedProjects.map((proj) => (
-                  <option key={proj.id} value={proj.id} className="bg-[#1B1E26] text-white">
-                    {proj.name}
+                {WORK_AREAS.map((area) => (
+                  <option key={area.id} value={area.id} className="bg-[#1B1E26] text-white">
+                    {area.name}
                   </option>
                 ))}
               </select>
               <span
                 className="absolute left-1.5 h-1.5 w-1.5 rounded-full pointer-events-none"
-                style={{ backgroundColor: taskProj.color }}
+                style={{ backgroundColor: taskArea.color }}
               />
             </div>
 
@@ -1903,8 +1849,8 @@ export default function ProjectPlannerWorkspace() {
     const closeDrawer = () => {
       if (isMobile) setMobileMenuOpen(false);
     };
-    const selectProject = (projectId: string) => {
-      setSelectedProjectFilter(projectId);
+    const selectArea = (areaId: 'all' | WorkAreaId) => {
+      setSelectedAreaFilter(areaId);
       if (isMobile) {
         setMobileTab('tasks');
         setActiveWorkspace('tasks');
@@ -1922,11 +1868,11 @@ export default function ProjectPlannerWorkspace() {
 
     return (
       <div className="space-y-1.5">
-        {/* Projects (open by default) */}
+        {/* Work Areas (open by default) */}
         <details open className="group">
           <summary className={sidebarSummaryClass}>
             <ChevronRight className={sidebarChevronClass} aria-hidden="true" />
-            <span className="flex-1">Projects</span>
+            <span className="flex-1">Areas</span>
             <span className="text-[10px] font-normal normal-case tracking-normal text-slate-500">
               {openTasks.length} open
             </span>
@@ -1934,8 +1880,8 @@ export default function ProjectPlannerWorkspace() {
           <div className="mt-1 space-y-0.5">
             <button
               type="button"
-              onClick={() => selectProject('all')}
-              className={rowClass(selectedProjectFilter === 'all')}
+              onClick={() => selectArea('all')}
+              className={rowClass(selectedAreaFilter === 'all')}
             >
               <span className="flex items-center gap-2">
                 <Folder className="h-3.5 w-3.5 text-slate-400" />
@@ -1944,55 +1890,29 @@ export default function ProjectPlannerWorkspace() {
               <span className="text-[10px] text-slate-500">{openTasks.length}</span>
             </button>
 
-            {orderedProjects.map((proj) => {
-              const count = openTasks.filter(
-                (t) => getTaskProject(t).id === proj.id
-              ).length;
-              const isSelected = selectedProjectFilter === proj.id;
+            {WORK_AREAS.map((area) => {
+              const count = tasksByArea[area.id].length;
+              const isSelected = selectedAreaFilter === area.id;
               return (
                 <button
-                  key={proj.id}
+                  key={area.id}
                   type="button"
                   onClick={() =>
-                    selectProject(!isMobile && isSelected ? 'all' : proj.id)
+                    selectArea(!isMobile && isSelected ? 'all' : area.id)
                   }
                   className={rowClass(isSelected)}
                 >
                   <span className="flex items-center gap-2 truncate">
                     <span
                       className="h-2 w-2 rounded-full shrink-0"
-                      style={{ backgroundColor: proj.color }}
+                      style={{ backgroundColor: area.color }}
                     />
-                    <span className="truncate">{proj.name}</span>
+                    <span className="truncate">{area.name}</span>
                   </span>
                   <span className="text-[10px] text-slate-500">{count}</span>
                 </button>
               );
             })}
-
-            {/* Compact type-to-create project input */}
-            <form
-              onSubmit={(e) => {
-                e.preventDefault();
-                if (newProjectName.trim()) {
-                  handleCreateProject(newProjectName);
-                }
-              }}
-              className="pt-1"
-            >
-              <label className="flex items-center gap-1.5 min-h-[36px] bg-[#1B1E26] border border-white/[0.06] focus-within:border-indigo-500/60 rounded-lg px-2 py-1">
-                <Plus className="h-3 w-3 text-slate-500 shrink-0" aria-hidden="true" />
-                <span className="sr-only">New project name</span>
-                <input
-                  type="text"
-                  value={newProjectName}
-                  onChange={(e) => setNewProjectName(e.target.value)}
-                  placeholder="New project"
-                  enterKeyHint="done"
-                  className="w-full bg-transparent text-base md:text-xs text-white placeholder:text-slate-500 focus:outline-none"
-                />
-              </label>
-            </form>
           </div>
         </details>
 
@@ -2015,22 +1935,6 @@ export default function ProjectPlannerWorkspace() {
               <FileText className="h-3.5 w-3.5 text-indigo-400" />
               <span>Paste Transcript / Plan Day</span>
             </button>
-
-            {customProjects.length > 0 && (
-              <button
-                type="button"
-                disabled={isPlanningTranscript}
-                onClick={() => {
-                  closeDrawer();
-                  runTranscriptPlanner('classify_only');
-                }}
-                className={toolClass}
-                title="Use project instructions to sort tasks sitting in General"
-              >
-                <Wand2 className="h-3.5 w-3.5 text-amber-400" />
-                <span>{isPlanningTranscript ? 'Sorting...' : 'Auto-Sort General Tasks'}</span>
-              </button>
-            )}
 
             <button
               type="button"
@@ -2142,7 +2046,7 @@ export default function ProjectPlannerWorkspace() {
         {/* Bottom note */}
         <div className="p-3 border-t border-white/[0.06] text-[10px] text-slate-500">
           <p className="px-1">
-            All new tasks land in General until you create and assign projects.
+            Tasks are automatically grouped by work area. Drag any task to reassign its area.
           </p>
         </div>
       </aside>
@@ -2244,19 +2148,17 @@ export default function ProjectPlannerWorkspace() {
               <SynapseAnchorBanner state={synapseAnchor} onSave={handleUpdateSynapseAnchor} />
             </div>
           </details>
-          {visibleProjectGroups.map((proj) => {
-            const projTasks = openTasks.filter(
-              (t) => getTaskProject(t).id === proj.id
-            );
-            const isGeneral = proj.id === generalProject.id;
-            const isDropHovered = dragOverTarget === `proj-${proj.id}`;
+          {visibleAreas.map((area) => {
+            const areaTasks = tasksByArea[area.id] || [];
+            const isDropHovered = dragOverTarget === `area-${area.id}`;
 
             return (
-              <section
-                key={proj.id}
+              <details
+                key={area.id}
+                open
                 onDragOver={(e) => {
                   e.preventDefault();
-                  setDragOverTarget(`proj-${proj.id}`);
+                  setDragOverTarget(`area-${area.id}`);
                 }}
                 onDragLeave={() => setDragOverTarget(null)}
                 onDrop={(e) => {
@@ -2264,114 +2166,58 @@ export default function ProjectPlannerWorkspace() {
                   setDragOverTarget(null);
                   const id = e.dataTransfer.getData('text/plain') || draggedTaskId;
                   const task = tasks.find((t) => t.id === id);
-                  if (task) handleAssignTaskProject(task, proj.id);
+                  if (task) handleAssignTaskArea(task, area.id);
                 }}
-                className={`rounded-2xl border p-4 transition-colors ${
+                className={`group/area relative rounded-2xl border p-4 transition-colors ${
                   isDropHovered
                     ? 'bg-indigo-950/20 border-indigo-500/50'
                     : 'bg-[#151820]/80 border-white/[0.06]'
                 }`}
               >
-                {/* Project Group Header (Inline Editable Title + Instructions) */}
-                <div className="flex items-start justify-between gap-3 mb-3">
-                  <div className="flex-1 min-w-0 space-y-1">
+                {/* Work Area Group Header (collapsible) */}
+                <summary className="list-none [&::-webkit-details-marker]:hidden cursor-pointer select-none pr-28 rounded-xl focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-400">
+                  <div className="min-w-0 space-y-0.5">
                     <div className="flex items-center gap-2">
+                      <ChevronRight className="h-4 w-4 text-slate-400 shrink-0 transition-transform group-open/area:rotate-90" aria-hidden="true" />
                       <span
                         className="h-2.5 w-2.5 rounded-full shrink-0"
-                        style={{ backgroundColor: proj.color }}
+                        style={{ backgroundColor: area.color }}
                       />
-                      {editingProjectId === proj.id ? (
-                        <input
-                          autoFocus
-                          type="text"
-                          value={editingProjectTitle}
-                          onChange={(e) => setEditingProjectTitle(e.target.value)}
-                          onBlur={() => handleRenameProject(proj.id, editingProjectTitle)}
-                          onKeyDown={(e) => {
-                            if (e.key === 'Enter')
-                              handleRenameProject(proj.id, editingProjectTitle);
-                            if (e.key === 'Escape') setEditingProjectId(null);
-                          }}
-                          className="bg-[#1B1E26] border border-indigo-500/60 rounded px-2 py-0.5 text-sm font-bold text-white focus:outline-none"
-                        />
-                      ) : (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            if (!isGeneral) {
-                              setEditingProjectId(proj.id);
-                              setEditingProjectTitle(proj.name);
-                            }
-                          }}
-                          className={`text-sm font-bold text-white flex items-center gap-1.5 ${
-                            !isGeneral ? 'hover:text-indigo-300 cursor-text' : 'cursor-default'
-                          }`}
-                          title={isGeneral ? 'Default list for unassigned tasks' : 'Click to rename project'}
-                        >
-                          <span>{proj.name}</span>
-                          {!isGeneral && (
-                            <Pencil className="h-3 w-3 text-slate-500 hover:text-indigo-300" />
-                          )}
-                        </button>
-                      )}
+                      <span className="text-slate-400 shrink-0" aria-hidden="true">
+                        {renderAreaIcon(area.id, 'h-3.5 w-3.5')}
+                      </span>
+                      <span className="text-sm font-bold text-white truncate">
+                        {area.name}
+                      </span>
                       <span className="text-xs font-mono text-slate-500">
-                        ({projTasks.length})
+                        ({areaTasks.length})
                       </span>
                     </div>
-
-                    {/* Project Classification Instructions */}
-                    {!isGeneral && (
-                      <div>
-                        {editingInstructionsId === proj.id ? (
-                          <input
-                            autoFocus
-                            type="text"
-                            value={editingInstructionsText}
-                            onChange={(e) => setEditingInstructionsText(e.target.value)}
-                            onBlur={() =>
-                              handleSaveProjectInstructions(proj.id, editingInstructionsText)
-                            }
-                            onKeyDown={(e) => {
-                              if (e.key === 'Enter')
-                                handleSaveProjectInstructions(proj.id, editingInstructionsText);
-                              if (e.key === 'Escape') setEditingInstructionsId(null);
-                            }}
-                            placeholder="Classification instructions (e.g. Tasks mentioning Turn90, First Shift, Apricot)..."
-                            className="w-full max-w-xl bg-[#1B1E26] border border-indigo-500/50 rounded px-2.5 py-1 text-[11px] text-slate-200 focus:outline-none"
-                          />
-                        ) : (
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setEditingInstructionsId(proj.id);
-                              setEditingInstructionsText(proj.instructions || '');
-                            }}
-                            className="text-[11px] text-slate-500 hover:text-slate-300 text-left"
-                          >
-                            {proj.instructions
-                              ? `Rules: ${proj.instructions}`
-                              : '+ Add classification instructions for this project...'}
-                          </button>
-                        )}
-                      </div>
-                    )}
+                    <p className="text-[11px] text-slate-500 pl-6">
+                      {area.description}
+                    </p>
                   </div>
+                </summary>
 
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setAddingInProjectId(proj.id);
-                      setNewTaskTitle('');
-                    }}
-                    className="flex items-center gap-1 px-2.5 py-1 rounded-lg bg-white/[0.05] hover:bg-white/[0.1] text-xs text-slate-300 shrink-0"
-                  >
-                    <Plus className="h-3.5 w-3.5" />
-                    <span>Add Task</span>
-                  </button>
-                </div>
+                {/* Add Task button lives outside <summary> to avoid nested interactive content */}
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    const detailsEl = e.currentTarget.closest('details');
+                    if (detailsEl) detailsEl.open = true;
+                    setAddingInAreaId(area.id);
+                    setNewTaskTitle('');
+                  }}
+                  className="absolute top-4 right-4 flex items-center gap-1 px-2.5 py-1 rounded-lg bg-white/[0.05] hover:bg-white/[0.1] text-xs text-slate-300 shrink-0"
+                >
+                  <Plus className="h-3.5 w-3.5" />
+                  <span>Add Task</span>
+                </button>
+
+                <div className="mt-3">
 
                 {/* Inline Add Task Input */}
-                {addingInProjectId === proj.id && (
+                {addingInAreaId === area.id && (
                   <div className="mb-3 rounded-xl bg-[#1B1E26] border border-indigo-500/50 p-2.5 flex items-center gap-2">
                     <input
                       autoFocus
@@ -2379,18 +2225,18 @@ export default function ProjectPlannerWorkspace() {
                       value={newTaskTitle}
                       onChange={(e) => setNewTaskTitle(e.target.value)}
                       onKeyDown={(e) => {
-                        if (e.key === 'Enter') handleCreateTaskInProject(proj.id);
+                        if (e.key === 'Enter') handleCreateTaskInArea(area.id);
                         if (e.key === 'Escape') {
-                          setAddingInProjectId(null);
+                          setAddingInAreaId(null);
                           setNewTaskTitle('');
                         }
                       }}
-                      placeholder={`Add task to ${proj.name} (e.g. Follow up with team 20m)...`}
+                      placeholder={`Add task to ${area.name} (e.g. Follow up with team 20m)...`}
                       className="flex-1 bg-transparent text-xs text-white placeholder:text-slate-500 focus:outline-none"
                     />
                     <button
                       type="button"
-                      onClick={() => handleCreateTaskInProject(proj.id)}
+                      onClick={() => handleCreateTaskInArea(area.id)}
                       className="px-2.5 py-1 rounded bg-indigo-600 text-white text-[11px] font-semibold"
                     >
                       Add
@@ -2398,7 +2244,7 @@ export default function ProjectPlannerWorkspace() {
                     <button
                       type="button"
                       onClick={() => {
-                        setAddingInProjectId(null);
+                        setAddingInAreaId(null);
                         setNewTaskTitle('');
                       }}
                       className="px-2 py-1 text-[11px] text-slate-400 hover:text-white"
@@ -2409,16 +2255,17 @@ export default function ProjectPlannerWorkspace() {
                 )}
 
                 {/* Task Cards Grid */}
-                {projTasks.length > 0 ? (
+                {areaTasks.length > 0 ? (
                   <div className="grid grid-cols-1 xl:grid-cols-2 gap-2.5">
-                    {projTasks.map((t) => renderTaskCard(t))}
+                    {areaTasks.map((t) => renderTaskCard(t))}
                   </div>
                 ) : (
                   <div className="text-xs text-slate-500 py-3 px-2 border border-dashed border-white/[0.05] rounded-xl text-center">
-                    No open tasks in {proj.name}. Drag a task here or click Add Task.
+                    No open tasks in {area.name}. Drag a task here or click Add Task.
                   </div>
                 )}
-              </section>
+                </div>
+              </details>
             );
           })}
         </div>
@@ -2627,7 +2474,7 @@ export default function ProjectPlannerWorkspace() {
                     : Math.max(5, t.estimatedMinutes || 15);
                 const heightPx = Math.max(16, effectiveMinutes * PX_PER_MINUTE);
 
-                const taskProj = getTaskProject(t);
+                const taskArea = classifyTaskArea(t);
                 const isMeeting = isCalendarMeetingTask(t);
                 const isBeingResized = resizingState?.taskId === t.id;
                 const totalCols = Math.max(1, t.totalCols || 1);
@@ -2659,7 +2506,7 @@ export default function ProjectPlannerWorkspace() {
                       left: leftCalc,
                       width: widthCalc,
                       borderLeftWidth: '3px',
-                      borderLeftColor: isMeeting ? '#38BDF8' : taskProj.color,
+                      borderLeftColor: isMeeting ? '#38BDF8' : taskArea.color,
                     }}
                     className={`group/block absolute z-10 hover:z-40 rounded-lg border px-2 flex flex-col justify-between overflow-hidden transition-shadow cursor-grab active:cursor-grabbing ${
                       draggedTaskId && draggedTaskId !== t.id
@@ -2743,7 +2590,7 @@ export default function ProjectPlannerWorkspace() {
                     {effectiveMinutes >= 20 && (
                       <div className="text-[9px] font-mono text-slate-400 pb-1 truncate">
                         {formatTimeRange(effectiveDueIso, effectiveMinutes)} •{' '}
-                        {isMeeting ? 'Calendar' : taskProj.name}
+                        {isMeeting ? 'Calendar' : taskArea.name}
                       </div>
                     )}
 
@@ -2792,7 +2639,7 @@ export default function ProjectPlannerWorkspace() {
                     Plan or Adjust Day from Letterly Transcript
                   </h2>
                   <p className="text-xs text-slate-400">
-                    Paste your voice transcript to build today&apos;s schedule, create/assign projects, or move missed tasks back to open.
+                    Paste your voice transcript to build today&apos;s schedule, add new tasks, or move missed tasks back to open.
                   </p>
                 </div>
               </div>
@@ -2808,9 +2655,9 @@ export default function ProjectPlannerWorkspace() {
             <div className="p-6 space-y-4 overflow-y-auto">
               <div className="grid grid-cols-3 gap-2 text-[11px]">
                 <div className="rounded-xl bg-[#12141A] border border-white/[0.06] p-2.5">
-                  <div className="text-slate-500">Projects</div>
+                  <div className="text-slate-500">Active Areas</div>
                   <div className="text-sm font-bold text-white mt-0.5">
-                    {orderedProjects.length}
+                    {WORK_AREAS.filter((a) => tasksByArea[a.id].length > 0).length}
                   </div>
                 </div>
                 <div className="rounded-xl bg-[#12141A] border border-white/[0.06] p-2.5">
@@ -2885,15 +2732,15 @@ export default function ProjectPlannerWorkspace() {
               <div className="flex items-center gap-2">
                 {!isCalendarMeetingTask(inspectingTask) && (
                   <select
-                    value={getTaskProject(inspectingTask).id}
+                    value={classifyTaskArea(inspectingTask).id}
                     onChange={(e) =>
-                      handleAssignTaskProject(inspectingTask, e.target.value)
+                      handleAssignTaskArea(inspectingTask, e.target.value as WorkAreaId)
                     }
                     className="bg-white/[0.06] text-xs font-medium text-slate-200 rounded-lg px-2.5 py-1 focus:outline-none"
                   >
-                    {orderedProjects.map((proj) => (
-                      <option key={proj.id} value={proj.id} className="bg-[#181B23]">
-                        {proj.name}
+                    {WORK_AREAS.map((area) => (
+                      <option key={area.id} value={area.id} className="bg-[#181B23]">
+                        {area.name}
                       </option>
                     ))}
                   </select>
@@ -3167,10 +3014,10 @@ export default function ProjectPlannerWorkspace() {
                 <span
                   className="h-2 w-2 rounded-full"
                   style={{
-                    backgroundColor: getTaskProject(activeFocusTask).color,
+                    backgroundColor: classifyTaskArea(activeFocusTask).color,
                   }}
                 />
-                <span>{getTaskProject(activeFocusTask).name}</span>
+                <span>{classifyTaskArea(activeFocusTask).name}</span>
               </div>
 
               {(() => {
