@@ -440,7 +440,6 @@ function buildTrainingPrompt({ scope, center, dateStr, classroom, caseMgmt, drop
         const missingLine = `No valid recording uploaded for ${classDate}.`;
         const amLine = coverage.amCount > 0 ? '(1 plain-English sentence summarizing the Morning class)' : missingLine;
         const pmLine = coverage.pmCount > 0 ? '(1 plain-English sentence summarizing the Afternoon class)' : missingLine;
-        const shiftTags = [coverage.amCount > 0 ? '[MM:SS] (AM)' : '', coverage.pmCount > 0 ? '[MM:SS] (PM)' : ''].filter(Boolean).join(' and ');
         return `You are the Turn90 & SYNAPSE training lead writing Justin Evans's Classroom Feedback report for the ${center} center for classes held on ${classDate}.
 Scope this report STRICTLY to ${center} classroom facilitation on ${classDate}. Never discuss older dates, other centers or case management.
 
@@ -448,6 +447,7 @@ ${groundingRules()}
 - Classroom facilitation is qualitative only: zero numeric scores, ratings, percentages or rankings.
 - Zero example leakage: never cite examples, names or dialogue from manuals, skills or reference documents — only from the evaluations below.
 - "briefMarkdown" is clean prose Markdown only: zero code blocks, zero JSON.
+- OVERRIDE ON QUOTES FOR THIS BRIEF: Do NOT include verbatim transcript quotes, [MM:SS] timestamps, dialogue excerpts, or specific examples in this brief. Justin will ask for examples via Q&A if he needs them.
 
 FORMAT "briefMarkdown" EXACTLY with this structure (keep the first four lines verbatim except the parenthetical placeholders):
 # Classroom Feedback — ${center} (${classDate})
@@ -455,22 +455,27 @@ FORMAT "briefMarkdown" EXACTLY with this structure (keep the first four lines ve
 - **Morning (AM):** ${amLine}
 - **Afternoon (PM):** ${pmLine}
 
-## Full-Day Summary (Both Classes)
-(2-4 sentences across both classes)
-## What Went Well
-(bullets)
-## How to Improve (Do's & Don'ts)
-(Do / Don't bullets)
-## Quick Coaching Focus for Today
-(1 focus, 1-2 sentences)
+## Overview
+(2-3 plain-English sentences summarizing both classes)
 
-Cover Neutrality / Group Pivot, Script Adherence, SYNAPSE Core Practices, Pro-Social Modeling (Classroom Facilitation vs. Role-Play), and Facilitator Talk-Time.
-Support claims with verbatim quotes formatted as ${shiftTags || '[MM:SS] (AM) / [MM:SS] (PM)'} "quote", copied exactly from the evaluations below (6-35 words each). Every row's "shift" field tells you which class it came from. Never invent or alter a timestamp or quote — if unsure, leave the quote out.
+## Do's (What Went Well)
+- (short, simple plain-English statements — 1 line each)
+
+## Don'ts (What Needs Work)
+- (short, simple plain-English statements — 1 line each)
+
+## Quick Coaching Focus for Today
+(1 short sentence)
+
+STYLE RULES FOR DO'S AND DON'TS:
+- Write each Do and Don't as a single short, plain statement (roughly 4–12 words) naming what happened directly — e.g., "Diyoung spoke too much", "Roleplays did not happen", "Facilitator used confusing questions", "Facilitator did not pivot to group".
+- Do NOT include quotes, [MM:SS] timestamps, multi-sentence explanations, or specific dialogue examples.
+- Ground every bullet strictly in the evaluations below: evaluate Neutrality / Group Pivot, Script Adherence, SYNAPSE Core Practices, Pro-Social Modeling (Classroom Facilitation vs. Role-Play), and Facilitator Talk-Time when evidenced; never invent issues.
 
 ${CHECKIN_INSTRUCTIONS.replace('specific staff mentioned in the data', `${center} facilitators mentioned in the data`)}
 
 ${center.toUpperCase()} CLASSROOM FACILITATION EVALUATIONS (${classroom.windowLabel}):
-${JSON.stringify(classroom.rows.map((r) => ({ ...r, shift: r.sessionCount > 1 ? 'AM & PM (timestamps tagged)' : detectShiftLabel(r.sessionTitle) || 'unknown' })))}
+${JSON.stringify(classroom.rows.map((r) => ({ ...r, shift: r.sessionCount > 1 ? 'AM & PM' : detectShiftLabel(r.sessionTitle) || 'unknown' })))}
 `;
     }
     if (scope === 'case_management') {
@@ -661,20 +666,27 @@ async function synthesizeFullDayFeedback(sorted) {
         };
     });
     const labels = Array.from(new Set(sessions.map((sess) => sess.label)));
-    const exampleTag = labels.includes('AM') ? '[08:21] (AM) "..."' : `[08:21] (${labels[0]}) "..."`;
-    const prompt = `You are the Turn90 & SYNAPSE training lead. Combine all classes taught by this facilitator on this date into ONE unified full-day coaching feedback.
+    const isMulti = sessions.length > 1;
+    const taskLead = isMulti
+        ? 'Combine all classes taught by this facilitator on this date into ONE unified full-day coaching overview.'
+        : 'Summarize this class evaluation into ONE concise coaching overview.';
+    const shiftNote = isMulti ? ` and any differences between ${labels.join(' and ')}` : '';
+    const prompt = `You are the Turn90 & SYNAPSE training lead. ${taskLead}
 
 ${groundingRules()}
 - Zero example leakage: never cite examples, names or dialogue from manuals, skills or reference documents — only from the session feedback below.
 - Classroom facilitation is qualitative only: zero numeric scores, ratings, percentages or rankings.
+- OVERRIDE ON QUOTES: Do NOT include verbatim transcript quotes, [MM:SS] timestamps, dialogue excerpts, or specific examples. Justin will use "Ask a Question" if he wants examples.
 
 OUTPUT:
-- "summary": 2-4 plain-English sentences covering the full day across shifts (module(s), participation and talk-time patterns, and any differences between ${labels.join(' and ')}).
+- "summary": 2-3 plain-English sentences giving a general overview of the evaluation (module(s), participation, and key patterns${shiftNote}).
 - "coachingFeedback": clean Markdown with exactly these two bold headings:
-  **What Went Well (Full Day):**
-  **How to Improve — Do's & Don'ts (Full Day):**
-  Merge overlapping themes across shifts into concise bullets. Include 1-2 "Try Asking This Next Time:" prompts.
-- Every [MM:SS] quote MUST be copied verbatim from the source sessions below and tagged with its shift label in parentheses right after the timestamp, e.g. ${exampleTag}. Never invent or alter a timestamp or quote. If unsure, leave the quote out.
+  **Do's (What Went Well):**
+  - (short, simple plain-English statements — 1 line each)
+
+  **Don'ts (What Needs Work):**
+  - (short, simple plain-English statements — 1 line each, e.g., "Diyoung spoke too much", "Roleplays did not happen", "Facilitator used confusing questions", "Facilitator did not pivot to group")
+- Keep every bullet to one short, plain statement (roughly 4-12 words). Do NOT include transcript quotes, [MM:SS] timestamps, specific examples, multi-sentence explanations, or "Try Asking This Next Time" scripts.
 
 SOURCE SESSIONS (${sessions.length}):
 ${sessions
@@ -713,7 +725,8 @@ ${sess.coachingFeedback || '(none)'}`
 
 /**
  * Collapse classroom rows into one card per facilitator + center + session date (e.g. AM + PM → "Full Day (AM & PM)").
- * Preserves newest-first group order. Single-session groups pass through with evalIds: [evalId].
+ * Preserves newest-first group order. Single-session groups also pass through synthesizeFullDayFeedback so they use the
+ * concise overview + plain Do's & Don'ts bullet format while keeping evalIds: [evalId] and sessionCount: 1.
  */
 async function combineClassroomRowsByFacilitatorDay(rows) {
     const groups = new Map();
@@ -731,7 +744,14 @@ async function combineClassroomRowsByFacilitatorDay(rows) {
     for (const group of groups.values()) {
         if (group.length === 1) {
             const row = group[0];
-            combined.push({ ...row, evalIds: row.evalId != null ? [row.evalId] : [], sessionCount: 1 });
+            const { summary, coachingFeedback } = await synthesizeFullDayFeedback([row]);
+            combined.push({
+                ...row,
+                summary,
+                coachingFeedback,
+                evalIds: row.evalId != null ? [row.evalId] : [],
+                sessionCount: 1,
+            });
             continue;
         }
         const sorted = [...group].sort((a, b) => {
