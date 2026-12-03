@@ -222,5 +222,21 @@
     "priority": "none",
     "dueDate": null,
     "appleReminderId": "AD8B70C5-D20D-48AF-81F2-3A82C54F71E9"
+  },
+  {
+    "title": "Review Alexa Temple's time off request in Gusto",
+    "notes": "Alexa Temple requested 16.0 hours of time off for December 28 - 29, 2026.",
+    "listName": "General",
+    "priority": "none",
+    "dueDate": null,
+    "appleReminderId": "E5553418-8808-4F79-9BA4-0C81E839F3DA"
+  },
+  {
+    "title": "Respond to Autumn Fralix regarding ALA Green game attendance",
+    "notes": "Autumn asked about player attendance after only 6 of 9 showed up and requested player status updates for each game going forward.",
+    "listName": "General",
+    "priority": "none",
+    "dueDate": null,
+    "appleReminderId": "17B9D939-F5A5-487C-9B30-5A896515A970"
   }
 ]
