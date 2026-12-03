@@ -11,6 +11,7 @@ const crypto = require('crypto');
 const { getRecentLetterlyNotes } = require('./letterly');
 const { processLetterlyNotes, getProcessedIds } = require('./letterly-router');
 const { todayEastern } = require('./vault-notes');
+const { CLASSROOM_CENTERS, previousClassDateEastern } = require('./training-brief');
 const { runTodoNudge } = require('./todo-nudger');
 
 const STATE_FILE = path.join(__dirname, 'state.json');
@@ -138,6 +139,10 @@ async function supersedePriorUnreviewedBriefs(jobType, outputPayload = {}) {
         const stale = (data || []).filter(row => {
             const payload = row.output_payload || {};
             if (jobType === 'l10_brief' && (payload.l10Type || null) !== (outputPayload.l10Type || null)) return false;
+            if (jobType === 'training_brief') {
+                if ((payload.briefScope || '') !== (outputPayload.briefScope || '')) return false;
+                if ((payload.center || '') !== (outputPayload.center || '')) return false;
+            }
             const briefDate = typeof payload.briefDate === 'string' ? payload.briefDate : '';
             const createdDay = row.created_at ? todayEastern(new Date(row.created_at)) : '';
             return (briefDate && briefDate < today) || (createdDay && createdDay < today);
@@ -203,16 +208,32 @@ async function queueScheduledJob({ jobType, title, prompt, outputPayload = {}, d
     }
 }
 
-/** Daily HITL brief: ONE consolidated Classroom (Charleston, Columbia, Spartanburg) + CM brief of newly recorded sessions. */
+/**
+ * Daily briefs: 3 per-center Classroom Feedback reports (Charleston, Columbia, Spartanburg) covering the
+ * previous class day's AM + PM classes, plus 1 Case Management HITL brief of newly recorded CM sessions.
+ */
 async function queueDailyTrainingBrief() {
+    const targetDate = previousClassDateEastern();
     const today = todayEastern();
-    return queueScheduledJob({
+    const queued = [];
+    for (const center of CLASSROOM_CENTERS) {
+        queued.push(await queueScheduledJob({
+            jobType: 'training_brief',
+            title: `Classroom Feedback — ${center} (${targetDate})`,
+            prompt: `Generate the ${center} classroom feedback report for ${targetDate} combining Morning (AM) and Afternoon (PM) classes.`,
+            outputPayload: { briefScope: 'classroom_center', center, targetDate, newOnly: false },
+            dedupeKey: { briefScope: 'classroom_center', center, targetDate },
+        }));
+    }
+    // Auto-archives quietly (no Needs You card) when there are 0 new CM evaluations.
+    queued.push(await queueScheduledJob({
         jobType: 'training_brief',
-        title: `Daily Training & CM HITL Brief — ${today}`,
-        prompt: 'Generate the consolidated Daily Classroom (Charleston, Columbia, Spartanburg) & Case Management HITL Brief for newly recorded sessions.',
-        outputPayload: { days: 7, briefScope: 'combined', newOnly: true },
-        dedupeKey: { briefScope: 'combined' }
-    });
+        title: `Case Management HITL Brief — ${today}`,
+        prompt: 'Generate the Case Management HITL Brief for newly recorded case management sessions.',
+        outputPayload: { days: 7, briefScope: 'case_management', newOnly: true },
+        dedupeKey: { briefScope: 'case_management' },
+    }));
+    return queued;
 }
 
 function queueL10Brief(l10Type) {

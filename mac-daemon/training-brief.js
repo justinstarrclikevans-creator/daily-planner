@@ -87,11 +87,26 @@ function isPrisonProgramLocation(location) {
     );
 }
 
+const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+
+/**
+ * Most recent prior class day in Eastern time (YYYY-MM-DD).
+ * Mon -> previous Friday (-3), Sun -> Friday (-2), Sat -> Friday (-1), Tue–Fri -> yesterday (-1).
+ */
+function previousClassDateEastern(now = new Date()) {
+    const today = todayEastern(now);
+    const weekday = new Intl.DateTimeFormat('en-US', { timeZone: 'America/New_York', weekday: 'short' }).format(now);
+    const offsetDays = weekday === 'Mon' ? 3 : weekday === 'Sun' ? 2 : 1;
+    const [y, m, d] = today.split('-').map(Number);
+    const target = new Date(Date.UTC(y, m - 1, d - offsetDays));
+    return target.toISOString().slice(0, 10);
+}
+
 function centerSlug(center) {
     return String(center || '').trim().toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'center';
 }
 
-function fetchClassroomEvaluations(days, { center = null, limit = 12, allowFallback = true } = {}) {
+function fetchClassroomEvaluations(days, { center = null, targetDate = null, limit = 12, allowFallback = true } = {}) {
     // Deliberately exclude every numeric score column — classroom scores are never shown.
     const cols = `id, location, session_title, facilitator_name, class_date, created_at, class_headcount,
         detected_session_type, summary_markdown, coaching_feedback`;
@@ -99,7 +114,20 @@ function fetchClassroomEvaluations(days, { center = null, limit = 12, allowFallb
     const windowSql = `date(COALESCE(class_date, created_at)) >= date('now', '-${Number(days)} days')`;
     let rows;
     let windowLabel = `last ${days} days`;
-    if (center) {
+    if (targetDate) {
+        // Single-date scope: strictly this class date (and center, if set) — never fall back to older dates.
+        if (!ISO_DATE_RE.test(String(targetDate))) {
+            throw new Error(`[Training Brief] targetDate must be YYYY-MM-DD (got "${targetDate}")`);
+        }
+        rows = sqliteJson(
+            `SELECT ${cols} FROM class_facilitation_evaluations
+             WHERE ${statusFilter} AND date(COALESCE(class_date, created_at)) = '${targetDate}'
+             ORDER BY COALESCE(class_date, created_at) DESC LIMIT 500;`
+        );
+        if (center) rows = rows.filter((r) => locationMatchesCenter(r.location, center));
+        rows = rows.slice(0, Number(limit) || 12);
+        windowLabel = center ? `${targetDate} — ${canonicalCenter(center) || center} only` : targetDate;
+    } else if (center) {
         // Per-center scope: strictly this center, strictly in-window — never fall back to older/other-center data.
         rows = sqliteJson(
             `SELECT ${cols} FROM class_facilitation_evaluations
@@ -404,26 +432,45 @@ const CM_SECTIONS = `## Case Management & Briefcase Trends
 ### 9 Waitlist Items (Briefcase)
 (which of the 9 Briefcase/Apricot waitlist items are being missed or done well)`;
 
-function buildTrainingPrompt({ scope, center, dateStr, classroom, caseMgmt, dropbox, caseCache, newOnly = false }) {
+function buildTrainingPrompt({ scope, center, dateStr, classroom, caseMgmt, dropbox, caseCache, newOnly = false, targetDate = null, shiftCoverage = null }) {
     if (scope === 'classroom_center') {
-        return `You are the Turn90 & SYNAPSE training lead writing Justin Evans's Daily Classroom HITL Brief for the ${center} center for ${dateStr}.
-Scope this brief STRICTLY to ${center} classroom facilitation. Do not discuss other centers or case management.
+        const classDate = targetDate || dateStr;
+        const coverage = shiftCoverage || { facilitators: [], amCount: 0, pmCount: 0 };
+        const facilitatorLine = coverage.facilitators.join(', ') || 'Unknown';
+        const missingLine = `No valid recording uploaded for ${classDate}.`;
+        const amLine = coverage.amCount > 0 ? '(1 plain-English sentence summarizing the Morning class)' : missingLine;
+        const pmLine = coverage.pmCount > 0 ? '(1 plain-English sentence summarizing the Afternoon class)' : missingLine;
+        const shiftTags = [coverage.amCount > 0 ? '[MM:SS] (AM)' : '', coverage.pmCount > 0 ? '[MM:SS] (PM)' : ''].filter(Boolean).join(' and ');
+        return `You are the Turn90 & SYNAPSE training lead writing Justin Evans's Classroom Feedback report for the ${center} center for classes held on ${classDate}.
+Scope this report STRICTLY to ${center} classroom facilitation on ${classDate}. Never discuss older dates, other centers or case management.
 
 ${groundingRules()}
+- Classroom facilitation is qualitative only: zero numeric scores, ratings, percentages or rankings.
+- Zero example leakage: never cite examples, names or dialogue from manuals, skills or reference documents — only from the evaluations below.
+- "briefMarkdown" is clean prose Markdown only: zero code blocks, zero JSON.
 
-FORMAT "briefMarkdown" EXACTLY with these sections:
-# Classroom HITL Brief — ${center} (${dateStr})
-_Sources: ${classroom.windowLabel} (${classroom.rows.length} classroom evaluations)_
-## ${center} Training Focus Today
-(1 focus, 2-3 sentences, tied to evidence)
-${CLASSROOM_SECTIONS}
-## Suggested Micro-Drills for ${center}
-(2-4 numbered 5-10 minute drills)
+FORMAT "briefMarkdown" EXACTLY with this structure (keep the first four lines verbatim except the parenthetical placeholders):
+# Classroom Feedback — ${center} (${classDate})
+- **Facilitator(s):** ${facilitatorLine}
+- **Morning (AM):** ${amLine}
+- **Afternoon (PM):** ${pmLine}
+
+## Full-Day Summary (Both Classes)
+(2-4 sentences across both classes)
+## What Went Well
+(bullets)
+## How to Improve (Do's & Don'ts)
+(Do / Don't bullets)
+## Quick Coaching Focus for Today
+(1 focus, 1-2 sentences)
+
+Cover Neutrality / Group Pivot, Script Adherence, SYNAPSE Core Practices, Pro-Social Modeling (Classroom Facilitation vs. Role-Play), and Facilitator Talk-Time.
+Support claims with verbatim quotes formatted as ${shiftTags || '[MM:SS] (AM) / [MM:SS] (PM)'} "quote", copied exactly from the evaluations below (6-35 words each). Every row's "shift" field tells you which class it came from. Never invent or alter a timestamp or quote — if unsure, leave the quote out.
 
 ${CHECKIN_INSTRUCTIONS.replace('specific staff mentioned in the data', `${center} facilitators mentioned in the data`)}
 
 ${center.toUpperCase()} CLASSROOM FACILITATION EVALUATIONS (${classroom.windowLabel}):
-${JSON.stringify(classroom.rows)}
+${JSON.stringify(classroom.rows.map((r) => ({ ...r, shift: r.sessionCount > 1 ? 'AM & PM (timestamps tagged)' : detectShiftLabel(r.sessionTitle) || 'unknown' })))}
 `;
     }
     if (scope === 'case_management') {
@@ -716,6 +763,7 @@ async function generateDailyTrainingBrief({
     days = 7,
     briefScope = 'combined',
     center = null,
+    targetDate = null,
     currentJobId = null,
     newOnly = true,
 } = {}) {
@@ -726,17 +774,23 @@ async function generateDailyTrainingBrief({
         throw new Error('[Training Brief] classroom_center brief requires a center');
     }
 
+    // Per-center reports cover exactly one previous class day (AM + PM), never older dates.
+    const effectiveTargetDate = scope === 'classroom_center' ? targetDate || previousClassDateEastern() : null;
+
     const emptySet = { windowLabel: 'not in scope', rows: [] };
-    const filterNew = newOnly !== false;
+    // Per-center daily reports always include both of that day's classes, even if one shift
+    // already appeared in an earlier brief.
+    const filterNew = scope === 'classroom_center' ? false : newOnly !== false;
     const classroom =
         scope === 'case_management'
             ? emptySet
-            : fetchClassroomEvaluations(days, {
-                  center: centerName,
-                  limit: scope === 'combined' && filterNew ? 60 : 12,
-                  // New-only briefs never fall back to stale out-of-window sessions.
-                  allowFallback: !filterNew,
-              });
+            : scope === 'classroom_center'
+              ? fetchClassroomEvaluations(days, { center: centerName, targetDate: effectiveTargetDate, allowFallback: false })
+              : fetchClassroomEvaluations(days, {
+                    limit: filterNew ? 60 : 12,
+                    // New-only briefs never fall back to stale out-of-window sessions.
+                    allowFallback: !filterNew,
+                });
     const caseMgmt =
         scope === 'classroom_center'
             ? emptySet
@@ -752,6 +806,12 @@ async function generateDailyTrainingBrief({
         if (scope !== 'case_management') classroom.windowLabel = `${classroom.windowLabel} — new since last brief`;
         if (scope !== 'classroom_center') caseMgmt.windowLabel = `${caseMgmt.windowLabel} — new since last brief`;
     }
+    // Shift coverage from the raw (uncombined) rows — captured before AM/PM merge.
+    const shiftCoverage = {
+        amCount: classroom.rows.filter((r) => /\bmorning\b|\(am\)/i.test(r.sessionTitle || '')).length,
+        pmCount: classroom.rows.filter((r) => /\bafternoon\b|\(pm\)/i.test(r.sessionTitle || '')).length,
+        facilitators: Array.from(new Set(classroom.rows.map((r) => r.facilitator).filter(Boolean))),
+    };
     // One card per facilitator per center per day (AM + PM classes merged into a single full-day evaluation).
     const rawClassroomCount = classroom.rows.length;
     if (scope !== 'case_management' && classroom.rows.length > 0) {
@@ -792,13 +852,29 @@ async function generateDailyTrainingBrief({
     const totalSources = Object.values(sourceCounts).reduce((a, b) => a + b, 0);
 
     if (scope === 'classroom_center' && classroom.rows.length === 0) {
-        briefMarkdown = `# Classroom HITL Brief — ${centerName} (${dateStr})\n\nNo new classroom evaluations recorded for ${centerName} in this window (${classroom.windowLabel}).`;
+        // No recordings for that class day: clean 3-line report, zero Gemini call (still surfaced every morning).
+        briefMarkdown = [
+            `# Classroom Feedback — ${centerName} (${effectiveTargetDate})`,
+            `- **Morning (AM):** No valid recording uploaded for ${effectiveTargetDate}.`,
+            `- **Afternoon (PM):** No valid recording uploaded for ${effectiveTargetDate}.`,
+        ].join('\n');
     } else if (scope === 'case_management' && totalSources === 0) {
         briefMarkdown = `# Case Management HITL Brief — ${dateStr}\n\nNo new case management evaluations or case feedback notes recorded in this window (last ${days} days).`;
     } else if (totalSources === 0) {
         briefMarkdown = `# Daily Classroom & Case Management Training Brief — ${dateStr}\n\n_No local feedback sources were readable today (SQLite DB, Dropbox Classroom Feedback, case feedback cache). Nothing was generated to avoid fabricating content._`;
     } else {
-        const prompt = buildTrainingPrompt({ scope, center: centerName, dateStr, classroom, caseMgmt, dropbox, caseCache, newOnly: filterNew });
+        const prompt = buildTrainingPrompt({
+            scope,
+            center: centerName,
+            dateStr,
+            classroom,
+            caseMgmt,
+            dropbox,
+            caseCache,
+            newOnly: filterNew,
+            targetDate: effectiveTargetDate,
+            shiftCoverage,
+        });
         const response = await callGeminiWithRetry({
             model: 'gemini-3.8-flash',
             contents: prompt,
@@ -833,6 +909,7 @@ async function generateDailyTrainingBrief({
         briefDate: dateStr,
         briefScope: scope,
         ...(centerName ? { center: centerName } : {}),
+        ...(effectiveTargetDate ? { targetDate: effectiveTargetDate } : {}),
         sourceCounts,
         newOnly: filterNew,
         classroomWindow: classroom.windowLabel,
@@ -843,22 +920,25 @@ async function generateDailyTrainingBrief({
     };
 
     // Recurring issues vs. prior briefs of the same scope (same center for classroom briefs).
-    const recurringIssues = await detectRecurringIssues({
-        supabase,
-        jobType: 'training_brief',
-        currentMarkdown: briefMarkdown,
-        currentPayload: basePayload,
-        briefScope: scope,
-        center: centerName,
-        currentJobId,
-        todayStr: dateStr,
-    });
+    const isEmptyCenterReport = scope === 'classroom_center' && classroom.rows.length === 0;
+    const recurringIssues = isEmptyCenterReport
+        ? []
+        : await detectRecurringIssues({
+              supabase,
+              jobType: 'training_brief',
+              currentMarkdown: briefMarkdown,
+              currentPayload: basePayload,
+              briefScope: scope,
+              center: centerName,
+              currentJobId,
+              todayStr: dateStr,
+          });
     briefMarkdown = scrubClassroomScores(prependRecurringIssuesSection(briefMarkdown, recurringIssues));
 
     // Write Markdown copy to Training-Agent references
     const fileName =
         scope === 'classroom_center'
-            ? `${dateStr}-${centerSlug(centerName)}-classroom-brief.md`
+            ? `${effectiveTargetDate}-${centerSlug(centerName)}-classroom-brief.md`
             : scope === 'case_management'
               ? `${dateStr}-cm-brief.md`
               : `${dateStr}-training-brief.md`;
@@ -930,6 +1010,7 @@ module.exports = {
     stripScores,
     TRAINING_FOLDER,
     CLASSROOM_CENTERS,
+    previousClassDateEastern,
     _internals: {
         canonicalCenter,
         locationMatchesCenter,

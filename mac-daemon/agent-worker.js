@@ -252,6 +252,8 @@ function buildFeedbackSection(job) {
 // ---------------------------------------------------------------------------
 const FC843_PATTERN = /\b843\s*-?\s*fc\b/i;
 const FC843_SKIP_NOTE = '843FC cold emails disabled';
+const FC843_SPONSOR_SKIP_NOTE = '843FC sponsor proposals disabled';
+const SPONSOR_PROPOSAL_RE = /\b(sponsor|sponsors|sponsorship|sponsorships|sponsor_prospects)\b/i;
 const COLD_EMAIL_JOB_TYPES = new Set(['lead_search', 'email_outreach']);
 
 function mentions843fc(...values) {
@@ -294,19 +296,26 @@ function is843fcColdEmailBlocked(job, venture, project = null) {
   return is843fcJob(job, venture, project);
 }
 
+/** True when this job would generate, propose, research or draft 843FC sponsors / sponsorship asks. */
+function is843fcSponsorProposalBlocked(job, venture, project = null) {
+  if (!job || !is843fcJob(job, venture, project)) return false;
+  return SPONSOR_PROPOSAL_RE.test(`${job?.title || ''} ${job?.prompt || ''} ${JSON.stringify(job?.output_payload || {})}`);
+}
+
 function build843fcPolicySection() {
-  return '\n\nHARD POLICY: NEVER generate, queue, or suggest cold outreach emails (prospecting strangers, lead lists → emails) for 843FC (also written "843 FC" / "843fc"). For 843FC, only propose warm, requested messages — Slack DMs, follow-up replies, partner check-ins — which Justin approves with 1 click.\n';
+  return '\n\nHARD POLICY: NEVER generate, queue, or suggest cold outreach emails (prospecting strangers, lead lists → emails) for 843FC (also written "843 FC" / "843fc"). For 843FC, only propose warm, requested messages — Slack DMs, follow-up replies, partner check-ins — which Justin approves with 1 click. NEVER generate, propose, research, or draft potential 843FC sponsors or sponsorship asks.\n';
 }
 
 async function markJobSkippedByPolicy(job, extra = {}) {
   const nowIso = new Date().toISOString();
-  console.log(`[Agent Worker] Policy skip (${FC843_SKIP_NOTE}): "${job.title}"`);
+  const skippedPolicy = extra.policy || FC843_SKIP_NOTE;
+  console.log(`[Agent Worker] Policy skip (${skippedPolicy}): "${job.title}"`);
   await supabase
     .from('agent_jobs')
     .update({
       status: 'rejected',
       execution_error: '',
-      execution_result: { action: 'skipped_by_policy', skippedPolicy: FC843_SKIP_NOTE, ...extra },
+      execution_result: { action: 'skipped_by_policy', skippedPolicy, ...extra },
       updated_at: nowIso,
     })
     .eq('id', job.id);
@@ -1228,6 +1237,12 @@ async function processQueuedJob(job) {
       return;
     }
 
+    // 843FC: never generate, propose, research, or draft sponsors / sponsorship asks.
+    if (is843fcSponsorProposalBlocked(currentJob, venture, project)) {
+      await markJobSkippedByPolicy(currentJob, { policy: FC843_SPONSOR_SKIP_NOTE });
+      return;
+    }
+
     // AI Builder: attach a pre-run credit estimate so the card shows cost while Claude Code runs.
     if (currentJob.job_type === 'code_change' && !currentJob.output_payload?.creditEstimate) {
       const creditEstimate = estimateCodeChangeCredits(currentJob);
@@ -1290,6 +1305,7 @@ async function processQueuedJob(job) {
           days: Number(currentJob.output_payload?.days) || 7,
           briefScope: currentJob.output_payload?.briefScope || 'combined',
           center: currentJob.output_payload?.center || null,
+          targetDate: currentJob.output_payload?.targetDate || null,
           currentJobId: currentJob.id,
           newOnly: currentJob.output_payload?.newOnly !== false,
         });
@@ -1438,6 +1454,12 @@ async function executeApprovedJob(job) {
       getAgentSettings(),
       getProjectById(currentJob.project_id),
     ]);
+
+    // 843FC policy: never execute sponsor proposals / sponsorship asks, even if a legacy draft was approved.
+    if (is843fcSponsorProposalBlocked(currentJob, venture, project)) {
+      await markJobSkippedByPolicy(currentJob, { policy: FC843_SPONSOR_SKIP_NOTE });
+      return;
+    }
 
     const nowIso = new Date().toISOString();
 
@@ -2045,4 +2067,5 @@ module.exports = {
   updateDaemonHeartbeat,
   getAgentSettings,
   is843fcColdEmailBlocked,
+  is843fcSponsorProposalBlocked,
 };
