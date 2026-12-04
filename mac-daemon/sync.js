@@ -13,6 +13,7 @@ const { processLetterlyNotes, getProcessedIds } = require('./letterly-router');
 const { todayEastern } = require('./vault-notes');
 const { CLASSROOM_CENTERS, previousClassDateEastern } = require('./training-brief');
 const { runTodoNudge } = require('./todo-nudger');
+const { processTurn90CalendarFollowups } = require('./calendar-followups');
 
 const STATE_FILE = path.join(__dirname, 'state.json');
 
@@ -480,8 +481,9 @@ async function runHourlySync() {
                         activeTitlesSet.add(normTitle);
                     }
 
+                    const isFromSlack = String(item.source || '').toLowerCase().includes('slack');
                     item.title = cleanTitle;
-                    item.listName = targetList;
+                    item.listName = isFromSlack ? 'area:slack' : targetList;
                     item.projectId = null;
                     item.tags = [];
                     item.description = cleanNotes;
@@ -516,6 +518,15 @@ async function runHourlySync() {
         // Sync open Apple Reminders + Calendar timeline feed to Render webapp & cloud
         await syncTwoWayCalendarWithSupabase(events);
         await syncAllRemindersToCloud(events);
+
+        // Turn90 center events + staff out-of-office follow-ups -> Needs You Slack cards
+        try {
+            const followups = await processTurn90CalendarFollowups(state);
+            console.log(`[Turn90 Calendar] Follow-ups: checked ${followups.checked}, candidates ${followups.candidates}, staged ${followups.staged}.`);
+            saveState(state);
+        } catch (e) {
+            console.error('[Turn90 Calendar] Follow-up error:', e.message || e);
+        }
 
         console.log(`[${new Date().toLocaleString()}] Hourly Sync cycle completed.`);
     } catch (e) {

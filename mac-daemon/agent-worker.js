@@ -2068,4 +2068,5 @@ module.exports = {
   getAgentSettings,
   is843fcColdEmailBlocked,
   is843fcSponsorProposalBlocked,
+  stageSlackApprovalCard,
 };

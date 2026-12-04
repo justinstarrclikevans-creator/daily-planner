@@ -542,11 +542,143 @@ async function sendGmailEmail({ to, subject, body, cc, bcc, replyTo }) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Turn90 center & staff calendars (justin@turnninety.com ONLY — never personal Gmail)
+// ---------------------------------------------------------------------------
+const TURN90_JUSTIN_EMAIL = 'justin@turnninety.com';
+const TURN90_CENTER_CAL_RE = /\b(chs|charleston|cola|columbia|spb|spartanburg)\s+center\s+schedule\b/i;
+const TURN90_TRAVEL_CAL_RE = /\bstatewide\s+travel\b/i;
+const TURN90_EXCLUDE_CAL_RE = /staff\s+time\s+off|macdougall|pre[- ]?release/i;
+
+/** Ms timestamp of 17:00 America/New_York on the given YYYY-MM-DD. */
+function fivePmEasternMs(ymd) {
+    const [y, m, d] = ymd.split('-').map(Number);
+    // Try both EST (-05:00) and EDT (-04:00); pick the one whose ET wall clock reads 17:00.
+    for (const off of ['-04:00', '-05:00']) {
+        const ms = Date.parse(`${y}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}T17:00:00${off}`);
+        const hour = new Intl.DateTimeFormat('en-US', { timeZone: 'America/New_York', hour: 'numeric', hourCycle: 'h23' }).format(new Date(ms));
+        if (Number(hour) === 17) return ms;
+    }
+    return Date.parse(`${ymd}T17:00:00-05:00`);
+}
+
+/** All-day end.date is exclusive; the event's last day is end.date - 1 day, considered ended at 17:00 ET. */
+function allDayEndedMs(endDate) {
+    const dt = new Date(`${endDate}T12:00:00Z`);
+    dt.setUTCDate(dt.getUTCDate() - 1);
+    return fivePmEasternMs(dt.toISOString().slice(0, 10));
+}
+
+async function getTurn90StaffAndCenterEvents({ lookbackHours = 36 } = {}) {
+    const auths = await getAllGoogleAuths();
+    if (auths.length === 0) return [];
+
+    let calendar = null;
+    let calendarItems = [];
+    for (const authObj of auths) {
+        try {
+            const client = getCalendarClient({ version: 'v3', auth: authObj.client });
+            const listRes = await client.calendarList.list();
+            const items = listRes.data.items || [];
+            const primary = items.find((c) => c && c.primary === true);
+            if (primary && String(primary.id || '').trim().toLowerCase() === TURN90_JUSTIN_EMAIL) {
+                calendar = client;
+                calendarItems = items;
+                break;
+            }
+        } catch (e) {
+            // skip account that can't list calendars
+        }
+    }
+    if (!calendar) {
+        console.warn('[Turn90 Calendar] No OAuth token whose primary calendar is justin@turnninety.com — skipping.');
+        return [];
+    }
+
+    const targets = [];
+    for (const c of calendarItems) {
+        if (!c || !c.id) continue;
+        const id = String(c.id).trim();
+        const idLower = id.toLowerCase();
+        const summary = String(c.summary || c.summaryOverride || '').trim();
+        if (c.primary || idLower === TURN90_JUSTIN_EMAIL) continue;
+        if (idLower.includes('holiday@group')) continue;
+        if (TURN90_EXCLUDE_CAL_RE.test(summary)) continue;
+        const isCenterCalendar = TURN90_CENTER_CAL_RE.test(summary) || TURN90_TRAVEL_CAL_RE.test(summary);
+        const isStaffCalendar = idLower.endsWith('@turnninety.com');
+        if (!isCenterCalendar && !isStaffCalendar) continue;
+        targets.push({ id, summary: summary || id, isCenterCalendar, staffEmail: isStaffCalendar ? idLower : null });
+    }
+
+    const nowMs = Date.now();
+    const timeMin = new Date(nowMs - lookbackHours * 3600_000).toISOString();
+    const timeMax = new Date(nowMs).toISOString();
+    const byKey = new Map();
+
+    for (const cal of targets) {
+        let events = [];
+        try {
+            const res = await calendar.events.list({
+                calendarId: cal.id,
+                timeMin,
+                timeMax,
+                singleEvents: true,
+                orderBy: 'startTime',
+                maxResults: 50,
+            });
+            events = res.data.items || [];
+        } catch (e) {
+            console.warn(`[Turn90 Calendar] Could not read ${cal.summary}: ${e.message}`);
+            continue;
+        }
+
+        for (const event of events) {
+            if (!event || event.status === 'cancelled') continue;
+            const endDt = event.end?.dateTime;
+            const endDate = event.end?.date;
+            let ended = false;
+            if (endDt) ended = new Date(endDt).getTime() <= Date.now();
+            else if (endDate) ended = allDayEndedMs(endDate) <= Date.now();
+            if (!ended) continue;
+
+            const dedupeKey = String(event.iCalUID || event.id) + '::' + String(event.start?.dateTime || event.start?.date || '');
+            const source = { id: cal.id, summary: cal.summary, isCenterCalendar: cal.isCenterCalendar, staffEmail: cal.staffEmail };
+            const existing = byKey.get(dedupeKey);
+            if (existing) {
+                if (!existing.calendarSources.some((s) => s.id === source.id)) existing.calendarSources.push(source);
+                continue;
+            }
+            byKey.set(dedupeKey, {
+                dedupeKey,
+                id: event.id,
+                iCalUID: event.iCalUID || null,
+                summary: event.summary || '',
+                description: event.description || '',
+                location: event.location || '',
+                eventType: event.eventType || 'default',
+                start: event.start || null,
+                end: event.end || null,
+                isAllDay: !event.start?.dateTime,
+                creatorEmail: String(event.creator?.email || '').toLowerCase() || null,
+                organizerEmail: String(event.organizer?.email || '').toLowerCase() || null,
+                attendees: (event.attendees || []).map((a) => ({
+                    email: String(a.email || '').toLowerCase(),
+                    displayName: a.displayName || '',
+                    responseStatus: a.responseStatus || '',
+                })),
+                calendarSources: [source],
+            });
+        }
+    }
+    return [...byKey.values()];
+}
+
 module.exports = {
     getRecentEmails,
     shouldSkipEmail,
     getTodaysCalendarEvents,
     getUpcomingCalendarEvents,
+    getTurn90StaffAndCenterEvents,
     upsertTaskCalendarEvent,
     deleteTaskCalendarEvent,
     hasGmailSendScope,
