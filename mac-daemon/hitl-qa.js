@@ -16,6 +16,7 @@ const { callGeminiWithRetry } = require('./gemini-helper');
 const { stripScores, _internals: trainingBriefInternals } = require('./training-brief');
 const { detectShiftLabel } = trainingBriefInternals;
 const { coachingRulesPromptBlock } = require('./coaching-rules');
+const { queryTurn90, isPostgresEnabled } = require('./turn90-db');
 
 const TURN90_SQLITE_DB_PATH = '/Users/justinevans/Desktop/Turn90/docs/lscmi/audio-interview-app/data/app_database.sqlite';
 const MAX_TRANSCRIPT_CHARS = 120000;
@@ -116,11 +117,23 @@ function buildMultiTranscript(rows) {
  * WAL-safe single-row read. SQL is built only from the fixed LISTS whitelist; evalId is bound as a parameter.
  * Returns the row object, or null when the DB / row is missing.
  */
-function fetchEvaluationRow(listKey, evalId) {
+async function fetchEvaluationRow(listKey, evalId) {
   const spec = LISTS[listKey];
   if (!spec) throw new Error(`Unknown HITL list ${listKey}`);
   const id = Number(evalId);
   if (!Number.isSafeInteger(id) || id <= 0) throw new Error(`Invalid evalId ${evalId}`);
+
+  if (isPostgresEnabled()) {
+    // Supabase Postgres (schema first_shift): same fixed column whitelist, id bound as $1.
+    const rows = await queryTurn90(
+      `SELECT ${spec.columns.join(', ')} FROM first_shift.${spec.table} WHERE id = $1 LIMIT 1`,
+      [id]
+    );
+    const row = rows[0] || null;
+    if (row && row.id != null) row.id = Number(row.id); // bigint arrives as string from pg
+    return row;
+  }
+
   if (!fs.existsSync(TURN90_SQLITE_DB_PATH)) return null;
 
   const sql = `SELECT ${spec.columns.join(', ')} FROM ${spec.table} WHERE id = ? LIMIT 1`;
@@ -274,10 +287,10 @@ async function answerQuestion({ listKey, item, qa }) {
     const n = Number(id);
     if (!Number.isSafeInteger(n) || n <= 0) continue;
     try {
-      const r = fetchEvaluationRow(listKey, n);
+      const r = await fetchEvaluationRow(listKey, n);
       if (r) rows.push(r);
     } catch (e) {
-      console.error(`[HITL Q&A] SQLite read failed for #${n}:`, String(e.message || e).split('\n')[0]);
+      console.error(`[HITL Q&A] Evaluation read failed for #${n}:`, String(e.message || e).split('\n')[0]);
     }
   }
   // Morning before afternoon, then id.

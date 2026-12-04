@@ -12,6 +12,7 @@ const { ensureDir, todayEastern, TRAINER_DAILY_BRIEFS_DIR } = require('./vault-n
 const { supabase } = require('./supabase');
 const { detectRecurringIssues, prependRecurringIssuesSection } = require('./brief-history');
 const { coachingRulesPromptBlock } = require('./coaching-rules');
+const { queryTurn90, isPostgresEnabled } = require('./turn90-db');
 
 const SQLITE_DB_PATH = '/Users/justinevans/Desktop/Turn90/docs/lscmi/audio-interview-app/data/app_database.sqlite';
 const DROPBOX_FEEDBACK_DIR = '/Users/justinevans/Library/CloudStorage/Dropbox/Classroom Feedback';
@@ -106,10 +107,27 @@ function centerSlug(center) {
     return String(center || '').trim().toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'center';
 }
 
-function fetchClassroomEvaluations(days, { center = null, targetDate = null, limit = 12, allowFallback = true } = {}) {
+async function pgJson(sql, params = []) {
+    try {
+        return await queryTurn90(sql, params);
+    } catch (e) {
+        console.error('[Training Brief] Postgres query failed:', String(e.message || e).split('\n')[0]);
+        return [];
+    }
+}
+
+// Postgres (first_shift) equivalents of the SQLite date expressions. Dates are stored as ISO text.
+const PG_CLASS_DATE = `COALESCE(NULLIF(class_date, ''), LEFT(created_at, 10))`;
+const PG_STATUS_FILTER = `(status IS NULL OR status IN ('published', 'needs_review'))`;
+const pgSinceDays = (param) => `TO_CHAR(NOW() - (${param} || ' days')::interval, 'YYYY-MM-DD')`;
+
+async function fetchClassroomEvaluations(days, { center = null, targetDate = null, limit = 12, allowFallback = true } = {}) {
     // Deliberately exclude every numeric score column — classroom scores are never shown.
     const cols = `id, location, session_title, facilitator_name, class_date, created_at, class_headcount,
         detected_session_type, summary_markdown, coaching_feedback`;
+    if (isPostgresEnabled()) {
+        return mapClassroomResult(await fetchClassroomRowsPg(cols, days, { center, targetDate, limit, allowFallback }));
+    }
     const statusFilter = `(status IS NULL OR status IN ('published', 'needs_review'))`;
     const windowSql = `date(COALESCE(class_date, created_at)) >= date('now', '-${Number(days)} days')`;
     let rows;
@@ -151,6 +169,60 @@ function fetchClassroomEvaluations(days, { center = null, targetDate = null, lim
             windowLabel = 'most recent 8 evaluations (none in window — actual session dates shown)';
         }
     }
+    return mapClassroomResult({ windowLabel, rows });
+}
+
+async function fetchClassroomRowsPg(cols, days, { center, targetDate, limit, allowFallback }) {
+    const table = 'first_shift.class_facilitation_evaluations';
+    const dayCount = String(Number(days));
+    let rows;
+    let windowLabel = `last ${days} days`;
+    if (targetDate) {
+        // Single-date scope: strictly this class date (and center, if set) — never fall back to older dates.
+        if (!ISO_DATE_RE.test(String(targetDate))) {
+            throw new Error(`[Training Brief] targetDate must be YYYY-MM-DD (got "${targetDate}")`);
+        }
+        rows = await pgJson(
+            `SELECT ${cols} FROM ${table}
+             WHERE ${PG_STATUS_FILTER} AND ${PG_CLASS_DATE} = $1
+             ORDER BY COALESCE(NULLIF(class_date, ''), created_at) DESC LIMIT 500`,
+            [String(targetDate)]
+        );
+        if (center) rows = rows.filter((r) => locationMatchesCenter(r.location, center));
+        rows = rows.slice(0, Number(limit) || 12);
+        windowLabel = center ? `${targetDate} — ${canonicalCenter(center) || center} only` : targetDate;
+    } else if (center) {
+        // Per-center scope: strictly this center, strictly in-window — never fall back to older/other-center data.
+        rows = (
+            await pgJson(
+                `SELECT ${cols} FROM ${table}
+                 WHERE ${PG_STATUS_FILTER} AND ${PG_CLASS_DATE} >= ${pgSinceDays('$1')}
+                 ORDER BY COALESCE(NULLIF(class_date, ''), created_at) DESC LIMIT 500`,
+                [dayCount]
+            )
+        )
+            .filter((r) => locationMatchesCenter(r.location, center))
+            .slice(0, 12);
+        windowLabel = `last ${days} days — ${canonicalCenter(center) || center} only`;
+    } else {
+        rows = await pgJson(
+            `SELECT ${cols} FROM ${table}
+             WHERE ${PG_STATUS_FILTER} AND ${PG_CLASS_DATE} >= ${pgSinceDays('$1')}
+             ORDER BY COALESCE(NULLIF(class_date, ''), created_at) DESC LIMIT $2`,
+            [dayCount, Number(limit) || 12]
+        );
+        if (rows.length === 0 && allowFallback) {
+            rows = await pgJson(
+                `SELECT ${cols} FROM ${table} WHERE ${PG_STATUS_FILTER}
+                 ORDER BY COALESCE(NULLIF(class_date, ''), created_at) DESC LIMIT 8`
+            );
+            windowLabel = 'most recent 8 evaluations (none in window — actual session dates shown)';
+        }
+    }
+    return { windowLabel, rows };
+}
+
+function mapClassroomResult({ windowLabel, rows }) {
     return {
         windowLabel,
         rows: rows.map((r) => ({
@@ -167,17 +239,27 @@ function fetchClassroomEvaluations(days, { center = null, targetDate = null, lim
     };
 }
 
-function fetchCaseManagementEvaluations(days, { limit = 10, allowFallback = true } = {}) {
+async function fetchCaseManagementEvaluations(days, { limit = 10, allowFallback = true } = {}) {
     const cols = `id, location, session_title, cm_name, session_type, created_at, summary_markdown, feedback,
         next_session_recommendations, referrals_detected, apricot_notes`;
-    let rows = sqliteJson(
-        `SELECT ${cols} FROM case_management_evaluations
+    const pg = isPostgresEnabled();
+    let rows = pg
+        ? await pgJson(
+              `SELECT ${cols} FROM first_shift.case_management_evaluations
+               WHERE LEFT(created_at, 10) >= ${pgSinceDays('$1')}
+               ORDER BY created_at DESC LIMIT $2`,
+              [String(Number(days)), Number(limit) || 10]
+          )
+        : sqliteJson(
+              `SELECT ${cols} FROM case_management_evaluations
          WHERE date(created_at) >= date('now', '-${Number(days)} days')
          ORDER BY created_at DESC LIMIT ${Number(limit)};`
-    );
+          );
     let windowLabel = `last ${days} days`;
     if (rows.length === 0 && allowFallback) {
-        rows = sqliteJson(`SELECT ${cols} FROM case_management_evaluations ORDER BY created_at DESC LIMIT 5;`);
+        rows = pg
+            ? await pgJson(`SELECT ${cols} FROM first_shift.case_management_evaluations ORDER BY created_at DESC LIMIT 5`)
+            : sqliteJson(`SELECT ${cols} FROM case_management_evaluations ORDER BY created_at DESC LIMIT 5;`);
         windowLabel = 'most recent 5 evaluations (none in window — actual session dates shown)';
     }
     return {
@@ -805,8 +887,8 @@ async function generateDailyTrainingBrief({
         scope === 'case_management'
             ? emptySet
             : scope === 'classroom_center'
-              ? fetchClassroomEvaluations(days, { center: centerName, targetDate: effectiveTargetDate, allowFallback: false })
-              : fetchClassroomEvaluations(days, {
+              ? await fetchClassroomEvaluations(days, { center: centerName, targetDate: effectiveTargetDate, allowFallback: false })
+              : await fetchClassroomEvaluations(days, {
                     limit: filterNew ? 60 : 12,
                     // New-only briefs never fall back to stale out-of-window sessions.
                     allowFallback: !filterNew,
@@ -814,7 +896,7 @@ async function generateDailyTrainingBrief({
     const caseMgmt =
         scope === 'classroom_center'
             ? emptySet
-            : fetchCaseManagementEvaluations(days, { limit: filterNew ? 40 : 10, allowFallback: !filterNew });
+            : await fetchCaseManagementEvaluations(days, { limit: filterNew ? 40 : 10, allowFallback: !filterNew });
 
     // Prison Program sessions are never classroom HITL items.
     classroom.rows = classroom.rows.filter((r) => !isPrisonProgramLocation(r.location));
