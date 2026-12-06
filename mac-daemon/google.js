@@ -379,6 +379,23 @@ async function upsertTaskCalendarEvent(task, existingEventId = null) {
             }
         };
 
+        // No known event id: adopt an existing event already tagged with this plannerTaskId (e.g. one created by
+        // Slack HQ outside sync.js's calendarTaskMap) so we never insert a duplicate.
+        if (!existingEventId) {
+            try {
+                const found = await calendar.events.list({
+                    calendarId: 'primary',
+                    privateExtendedProperty: [`plannerTaskId=${String(task.id)}`],
+                    singleEvents: true,
+                    maxResults: 1,
+                });
+                const match = (found.data.items || []).find((ev) => ev && ev.status !== 'cancelled');
+                if (match && match.id) existingEventId = match.id;
+            } catch (lookupErr) {
+                // lookup is best-effort; fall through to insert
+            }
+        }
+
         if (existingEventId) {
             try {
                 const res = await calendar.events.patch({
@@ -569,12 +586,12 @@ function allDayEndedMs(endDate) {
     return fivePmEasternMs(dt.toISOString().slice(0, 10));
 }
 
-async function getTurn90StaffAndCenterEvents({ lookbackHours = 36 } = {}) {
+/**
+ * Strictly find the OAuth client whose PRIMARY calendar is justin@turnninety.com (never personal Gmail).
+ * Returns { calendar, calendarItems } or { calendar: null, calendarItems: [] }.
+ */
+async function findTurn90JustinCalendar() {
     const auths = await getAllGoogleAuths();
-    if (auths.length === 0) return [];
-
-    let calendar = null;
-    let calendarItems = [];
     for (const authObj of auths) {
         try {
             const client = getCalendarClient({ version: 'v3', auth: authObj.client });
@@ -582,14 +599,31 @@ async function getTurn90StaffAndCenterEvents({ lookbackHours = 36 } = {}) {
             const items = listRes.data.items || [];
             const primary = items.find((c) => c && c.primary === true);
             if (primary && String(primary.id || '').trim().toLowerCase() === TURN90_JUSTIN_EMAIL) {
-                calendar = client;
-                calendarItems = items;
-                break;
+                return { calendar: client, calendarItems: items };
             }
         } catch (e) {
             // skip account that can't list calendars
         }
     }
+    return { calendar: null, calendarItems: [] };
+}
+
+/** @turnninety.com staff calendars visible to justin@turnninety.com → [{ email, name }] (Justin excluded). */
+async function listTurn90StaffCalendarDirectory() {
+    const { calendarItems } = await findTurn90JustinCalendar();
+    const out = [];
+    const seen = new Set();
+    for (const c of calendarItems) {
+        const email = String(c?.id || '').trim().toLowerCase();
+        if (!email.endsWith('@turnninety.com') || email === TURN90_JUSTIN_EMAIL || seen.has(email)) continue;
+        seen.add(email);
+        out.push({ email, name: String(c.summaryOverride || c.summary || '').trim() || email });
+    }
+    return out;
+}
+
+async function getTurn90StaffAndCenterEvents({ lookbackHours = 36 } = {}) {
+    const { calendar, calendarItems } = await findTurn90JustinCalendar();
     if (!calendar) {
         console.warn('[Turn90 Calendar] No OAuth token whose primary calendar is justin@turnninety.com — skipping.');
         return [];
@@ -673,12 +707,64 @@ async function getTurn90StaffAndCenterEvents({ lookbackHours = 36 } = {}) {
     return [...byKey.values()];
 }
 
+/**
+ * Create an event on justin@turnninety.com's primary calendar. Invites go out ONLY when attendeeEmails is non-empty
+ * (callers must gate that behind Justin's explicit 1-tap confirmation).
+ */
+async function createTurn90CalendarEvent({
+    summary,
+    description = '',
+    location = '',
+    startIso,
+    durationMinutes = 30,
+    attendeeEmails = [],
+} = {}) {
+    try {
+        const start = new Date(startIso);
+        if (!startIso || Number.isNaN(start.getTime())) return { ok: false, error: 'Invalid startIso' };
+        const title = String(summary || '').trim();
+        if (!title) return { ok: false, error: 'Missing summary' };
+
+        const { calendar } = await findTurn90JustinCalendar();
+        if (!calendar) return { ok: false, error: 'No OAuth token whose primary calendar is justin@turnninety.com' };
+
+        const mins = Math.max(5, Number(durationMinutes) || 30);
+        const end = new Date(start.getTime() + mins * 60000);
+        const attendees = (Array.isArray(attendeeEmails) ? attendeeEmails : [])
+            .map((e) => String(e || '').trim().toLowerCase())
+            .filter((e) => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(e));
+        const uniqueAttendees = [...new Set(attendees)];
+
+        const requestBody = {
+            summary: title,
+            description: String(description || ''),
+            location: String(location || ''),
+            start: { dateTime: start.toISOString(), timeZone: 'America/New_York' },
+            end: { dateTime: end.toISOString(), timeZone: 'America/New_York' },
+        };
+        if (uniqueAttendees.length > 0) {
+            requestBody.attendees = uniqueAttendees.map((email) => ({ email }));
+        }
+
+        const res = await calendar.events.insert({
+            calendarId: 'primary',
+            sendUpdates: uniqueAttendees.length > 0 ? 'all' : 'none',
+            requestBody,
+        });
+        return { ok: true, eventId: res.data.id, htmlLink: res.data.htmlLink };
+    } catch (e) {
+        return { ok: false, error: e.message || String(e) };
+    }
+}
+
 module.exports = {
     getRecentEmails,
     shouldSkipEmail,
     getTodaysCalendarEvents,
     getUpcomingCalendarEvents,
     getTurn90StaffAndCenterEvents,
+    createTurn90CalendarEvent,
+    listTurn90StaffCalendarDirectory,
     upsertTaskCalendarEvent,
     deleteTaskCalendarEvent,
     hasGmailSendScope,

@@ -12,6 +12,7 @@
   "type": "commonjs",
   "dependencies": {
     "@google/genai": "^2.18.0",
+    "@slack/socket-mode": "^3.2.0",
     "@slack/web-api": "^8.0.0",
     "@supabase/supabase-js": "^2.118.0",
     "dotenv": "^17.4.2",

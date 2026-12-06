@@ -1,0 +1,1649 @@
+'use strict';
+
+/**
+ * Justin HQ — Slack Command Center (Socket Mode).
+ *
+ *  A. App Home tab: open tasks grouped by Work Area with 1-tap ✓ Done, ➕ Add Task modal, 🔄 Refresh.
+ *  B. Needs You → HQ channel: needs_approval agent_jobs (Slack/email drafts, training & L10 briefs) posted as
+ *     Block Kit cards with Approve / Edit / Skip (drafts) or Mark Reviewed / Stage Slack (briefs).
+ *  C. Thread replies on a training brief → full-transcript Q&A (verbatim [MM:SS] quotes, ZERO numeric scores).
+ *  D. Top-level chat commands in HQ channel / bot DM: "todos", or natural language → one Gemini JSON intent call
+ *     (complete_task | add_task | schedule_solo | schedule_meeting). Meeting invites NEVER go out without a 1-tap
+ *     confirmation button.
+ *
+ * Every event / action / view is hard-gated to Justin (JUSTIN_USER_ID). Bot messages are ignored.
+ */
+
+const path = require('path');
+const fs = require('fs');
+const crypto = require('crypto');
+require('dotenv').config({ path: path.join(__dirname, '.env') });
+
+const { supabase } = require('./supabase');
+const { WORK_AREAS, classifyTaskArea, formatAreaListName, getAreaEmoji, getWorkAreaById } = require('./work-areas');
+
+const JUSTIN_USER_ID = 'U02AGGN2E1Z';
+const TZ = 'America/New_York';
+const HQ_CHANNEL_NAME = 'justin-hq';
+const GEMINI_MODEL = 'gemini-3.8-flash';
+
+const HOME_BLOCK_LIMIT = 95; // Slack hard limit is 100
+const MESSAGE_BLOCK_LIMIT = 48; // Slack hard limit is 50
+const SECTION_TEXT_LIMIT = 2900; // Slack hard limit is 3000
+const MAX_BRIEF_SECTIONS = 12;
+const MAX_STAGE_BUTTONS = 10;
+const NEEDS_YOU_INTERVAL_MS = 20_000;
+const NEEDS_YOU_MAX_PER_SWEEP = 8;
+const NEEDS_YOU_LOOKBACK_MS = 24 * 3600_000;
+const MAX_QA_TRANSCRIPT_CHARS = 150_000;
+const MAX_QA_ROWS = 8;
+const DIRECTORY_TTL_MS = 6 * 3600_000;
+const TASK_SOURCE = 'justin-hq'; // deliberately NOT containing "slack" so classifyTaskArea doesn't force the Slack area
+
+const DRAFT_JOB_TYPES = ['slack_message', 'email_draft', 'email_outreach'];
+const BRIEF_JOB_TYPES = ['training_brief', 'l10_brief'];
+const EMAIL_JOB_TYPES = new Set(['email_draft', 'email_outreach']);
+
+let web = null;
+let socket = null;
+let started = false;
+let hqChannelId = null;
+let hqChannelPromise = null;
+
+let sweepRunning = false;
+let sweepQueued = false;
+let sweepTimer = null;
+const postingJobIds = new Set();
+
+let homePublishRunning = false;
+let homePublishQueued = false;
+let homeDebounceTimer = null;
+let lastHomeSignature = '';
+
+const seenEventKeys = new Map(); // socket-mode retry dedupe
+const inFlightActions = new Set();
+
+let directoryCache = { at: 0, people: [] };
+
+// ---------------------------------------------------------------------------
+// Lazy requires (avoid circular boot with sync.js / agent-worker.js and heavy modules)
+// ---------------------------------------------------------------------------
+const lazy = {
+    sync: () => require('./sync'),
+    reminders: () => require('./reminders'),
+    google: () => require('./google'),
+    gemini: () => require('./gemini-helper'),
+    turn90: () => require('./turn90-db'),
+    trainingBrief: () => require('./training-brief'),
+    coachingRules: () => require('./coaching-rules'),
+    agentWorker: () => require('./agent-worker'),
+};
+
+// ---------------------------------------------------------------------------
+// Small helpers
+// ---------------------------------------------------------------------------
+function escapeMrkdwn(text) {
+    return String(text ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;');
+}
+
+function clip(text, max) {
+    const s = String(text ?? '');
+    return s.length > max ? `${s.slice(0, Math.max(0, max - 1))}…` : s;
+}
+
+function plain(text, max = 150) {
+    return { type: 'plain_text', text: clip(text, max) || ' ', emoji: true };
+}
+
+function mrkdwnSection(text, accessory) {
+    const block = { type: 'section', text: { type: 'mrkdwn', text: clip(text, SECTION_TEXT_LIMIT) || ' ' } };
+    if (accessory) block.accessory = accessory;
+    return block;
+}
+
+function contextBlock(text) {
+    return { type: 'context', elements: [{ type: 'mrkdwn', text: clip(text, SECTION_TEXT_LIMIT) || ' ' }] };
+}
+
+function button(text, actionId, value, style) {
+    const b = { type: 'button', text: plain(text, 75), action_id: actionId };
+    if (value != null) b.value = clip(String(value), 2000);
+    if (style) b.style = style;
+    return b;
+}
+
+function formatEt(iso, { withWeekday = true } = {}) {
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return '';
+    return new Intl.DateTimeFormat('en-US', {
+        timeZone: TZ,
+        ...(withWeekday ? { weekday: 'short' } : {}),
+        month: 'short',
+        day: 'numeric',
+        hour: 'numeric',
+        minute: '2-digit',
+    }).format(d);
+}
+
+/** Current time as ISO-8601 with the explicit America/New_York offset, plus a human label. */
+function easternNow() {
+    const now = new Date();
+    const parts = Object.fromEntries(
+        new Intl.DateTimeFormat('en-US', {
+            timeZone: TZ,
+            year: 'numeric',
+            month: '2-digit',
+            day: '2-digit',
+            hour: '2-digit',
+            minute: '2-digit',
+            second: '2-digit',
+            hourCycle: 'h23',
+            timeZoneName: 'longOffset',
+        })
+            .formatToParts(now)
+            .map((p) => [p.type, p.value])
+    );
+    const offset = String(parts.timeZoneName || 'GMT-05:00').replace('GMT', '') || '-05:00';
+    const iso = `${parts.year}-${parts.month}-${parts.day}T${parts.hour}:${parts.minute}:${parts.second}${offset}`;
+    const human = new Intl.DateTimeFormat('en-US', {
+        timeZone: TZ,
+        weekday: 'long',
+        month: 'long',
+        day: 'numeric',
+        year: 'numeric',
+        hour: 'numeric',
+        minute: '2-digit',
+    }).format(now);
+    return { iso, human };
+}
+
+/** Same cleaning addReminder applies, so sync.js can backfill apple_reminder_id by normalized title. */
+function cleanTaskTitle(title) {
+    return String(title || '')
+        .replace(/!+/g, '')
+        .replace(/#\w[\w-]*/g, '')
+        .replace(/\[⏱\s*\d+m\]/g, '')
+        .replace(/\s+/g, ' ')
+        .trim()
+        .slice(0, 250);
+}
+
+function isJustin(userId) {
+    return userId === JUSTIN_USER_ID;
+}
+
+function safeJsonParse(raw, fallback = null) {
+    try {
+        return JSON.parse(raw);
+    } catch {
+        return fallback;
+    }
+}
+
+/** Parse a Gemini JSON response even if it came back fenced or with chatter around it. */
+function parseModelJson(text) {
+    const s = String(text || '').trim();
+    const direct = safeJsonParse(s.replace(/^```(?:json)?\s*/i, '').replace(/```\s*$/, ''));
+    if (direct) return direct;
+    const start = s.indexOf('{');
+    const end = s.lastIndexOf('}');
+    if (start >= 0 && end > start) return safeJsonParse(s.slice(start, end + 1));
+    return null;
+}
+
+function isValidEmail(email) {
+    return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(String(email || ''));
+}
+
+/** Remember a key for 10 minutes; returns true if it was already seen. */
+function alreadySeen(key) {
+    const now = Date.now();
+    if (seenEventKeys.size > 500) {
+        for (const [k, t] of seenEventKeys) if (now - t > 600_000) seenEventKeys.delete(k);
+    }
+    if (seenEventKeys.has(key)) return true;
+    seenEventKeys.set(key, now);
+    return false;
+}
+
+// ---------------------------------------------------------------------------
+// Markdown → Slack mrkdwn
+// ---------------------------------------------------------------------------
+function markdownToMrkdwn(md) {
+    const out = [];
+    let inFence = false;
+    for (const rawLine of String(md || '').replace(/\r\n/g, '\n').split('\n')) {
+        if (/^\s*```/.test(rawLine)) {
+            inFence = !inFence;
+            out.push('```');
+            continue;
+        }
+        if (inFence) {
+            out.push(escapeMrkdwn(rawLine));
+            continue;
+        }
+        let line = escapeMrkdwn(rawLine);
+
+        const heading = line.match(/^\s{0,3}#{1,6}\s+(.*?)\s*#*\s*$/);
+        if (heading) {
+            const text = heading[1].replace(/\*\*|__/g, '').replace(/\*/g, '').trim();
+            out.push(text ? `*${text}*` : '');
+            continue;
+        }
+        if (/^\s*([-*_])(\s*\1){2,}\s*$/.test(line)) {
+            out.push('──────────');
+            continue;
+        }
+
+        line = line.replace(/^(\s*)[-*+]\s+/, (_, indent) => `${indent}• `);
+        line = line.replace(/\*\*(.+?)\*\*/g, '\u0001$1\u0001').replace(/__(.+?)__/g, '\u0001$1\u0001');
+        line = line.replace(/(^|[^*\w])\*([^*\n]+?)\*(?=[^*\w]|$)/g, '$1_$2_');
+        line = line.replace(/\u0001/g, '*');
+        line = line.replace(/~~(.+?)~~/g, '~$1~');
+        line = line.replace(/\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)/g, '<$2|$1>');
+        out.push(line);
+    }
+    return out.join('\n').replace(/\n{3,}/g, '\n\n').trim();
+}
+
+/** Split text into chunks <= max chars on line boundaries (hard-splitting any single oversized line). */
+function splitIntoChunks(text, max = SECTION_TEXT_LIMIT) {
+    const chunks = [];
+    let current = '';
+    const pushCurrent = () => {
+        if (current.trim()) chunks.push(current.replace(/\n+$/, ''));
+        current = '';
+    };
+    for (const line of String(text || '').split('\n')) {
+        if (line.length > max) {
+            pushCurrent();
+            for (let i = 0; i < line.length; i += max) chunks.push(line.slice(i, i + max));
+            continue;
+        }
+        if (current.length + line.length + 1 > max) pushCurrent();
+        current += `${line}\n`;
+    }
+    pushCurrent();
+    return chunks;
+}
+
+// ---------------------------------------------------------------------------
+// HQ channel resolution
+// ---------------------------------------------------------------------------
+async function resolveHqChannel() {
+    if (process.env.SLACK_HQ_CHANNEL_ID) return process.env.SLACK_HQ_CHANNEL_ID.trim();
+    try {
+        let cursor;
+        do {
+            const res = await web.conversations.list({
+                types: 'private_channel',
+                exclude_archived: true,
+                limit: 200,
+                cursor,
+            });
+            const match = (res.channels || []).find((c) => c && c.name === HQ_CHANNEL_NAME);
+            if (match) return match.id;
+            cursor = res.response_metadata?.next_cursor || undefined;
+        } while (cursor);
+    } catch (e) {
+        console.warn(`[Slack HQ] conversations.list failed (${e.data?.error || e.message}); falling back to DM.`);
+    }
+    try {
+        const res = await web.conversations.open({ users: JUSTIN_USER_ID });
+        return res.channel?.id || null;
+    } catch (e) {
+        console.error('[Slack HQ] Could not open DM with Justin:', e.data?.error || e.message);
+        return null;
+    }
+}
+
+async function getHqChannelId() {
+    if (hqChannelId) return hqChannelId;
+    if (!web) return null;
+    if (!hqChannelPromise) {
+        hqChannelPromise = resolveHqChannel()
+            .then((id) => {
+                if (id) {
+                    hqChannelId = id;
+                    console.log(`[Slack HQ] HQ channel resolved: ${id}`);
+                }
+                return id;
+            })
+            .finally(() => {
+                hqChannelPromise = null;
+            });
+    }
+    return hqChannelPromise;
+}
+
+// ---------------------------------------------------------------------------
+// Tasks (Supabase public.tasks)
+// ---------------------------------------------------------------------------
+async function fetchPendingTasks(limit = 400) {
+    if (!supabase) return [];
+    const { data, error } = await supabase
+        .from('tasks')
+        .select('id, title, description, list_name, source, due_date, estimated_minutes, created_at')
+        .eq('status', 'pending')
+        .order('created_at', { ascending: false })
+        .limit(limit);
+    if (error) throw new Error(error.message);
+    return data || [];
+}
+
+function groupTasksByArea(tasks) {
+    const byArea = new Map(WORK_AREAS.map((a) => [a.id, []]));
+    for (const task of tasks) {
+        const area = classifyTaskArea(task);
+        byArea.get(area.id).push(task);
+    }
+    return WORK_AREAS.map((area) => ({ area, tasks: byArea.get(area.id) })).filter((g) => g.tasks.length > 0);
+}
+
+function taskRowText(task) {
+    const due = task.due_date ? formatEt(task.due_date) : '';
+    return `• ${escapeMrkdwn(clip(task.title, 280))}${due ? `  _🕒 ${due} ET_` : ''}`;
+}
+
+function taskRowBlock(task) {
+    return mrkdwnSection(taskRowText(task), button('✓ Done', 'hq_complete_task', task.id));
+}
+
+/** Area-grouped task blocks that never exceed `budget` blocks (one slot reserved for an overflow note). */
+function buildTaskGroupBlocks(tasks, budget) {
+    const blocks = [];
+    let remaining = budget - 1;
+    let hidden = 0;
+    for (const { area, tasks: areaTasks } of groupTasksByArea(tasks)) {
+        if (remaining < 2) {
+            hidden += areaTasks.length;
+            continue;
+        }
+        blocks.push(mrkdwnSection(`*${getAreaEmoji(area.id)} ${escapeMrkdwn(area.name)} (${areaTasks.length})*`));
+        remaining--;
+        for (const task of areaTasks) {
+            if (remaining < 1) {
+                hidden++;
+                continue;
+            }
+            blocks.push(taskRowBlock(task));
+            remaining--;
+        }
+    }
+    if (hidden > 0) {
+        blocks.push(contextBlock(`…plus ${hidden} more open task${hidden === 1 ? '' : 's'} — open the webapp for the full list.`));
+    }
+    return blocks;
+}
+
+async function createTask({ title, areaId = null, dueIso = null, estimatedMinutes = 15, description = '' }) {
+    if (!supabase) throw new Error('Supabase is not configured');
+    const cleanTitle = cleanTaskTitle(title);
+    if (!cleanTitle) throw new Error('Empty task title');
+    const validArea = areaId && WORK_AREAS.some((a) => a.id === areaId) ? areaId : null;
+    const due = dueIso && !Number.isNaN(new Date(dueIso).getTime()) ? new Date(dueIso).toISOString() : null;
+    const nowIso = new Date().toISOString();
+    const row = {
+        id: crypto.randomUUID(),
+        title: cleanTitle,
+        description: String(description || ''),
+        list_name: validArea ? formatAreaListName(validArea) : 'General',
+        status: 'pending',
+        due_date: due,
+        source: TASK_SOURCE,
+        estimated_minutes: Math.max(5, Number(estimatedMinutes) || 15),
+        in_play_queue: false,
+        subtasks: [],
+        created_at: nowIso,
+        updated_at: nowIso,
+    };
+    const { error } = await supabase.from('tasks').insert([row]);
+    if (error) throw new Error(error.message);
+    // Apple Reminders mirror; sync.js links apple_reminder_id back by normalized title on its next pass.
+    try {
+        await lazy.reminders().addReminder('General', cleanTitle, row.description, 'none', due);
+    } catch (e) {
+        console.warn('[Slack HQ] addReminder failed (task still saved):', e.message || e);
+    }
+    return row;
+}
+
+async function completeTasks(taskIds) {
+    const ids = [...new Set((taskIds || []).map(String).filter(Boolean))];
+    if (!supabase || ids.length === 0) return [];
+    const { data, error } = await supabase
+        .from('tasks')
+        .update({ status: 'completed', updated_at: new Date().toISOString() })
+        .in('id', ids)
+        .eq('status', 'pending')
+        .select('id, title');
+    if (error) throw new Error(error.message);
+    try {
+        const { syncWebCompletionsToAppleReminders } = lazy.sync();
+        if (typeof syncWebCompletionsToAppleReminders === 'function') {
+            Promise.resolve(syncWebCompletionsToAppleReminders()).catch((e) =>
+                console.warn('[Slack HQ] Apple Reminders completion sync failed:', e.message || e)
+            );
+        }
+    } catch (e) {
+        console.warn('[Slack HQ] Could not load sync.js for completion sync:', e.message || e);
+    }
+    scheduleHomeRefresh(0);
+    return data || [];
+}
+
+// ---------------------------------------------------------------------------
+// A. App Home tab
+// ---------------------------------------------------------------------------
+async function buildHomeView() {
+    const tasks = await fetchPendingTasks();
+    const header = [
+        { type: 'header', text: plain('🏠 Justin HQ') },
+        {
+            type: 'actions',
+            block_id: 'hq_home_actions',
+            elements: [
+                button('➕ Add Task', 'hq_open_add_task_modal', 'home', 'primary'),
+                button('🔄 Refresh', 'hq_refresh_home', 'home'),
+            ],
+        },
+        contextBlock(`${tasks.length} open task${tasks.length === 1 ? '' : 's'} · Updated ${formatEt(new Date().toISOString())} ET`),
+        { type: 'divider' },
+    ];
+    const body =
+        tasks.length === 0
+            ? [mrkdwnSection('🎉 *No open tasks.* Add one with ➕ Add Task or type in #justin-hq.')]
+            : buildTaskGroupBlocks(tasks, HOME_BLOCK_LIMIT - header.length);
+    const blocks = [...header, ...body].slice(0, HOME_BLOCK_LIMIT);
+    // Signature ignores the "Updated …" context so unchanged lists skip the publish.
+    const signature = JSON.stringify(blocks.filter((b, i) => i !== 2));
+    return { view: { type: 'home', blocks }, signature };
+}
+
+async function publishHomeTab({ force = false } = {}) {
+    if (!web || !supabase) return false;
+    if (homePublishRunning) {
+        homePublishQueued = true;
+        return false;
+    }
+    homePublishRunning = true;
+    try {
+        const { view, signature } = await buildHomeView();
+        if (!force && signature === lastHomeSignature) return true;
+        await web.views.publish({ user_id: JUSTIN_USER_ID, view });
+        lastHomeSignature = signature;
+        return true;
+    } catch (e) {
+        console.error('[Slack HQ] Home tab publish failed:', e.data?.error || e.message);
+        return false;
+    } finally {
+        homePublishRunning = false;
+        if (homePublishQueued) {
+            homePublishQueued = false;
+            setTimeout(() => publishHomeTab({ force }), 250);
+        }
+    }
+}
+
+function scheduleHomeRefresh(delayMs = 3000) {
+    if (homeDebounceTimer) clearTimeout(homeDebounceTimer);
+    homeDebounceTimer = setTimeout(() => {
+        homeDebounceTimer = null;
+        publishHomeTab();
+    }, delayMs);
+}
+
+function buildAddTaskModal(prefillTitle = '') {
+    const titleElement = { type: 'plain_text_input', action_id: 'value', max_length: 250, placeholder: plain('e.g. Call Matt about the Columbia schedule') };
+    if (prefillTitle) titleElement.initial_value = clip(prefillTitle, 250);
+    return {
+        type: 'modal',
+        callback_id: 'hq_add_task_modal',
+        title: plain('Add Task', 24),
+        submit: plain('Add', 24),
+        close: plain('Cancel', 24),
+        blocks: [
+            { type: 'input', block_id: 'title', label: plain('Title'), element: titleElement },
+            {
+                type: 'input',
+                block_id: 'area',
+                optional: true,
+                label: plain('Work Area'),
+                hint: plain('Leave blank to auto-detect from the title.'),
+                element: {
+                    type: 'static_select',
+                    action_id: 'value',
+                    placeholder: plain('Auto-detect'),
+                    options: WORK_AREAS.map((a) => ({ text: plain(`${getAreaEmoji(a.id)} ${a.name}`, 75), value: a.id })),
+                },
+            },
+        ],
+    };
+}
+
+/** Replace a clicked ✓ Done row in a chat message with a completed line. */
+function markTaskRowDone(blocks, taskId) {
+    return (blocks || []).map((b) => {
+        if (b?.accessory?.action_id === 'hq_complete_task' && b.accessory.value === taskId) {
+            const text = String(b.text?.text || '').replace(/^•\s*/, '');
+            return mrkdwnSection(`✅ ~${text}~`);
+        }
+        return b;
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Messaging helpers
+// ---------------------------------------------------------------------------
+async function postToHq(payload) {
+    const channel = payload.channel || (await getHqChannelId());
+    if (!channel) throw new Error('No HQ channel available');
+    return web.chat.postMessage({ unfurl_links: false, unfurl_media: false, ...payload, channel });
+}
+
+async function reply(channel, threadTs, text, blocks) {
+    return web.chat.postMessage({
+        channel,
+        text: clip(text, 3900),
+        ...(blocks ? { blocks } : {}),
+        ...(threadTs ? { thread_ts: threadTs } : {}),
+        unfurl_links: false,
+        unfurl_media: false,
+    });
+}
+
+/** Update a message: drop the given action block ids, append a status context line. */
+async function updateMessageStatus(body, { removeBlockIds = ['hq_job_actions'], statusText, replaceBlocks }) {
+    const channel = body.channel?.id || body.container?.channel_id;
+    const ts = body.message?.ts || body.container?.message_ts;
+    if (!channel || !ts) return;
+    let blocks = replaceBlocks || (body.message?.blocks || []).filter((b) => !removeBlockIds.includes(b.block_id));
+    blocks = blocks.filter((b) => b.block_id !== 'hq_status');
+    if (statusText) blocks.push({ ...contextBlock(statusText), block_id: 'hq_status' });
+    try {
+        await web.chat.update({
+            channel,
+            ts,
+            text: clip(statusText || body.message?.text || 'Updated', 3900),
+            blocks: blocks.slice(0, 50),
+        });
+    } catch (e) {
+        console.warn('[Slack HQ] chat.update failed:', e.data?.error || e.message);
+    }
+}
+
+async function postTaskList(channel, threadTs) {
+    const tasks = await fetchPendingTasks();
+    if (tasks.length === 0) {
+        await reply(channel, threadTs, '🎉 No open tasks.');
+        return;
+    }
+    const header = mrkdwnSection(`*📋 Open tasks (${tasks.length})*`);
+    const blocks = [header, ...buildTaskGroupBlocks(tasks, MESSAGE_BLOCK_LIMIT - 1)];
+    await reply(channel, threadTs, `Open tasks (${tasks.length})`, blocks);
+}
+
+// ---------------------------------------------------------------------------
+// B. Needs You → HQ channel
+// ---------------------------------------------------------------------------
+function draftDetails(job) {
+    const p = job.output_payload || {};
+    if (EMAIL_JOB_TYPES.has(job.job_type) || p.isEmail) {
+        return {
+            kind: 'email',
+            recipient: String(p.to || p.recipientEmail || p.recipientName || '').trim(),
+            subject: String(p.subject || job.title || '').trim(),
+            text: String(p.body || job.output_markdown || '').trim(),
+        };
+    }
+    return {
+        kind: 'slack',
+        recipient: String(p.recipientName || p.slackHandle || p.recipientQuery || '').trim(),
+        subject: '',
+        text: String(p.messageText || job.prompt || '').trim(),
+    };
+}
+
+function buildDraftCardBlocks(job, { note } = {}) {
+    const p = job.output_payload || {};
+    const d = draftDetails(job);
+    const quoted = escapeMrkdwn(d.text || '(empty draft)')
+        .split('\n')
+        .map((l) => `>${l}`)
+        .join('\n');
+    const lines = [
+        `*${escapeMrkdwn(job.title || (d.kind === 'email' ? 'Email draft' : 'Slack draft'))}*`,
+        `*To:* ${escapeMrkdwn(d.recipient || '_(no recipient yet)_')}`,
+    ];
+    if (d.kind === 'email' && d.subject) lines.push(`*Subject:* ${escapeMrkdwn(d.subject)}`);
+    const blocks = [
+        { type: 'header', text: plain(d.kind === 'email' ? '📧 Needs You — Email draft' : '💬 Needs You — Slack draft') },
+        mrkdwnSection(lines.join('\n')),
+        ...splitIntoChunks(quoted, SECTION_TEXT_LIMIT).slice(0, 6).map((c) => mrkdwnSection(c)),
+    ];
+    if (d.kind === 'slack' && p.resolveError) {
+        blocks.push(contextBlock(`⚠️ Recipient not resolved (${escapeMrkdwn(p.resolveError)}) — edit in the webapp before approving.`));
+    }
+    blocks.push({
+        type: 'actions',
+        block_id: 'hq_job_actions',
+        elements: [
+            button('✓ Approve & Send', 'hq_approve_job', job.id, 'primary'),
+            button('✏️ Edit', 'hq_edit_job', job.id),
+            button('Skip', 'hq_skip_job', job.id),
+        ],
+    });
+    if (note) blocks.push({ ...contextBlock(note), block_id: 'hq_status' });
+    return blocks;
+}
+
+function buildBriefCardBlocks(job) {
+    const p = job.output_payload || {};
+    const isTraining = job.job_type === 'training_brief';
+    let markdown = String(job.output_markdown || p.briefMarkdown || '').trim();
+    if (isTraining) {
+        try {
+            markdown = lazy.trainingBrief().stripScores(markdown);
+        } catch {
+            /* keep as-is */
+        }
+    }
+    const blocks = [{ type: 'header', text: plain(`${isTraining ? '🎓' : '🗓️'} ${job.title || (isTraining ? 'Training Brief' : 'L10 Brief')}`) }];
+    const chunks = splitIntoChunks(markdownToMrkdwn(markdown) || '_(empty brief)_', SECTION_TEXT_LIMIT);
+    const checkins = (Array.isArray(p.proposedSlackCheckins) ? p.proposedSlackCheckins : [])
+        .map((c, idx) => ({ c, idx }))
+        .filter(({ c }) => c && c.recipientName && c.messageText)
+        .slice(0, MAX_STAGE_BUTTONS);
+    const checkinBlocks = Math.ceil(checkins.length / 5);
+    // header + sections + overflow note + actions + checkin rows + context ≤ MESSAGE_BLOCK_LIMIT
+    const maxSections = Math.min(MAX_BRIEF_SECTIONS, MESSAGE_BLOCK_LIMIT - 1 - 1 - 1 - checkinBlocks - 1);
+    for (const chunk of chunks.slice(0, maxSections)) blocks.push(mrkdwnSection(chunk));
+    if (chunks.length > maxSections) blocks.push(contextBlock('✂️ Brief truncated here — full brief is in the webapp (AI CEO → Needs You).'));
+
+    blocks.push({
+        type: 'actions',
+        block_id: 'hq_job_actions',
+        elements: [button('✓ Mark Reviewed', 'hq_approve_job', job.id, 'primary')],
+    });
+    for (let i = 0; i < checkins.length; i += 5) {
+        blocks.push({
+            type: 'actions',
+            block_id: `hq_brief_checkins_${i / 5}`,
+            elements: checkins.slice(i, i + 5).map(({ c, idx }) =>
+                button(`💬 Stage Slack to ${clip(c.recipientName, 40)}`, 'hq_stage_brief_slack', JSON.stringify({ jobId: job.id, idx }))
+            ),
+        });
+    }
+    blocks.push(contextBlock('Reply in this thread to ask for [MM:SS] transcript examples or details.'));
+    return blocks.slice(0, MESSAGE_BLOCK_LIMIT);
+}
+
+async function postJobCard(job, channel) {
+    const isBrief = BRIEF_JOB_TYPES.includes(job.job_type);
+    const blocks = isBrief ? buildBriefCardBlocks(job) : buildDraftCardBlocks(job);
+    const text = isBrief ? `${job.title || 'Brief'} — ready for review` : `Needs You: ${job.title || 'draft'}`;
+    const postRes = await web.chat.postMessage({ channel, text: clip(text, 3900), blocks, unfurl_links: false, unfurl_media: false });
+
+    // Re-read before writing so concurrent webapp edits to output_payload are preserved.
+    const { data: latest } = await supabase.from('agent_jobs').select('output_payload').eq('id', job.id).maybeSingle();
+    const payload = latest?.output_payload || job.output_payload || {};
+    const { error } = await supabase
+        .from('agent_jobs')
+        .update({ output_payload: { ...payload, slackHqChannelId: channel, slackHqMessageTs: postRes.ts } })
+        .eq('id', job.id);
+    if (error) console.error(`[Slack HQ] Posted job ${job.id} but failed to store slackHqMessageTs:`, error.message);
+    return postRes.ts;
+}
+
+async function syncNeedsYouToSlackHq() {
+    if (!web || !supabase) return 0;
+    if (sweepRunning) {
+        sweepQueued = true;
+        return 0;
+    }
+    sweepRunning = true;
+    let posted = 0;
+    try {
+        const channel = await getHqChannelId();
+        if (!channel) return 0;
+        const sinceIso = new Date(Date.now() - NEEDS_YOU_LOOKBACK_MS).toISOString();
+        const { data, error } = await supabase
+            .from('agent_jobs')
+            .select('id, job_type, title, prompt, status, output_markdown, output_payload, created_at')
+            .eq('status', 'needs_approval')
+            .in('job_type', [...DRAFT_JOB_TYPES, ...BRIEF_JOB_TYPES])
+            .gte('created_at', sinceIso)
+            .is('output_payload->>slackHqMessageTs', null)
+            .order('created_at', { ascending: true })
+            .limit(NEEDS_YOU_MAX_PER_SWEEP);
+        if (error) {
+            console.warn('[Slack HQ] Needs You query failed:', error.message);
+            return 0;
+        }
+        for (const job of data || []) {
+            if (job.output_payload?.slackHqMessageTs || postingJobIds.has(job.id)) continue;
+            postingJobIds.add(job.id);
+            try {
+                await postJobCard(job, channel);
+                posted++;
+            } catch (e) {
+                console.error(`[Slack HQ] Failed to post job ${job.id}:`, e.data?.error || e.message);
+            } finally {
+                postingJobIds.delete(job.id);
+            }
+        }
+        if (posted > 0) console.log(`[Slack HQ] Posted ${posted} Needs You card(s) to HQ.`);
+    } catch (e) {
+        console.error('[Slack HQ] Needs You sweep error:', e.message || e);
+    } finally {
+        sweepRunning = false;
+        if (sweepQueued) {
+            sweepQueued = false;
+            setTimeout(() => syncNeedsYouToSlackHq(), 500);
+        }
+    }
+    return posted;
+}
+
+async function transitionJob(jobId, nextStatus) {
+    const { data, error } = await supabase
+        .from('agent_jobs')
+        .update({ status: nextStatus, updated_at: new Date().toISOString() })
+        .eq('id', jobId)
+        .eq('status', 'needs_approval')
+        .select('id, job_type, title');
+    if (error) throw new Error(error.message);
+    if (data && data.length > 0) return { ok: true, job: data[0] };
+    const { data: current } = await supabase.from('agent_jobs').select('status').eq('id', jobId).maybeSingle();
+    return { ok: false, status: current?.status || 'missing' };
+}
+
+async function handleApproveJob(body, action) {
+    const jobId = action.value;
+    const res = await transitionJob(jobId, 'approved');
+    if (!res.ok) {
+        await updateMessageStatus(body, { statusText: `ℹ️ Already handled in the webapp (status: ${res.status}).` });
+        return;
+    }
+    const isBrief = BRIEF_JOB_TYPES.includes(res.job.job_type);
+    await updateMessageStatus(body, { statusText: isBrief ? '✅ Marked reviewed.' : '✅ Approved — sending now...' });
+}
+
+async function handleSkipJob(body, action) {
+    const res = await transitionJob(action.value, 'rejected');
+    await updateMessageStatus(body, {
+        statusText: res.ok ? '⏭️ Skipped' : `ℹ️ Already handled in the webapp (status: ${res.status}).`,
+    });
+}
+
+async function handleOpenEditJob(body, action) {
+    const jobId = action.value;
+    const { data: job, error } = await supabase
+        .from('agent_jobs')
+        .select('id, job_type, title, prompt, status, output_markdown, output_payload')
+        .eq('id', jobId)
+        .maybeSingle();
+    if (error || !job) {
+        await updateMessageStatus(body, { statusText: '⚠️ Could not load this draft.' });
+        return;
+    }
+    if (job.status !== 'needs_approval') {
+        await updateMessageStatus(body, { statusText: `ℹ️ Already handled in the webapp (status: ${job.status}).` });
+        return;
+    }
+    const d = draftDetails(job);
+    if (d.text.length > 3000) {
+        await updateMessageStatus(body, {
+            removeBlockIds: [],
+            statusText: '✏️ This draft is longer than Slack allows in a text box (3,000 chars) — edit it in the webapp.',
+        });
+        return;
+    }
+    const blocks = [];
+    if (d.kind === 'email') {
+        blocks.push({
+            type: 'input',
+            block_id: 'subject',
+            label: plain('Subject'),
+            element: { type: 'plain_text_input', action_id: 'value', max_length: 250, ...(d.subject ? { initial_value: clip(d.subject, 250) } : {}) },
+        });
+    }
+    blocks.push({
+        type: 'input',
+        block_id: 'text',
+        label: plain(d.kind === 'email' ? 'Body' : 'Message'),
+        element: { type: 'plain_text_input', action_id: 'value', multiline: true, max_length: 3000, ...(d.text ? { initial_value: d.text } : {}) },
+    });
+    await web.views.open({
+        trigger_id: body.trigger_id,
+        view: {
+            type: 'modal',
+            callback_id: 'hq_edit_job_modal',
+            private_metadata: JSON.stringify({ jobId, channel: body.channel?.id || null, ts: body.message?.ts || null }),
+            title: plain(d.kind === 'email' ? 'Edit Email' : 'Edit Slack Draft', 24),
+            submit: plain('Save', 24),
+            close: plain('Cancel', 24),
+            blocks: [contextBlock(`*To:* ${escapeMrkdwn(d.recipient || '(no recipient)')}`), ...blocks],
+        },
+    });
+}
+
+async function handleEditJobSubmission(view) {
+    const meta = safeJsonParse(view.private_metadata, {}) || {};
+    const values = view.state?.values || {};
+    const text = String(values.text?.value?.value || '').trim();
+    const subject = values.subject ? String(values.subject.value?.value || '').trim() : null;
+
+    const { data: job } = await supabase
+        .from('agent_jobs')
+        .select('id, job_type, title, prompt, status, output_markdown, output_payload')
+        .eq('id', meta.jobId)
+        .maybeSingle();
+    if (!job) return;
+    const d = draftDetails(job);
+    const payload = { ...(job.output_payload || {}) };
+    const patch = { updated_at: new Date().toISOString() };
+    if (d.kind === 'email') {
+        payload.body = text;
+        if (subject != null) payload.subject = subject;
+    } else {
+        payload.messageText = text;
+        patch.output_markdown = `**Slack DM to:** ${payload.recipientName || '_(no recipient yet)_'}${
+            payload.resolveError ? ' _(recipient not resolved — edit before approving)_' : ''
+        }\n\n---\n\n${text}`;
+    }
+    patch.output_payload = payload;
+    const { data: updated, error } = await supabase
+        .from('agent_jobs')
+        .update(patch)
+        .eq('id', job.id)
+        .eq('status', 'needs_approval')
+        .select('id, job_type, title, prompt, status, output_markdown, output_payload');
+    if (!meta.channel || !meta.ts) return;
+    if (error || !updated || updated.length === 0) {
+        await web.chat
+            .postMessage({ channel: meta.channel, thread_ts: meta.ts, text: `⚠️ Edit not saved — ${error ? error.message : 'this draft was already handled in the webapp.'}` })
+            .catch(() => {});
+        return;
+    }
+    const fresh = updated[0];
+    await web.chat
+        .update({
+            channel: meta.channel,
+            ts: meta.ts,
+            text: `Needs You: ${fresh.title || 'draft'} (edited)`,
+            blocks: buildDraftCardBlocks(fresh, { note: `✏️ Edited ${formatEt(new Date().toISOString())} ET` }),
+        })
+        .catch((e) => console.warn('[Slack HQ] chat.update after edit failed:', e.data?.error || e.message));
+}
+
+async function handleStageBriefSlack(body, action) {
+    const { jobId, idx } = safeJsonParse(action.value, {}) || {};
+    const { data: job } = await supabase.from('agent_jobs').select('id, title, output_payload').eq('id', jobId).maybeSingle();
+    const payload = job?.output_payload || {};
+    const checkins = Array.isArray(payload.proposedSlackCheckins) ? payload.proposedSlackCheckins : [];
+    const checkin = checkins[Number(idx)];
+    if (!job || !checkin || !checkin.recipientName || !checkin.messageText) {
+        await updateMessageStatus(body, { removeBlockIds: [], statusText: '⚠️ That check-in draft no longer exists.' });
+        return;
+    }
+    const name = String(checkin.recipientName).trim();
+
+    // Idempotent per brief + recipient (same rule agent-worker uses when the brief is approved).
+    const { data: prior } = await supabase
+        .from('agent_jobs')
+        .select('id')
+        .eq('job_type', 'slack_message')
+        .contains('output_payload', { sourceJobId: job.id, recipientQuery: name })
+        .limit(1);
+    let staged = prior && prior.length > 0;
+    if (!staged) {
+        const { stageSlackApprovalCard } = lazy.agentWorker();
+        const cardId = await stageSlackApprovalCard({
+            recipientQuery: name,
+            messageText: checkin.messageText,
+            title: `Slack ${name}: training check-in`,
+            sourceJobId: job.id,
+        });
+        staged = Boolean(cardId);
+    }
+    if (staged) {
+        const next = checkins.map((c, i) => (i === Number(idx) ? { ...c, selected: true, stagedViaSlackHq: true } : c));
+        await supabase.from('agent_jobs').update({ output_payload: { ...payload, proposedSlackCheckins: next } }).eq('id', job.id);
+    }
+
+    // Drop the clicked button; keep everything else on the card.
+    const blocks = (body.message?.blocks || [])
+        .map((b) => {
+            if (b.type !== 'actions' || !String(b.block_id || '').startsWith('hq_brief_checkins_')) return b;
+            const elements = (b.elements || []).filter((el) => !(el.action_id === 'hq_stage_brief_slack' && el.value === action.value));
+            return elements.length ? { ...b, elements } : null;
+        })
+        .filter(Boolean);
+    await updateMessageStatus(body, {
+        replaceBlocks: blocks,
+        statusText: staged
+            ? `✅ Staged Slack draft to ${escapeMrkdwn(name)} — it will appear here for approval.`
+            : `⚠️ Could not stage Slack draft to ${escapeMrkdwn(name)}.`,
+    });
+    if (staged) setTimeout(() => syncNeedsYouToSlackHq(), 500);
+}
+
+// ---------------------------------------------------------------------------
+// C. Thread replies on briefs → full-transcript Q&A
+// ---------------------------------------------------------------------------
+const QA_COLUMNS = {
+    classroomHitlItems: {
+        table: 'class_facilitation_evaluations',
+        kind: 'Class facilitation',
+        // Deliberately excludes every numeric score column (total_score, *_score, scores_json).
+        columns: ['id', 'location', 'session_title', 'facilitator_name', 'class_date', 'created_at', 'class_headcount', 'summary_markdown', 'coaching_feedback', 'transcript_text'],
+        person: (r) => r.facilitator_name,
+        feedback: (r) => r.coaching_feedback,
+        date: (r) => r.class_date || r.created_at,
+    },
+    cmHitlItems: {
+        table: 'case_management_evaluations',
+        kind: 'Case management',
+        columns: ['id', 'location', 'session_title', 'cm_name', 'session_type', 'created_at', 'summary_markdown', 'feedback', 'next_session_recommendations', 'transcript_text', 'program'],
+        person: (r) => r.cm_name,
+        feedback: (r) => r.feedback,
+        date: (r) => r.created_at,
+    },
+};
+
+function evalIdsFor(item) {
+    const ids = Array.isArray(item?.evalIds) && item.evalIds.length ? item.evalIds : [item?.evalId];
+    return ids.map(Number).filter((n) => Number.isSafeInteger(n) && n > 0);
+}
+
+/** Narrow HITL items to those whose facilitator / CM / location / title is mentioned in the question. */
+function pickRelevantItems(items, question) {
+    const q = String(question || '').toLowerCase();
+    const matches = items.filter(({ item }) => {
+        const fields = [item.facilitator, item.caseManager, item.location, item.sessionTitle, item.participantName]
+            .map((f) => String(f || '').toLowerCase())
+            .filter(Boolean);
+        return fields.some((f) => f.split(/[\s,/()-]+/).some((tok) => tok.length >= 3 && q.includes(tok)));
+    });
+    return (matches.length ? matches : items).slice(0, MAX_QA_ROWS);
+}
+
+async function loadEvaluationRows(selected) {
+    const { queryTurn90, isPostgresEnabled } = lazy.turn90();
+    if (!isPostgresEnabled()) throw new Error('TURN90_DATABASE_URL is not set — transcripts are unavailable.');
+    const idsByList = { classroomHitlItems: new Set(), cmHitlItems: new Set() };
+    for (const { listKey, item } of selected) for (const id of evalIdsFor(item)) idsByList[listKey].add(id);
+
+    const rows = [];
+    for (const [listKey, idSet] of Object.entries(idsByList)) {
+        if (idSet.size === 0) continue;
+        const spec = QA_COLUMNS[listKey];
+        const ids = [...idSet].slice(0, MAX_QA_ROWS);
+        const result = await queryTurn90(
+            `SELECT ${spec.columns.join(', ')} FROM first_shift.${spec.table} WHERE id = ANY($1::bigint[]) ORDER BY id`,
+            [ids]
+        );
+        for (const r of result) rows.push({ listKey, row: r });
+    }
+    return rows.slice(0, MAX_QA_ROWS);
+}
+
+function clipTranscriptAtLine(text, max) {
+    const s = String(text || '').trim();
+    if (s.length <= max) return { text: s, truncated: false };
+    const cut = s.lastIndexOf('\n', max);
+    return { text: s.slice(0, cut > 0 ? cut : max), truncated: true };
+}
+
+async function fetchThreadContext(channel, threadTs, currentTs) {
+    try {
+        const res = await web.conversations.replies({ channel, ts: threadTs, limit: 30 });
+        return (res.messages || [])
+            .filter((m) => m.ts !== threadTs && m.ts !== currentTs && m.text)
+            .slice(-6)
+            .map((m) => `${m.user === JUSTIN_USER_ID ? 'Justin' : 'Assistant'}: ${clip(m.text, 1500)}`)
+            .join('\n\n');
+    } catch {
+        return '';
+    }
+}
+
+async function answerTrainingBriefQuestion(job, question, threadContext) {
+    const { stripScores } = lazy.trainingBrief();
+    const payload = job.output_payload || {};
+    const items = [
+        ...(Array.isArray(payload.classroomHitlItems) ? payload.classroomHitlItems : []).map((item) => ({ listKey: 'classroomHitlItems', item })),
+        ...(Array.isArray(payload.cmHitlItems) ? payload.cmHitlItems : []).map((item) => ({ listKey: 'cmHitlItems', item })),
+    ].filter(({ item }) => evalIdsFor(item).length > 0);
+
+    let rows = [];
+    let loadError = '';
+    if (items.length > 0) {
+        try {
+            rows = await loadEvaluationRows(pickRelevantItems(items, question));
+        } catch (e) {
+            loadError = String(e.message || e).split('\n')[0];
+            console.error('[Slack HQ] Turn90 evaluation read failed:', loadError);
+        }
+    }
+
+    const budget = rows.length ? Math.floor(MAX_QA_TRANSCRIPT_CHARS / rows.length) : 0;
+    let anyTruncated = false;
+    const sessionBlocks = rows.map(({ listKey, row }) => {
+        const spec = QA_COLUMNS[listKey];
+        const { text: transcript, truncated } = clipTranscriptAtLine(row.transcript_text, budget);
+        if (truncated) anyTruncated = true;
+        return [
+            `=== ${spec.kind} — ${row.session_title || 'Untitled session'} (eval #${row.id}) ===`,
+            `${listKey === 'classroomHitlItems' ? 'Facilitator' : 'Case manager'}: ${spec.person(row) || 'Unknown'}`,
+            `Location: ${row.location || 'Unknown'} · Date: ${spec.date(row) || 'Unknown'}`,
+            `Stored summary:\n${clip(stripScores(row.summary_markdown), 4000) || '(none)'}`,
+            `Stored feedback:\n${clip(stripScores(spec.feedback(row)), 4000) || '(none)'}`,
+            `Transcript${truncated ? ' (clipped)' : ''}:\n${transcript || '(transcript unavailable)'}`,
+        ].join('\n');
+    });
+
+    let coachingBlock = '';
+    try {
+        coachingBlock = lazy.coachingRules().coachingRulesPromptBlock() || '';
+    } catch {
+        /* optional */
+    }
+
+    const prompt = `You are the Turn90 SYNAPSE training assistant answering Justin's (a supervisor's) follow-up question about today's training brief.
+
+RULES:
+1. Answer ONLY from the stored session transcripts, evaluation feedback, and brief below. No outside knowledge.
+2. Whenever the transcript has evidence, cite exact verbatim quotes (6–35 words) copied character-for-character, prefixed with their [MM:SS] timestamp and the facilitator/CM name, e.g. [12:04] (Matt, CHS): "…". Never paraphrase inside quotation marks and never invent timestamps.
+3. If the transcripts do not contain the answer, say so plainly instead of guessing.${rows.length === 0 ? '\n4. NO transcripts could be loaded for this question. State that up front, answer only from the brief text, and do not fabricate quotes or timestamps.' : ''}
+5. ZERO numeric scores: never mention points, ratings, "/5", "/10", "/100", percentages, rubric numbers, or any numeric score — describe performance qualitatively only.
+6. Zero example leakage: never pull examples or wording from manuals, playbooks, or curricula — only what was actually said in these sessions.
+7. Format for Slack: concise and direct, short paragraphs or "• " bullets, *single asterisks* for bold. No preamble.
+${coachingBlock}
+
+## Brief: ${job.title || 'Training Brief'}
+${clip(stripScores(job.output_markdown || ''), 8000)}
+
+${threadContext ? `## Earlier in this thread\n${threadContext}\n` : ''}
+## Sessions${anyTruncated ? ' (some transcripts clipped — say so if the answer may be in the omitted part)' : ''}
+${sessionBlocks.join('\n\n') || '(no session data available)'}
+
+## Justin's question
+${question}
+
+Answer:`;
+
+    const { callGeminiWithRetry } = lazy.gemini();
+    const res = await callGeminiWithRetry({ model: GEMINI_MODEL, contents: prompt, config: { temperature: 0.2 } }, 2);
+    let answer = stripScores(String(res?.text || '').trim());
+    if (!answer) throw new Error('Gemini returned an empty answer.');
+    if (loadError) answer = `_⚠️ Transcripts unavailable (${loadError}); answering from the brief only._\n\n${answer}`;
+    return answer;
+}
+
+async function answerL10BriefQuestion(job, question, threadContext) {
+    const prompt = `You are Justin's L10 meeting assistant. Answer his follow-up question ONLY from the L10 brief below. If the brief doesn't contain the answer, say so plainly. Format for Slack: concise, "• " bullets, *single asterisks* for bold. No preamble.
+
+## Brief: ${job.title || 'L10 Brief'}
+${clip(job.output_markdown || '', 30000)}
+
+${threadContext ? `## Earlier in this thread\n${threadContext}\n` : ''}
+## Justin's question
+${question}
+
+Answer:`;
+    const { callGeminiWithRetry } = lazy.gemini();
+    const res = await callGeminiWithRetry({ model: GEMINI_MODEL, contents: prompt, config: { temperature: 0.2 } }, 2);
+    const answer = String(res?.text || '').trim();
+    if (!answer) throw new Error('Gemini returned an empty answer.');
+    return answer;
+}
+
+/** Returns true if the thread belonged to an HQ job card and was handled. */
+async function handleThreadReply(event, text) {
+    const { data } = await supabase
+        .from('agent_jobs')
+        .select('id, job_type, title, output_markdown, output_payload')
+        .eq('output_payload->>slackHqMessageTs', event.thread_ts)
+        .limit(1);
+    const job = data && data[0];
+    if (!job) return false;
+    if (job.output_payload?.slackHqChannelId && job.output_payload.slackHqChannelId !== event.channel) return false;
+    if (!BRIEF_JOB_TYPES.includes(job.job_type)) {
+        await reply(event.channel, event.thread_ts, 'ℹ️ Use the buttons on this card (✏️ Edit to change the draft). Thread Q&A works on training and L10 briefs.');
+        return true;
+    }
+
+    const placeholder = await reply(event.channel, event.thread_ts, '🔎 Reading the full transcripts…');
+    try {
+        const threadContext = await fetchThreadContext(event.channel, event.thread_ts, event.ts);
+        const answer =
+            job.job_type === 'training_brief'
+                ? await answerTrainingBriefQuestion(job, text, threadContext)
+                : await answerL10BriefQuestion(job, text, threadContext);
+        await web.chat.update({ channel: event.channel, ts: placeholder.ts, text: clip(markdownToMrkdwn(answer), 12000) });
+    } catch (e) {
+        console.error('[Slack HQ] Brief Q&A failed:', e.message || e);
+        await web.chat
+            .update({ channel: event.channel, ts: placeholder.ts, text: `⚠️ Couldn't answer that: ${clip(e.message || String(e), 300)}` })
+            .catch(() => {});
+    }
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// D. Chat commands
+// ---------------------------------------------------------------------------
+async function getStaffDirectory() {
+    if (directoryCache.people.length && Date.now() - directoryCache.at < DIRECTORY_TTL_MS) return directoryCache.people;
+    const people = [];
+    let rules = {};
+    try {
+        rules = JSON.parse(fs.readFileSync(path.join(__dirname, 'tagging-rules.json'), 'utf8'));
+    } catch {
+        /* optional */
+    }
+    for (const p of Array.isArray(rules.people) ? rules.people : []) {
+        people.push({ name: p.fullName || p.label || p.tag, label: p.label || '', slackUserId: p.slackUserId || null, email: null });
+    }
+    // Real @turnninety.com emails: Slack profiles (best-effort; needs users:read.email) …
+    await Promise.all(
+        people
+            .filter((p) => p.slackUserId)
+            .map(async (p) => {
+                try {
+                    const res = await web.users.info({ user: p.slackUserId });
+                    const email = String(res.user?.profile?.email || '').toLowerCase();
+                    if (email.endsWith('@turnninety.com')) p.email = email;
+                } catch {
+                    /* scope may be missing */
+                }
+            })
+    );
+    // … plus staff calendars shared with justin@turnninety.com.
+    try {
+        const calendarStaff = await lazy.google().listTurn90StaffCalendarDirectory();
+        for (const s of calendarStaff) {
+            if (people.some((p) => p.email === s.email)) continue;
+            const first = s.name.split(/\s+/)[0].toLowerCase();
+            const match = people.find(
+                (p) => !p.email && (String(p.name || '').toLowerCase() === s.name.toLowerCase() || String(p.label || '').toLowerCase() === first)
+            );
+            if (match) match.email = s.email;
+            else people.push({ name: s.name, label: '', slackUserId: null, email: s.email });
+        }
+    } catch (e) {
+        console.warn('[Slack HQ] Turn90 calendar directory unavailable:', e.message || e);
+    }
+    directoryCache = { at: Date.now(), people };
+    return people;
+}
+
+const INTENT_SCHEMA_HINT = `{
+  "intent": "complete_task" | "add_task" | "schedule_solo" | "schedule_meeting" | "chat",
+  "taskIds": ["<id of open task(s) to complete>"],
+  "newTasks": [{ "title": "Imperative action sentence", "areaId": "coding|emails|slack|calls|admin|research|writing|personal|other|null", "dueIso": "ISO-8601 with offset or null" }],
+  "schedule": { "taskId": "<existing open task id or null>", "title": "task title if new", "startIso": "ISO-8601 with America/New_York offset", "durationMinutes": 30 },
+  "meeting": { "summary": "Meeting title", "startIso": "ISO-8601 with America/New_York offset", "durationMinutes": 30, "attendeeEmails": ["staff@turnninety.com"], "location": "", "description": "" },
+  "reply": "One short sentence to Justin (always required)"
+}`;
+
+async function interpretCommand(text, tasks, people) {
+    const now = easternNow();
+    const taskLines = tasks
+        .slice(0, 150)
+        .map((t) => `- [${t.id}] ${clip(t.title, 140)} (area: ${classifyTaskArea(t).id}${t.due_date ? `, due ${formatEt(t.due_date)} ET` : ''})`)
+        .join('\n');
+    const directory = people
+        .map((p) => `- ${p.name}${p.label && p.label !== p.name ? ` ("${p.label}")` : ''}${p.email ? ` <${p.email}>` : ' (no email on file)'}`)
+        .join('\n');
+
+    const prompt = `You are Justin Evans's Slack command assistant (Turn90). Classify his message into exactly ONE intent and return ONLY JSON.
+
+Current time: ${now.human} (America/New_York) — ISO ${now.iso}
+
+Intents:
+- complete_task: he finished/did/cancelled something on his open task list → taskIds (only ids from the list below).
+- add_task: he wants something added to his to-do list → newTasks (titles as active imperative sentences; no "!" characters).
+- schedule_solo: he wants to block time for himself / put a task on his calendar (no other people invited) → schedule.
+- schedule_meeting: he wants a meeting WITH other people → meeting. attendeeEmails ONLY from the directory below or emails he typed; never invent emails.
+- chat: anything else → just "reply".
+
+Rules: resolve relative dates/times ("tomorrow at 2", "next Tuesday") in America/New_York and output ISO-8601 with the correct offset. Default durationMinutes 30. If no time was given for a schedule intent, pick the next reasonable working-hour slot (9:00–17:00 ET, weekdays) and say so in "reply".
+
+Shape:
+${INTENT_SCHEMA_HINT}
+
+## Open tasks
+${taskLines || '(none)'}
+
+## Turn90 staff directory
+${directory || '(none)'}
+
+## Justin's message
+${text}`;
+
+    const { callGeminiWithRetry } = lazy.gemini();
+    const res = await callGeminiWithRetry(
+        { model: GEMINI_MODEL, contents: prompt, config: { temperature: 0.1, responseMimeType: 'application/json' } },
+        2
+    );
+    const parsed = parseModelJson(res?.text);
+    if (!parsed || typeof parsed !== 'object') throw new Error('Could not parse the command.');
+    return parsed;
+}
+
+async function getConflicts(startIso, durationMinutes, ignoreTaskId = null) {
+    const startMs = new Date(startIso).getTime();
+    const endMs = startMs + Math.max(5, Number(durationMinutes) || 30) * 60000;
+    let events = [];
+    try {
+        events = await lazy.google().getTodaysCalendarEvents(7);
+    } catch (e) {
+        console.warn('[Slack HQ] Calendar read failed:', e.message || e);
+        return { conflicts: [], error: true };
+    }
+    const conflicts = events.filter((ev) => {
+        if (!ev || ev.isAllDay || !ev.start || !ev.end) return false;
+        if (ignoreTaskId && String(ev.plannerTaskId || '') === String(ignoreTaskId)) return false;
+        const s = new Date(ev.start).getTime();
+        const e = new Date(ev.end).getTime();
+        return s < endMs && e > startMs;
+    });
+    return { conflicts, error: false };
+}
+
+function conflictNote({ conflicts, error }) {
+    if (error) return '⚠️ Could not check your calendar for conflicts.';
+    if (!conflicts.length) return '✅ No conflicts on your calendar.';
+    const list = conflicts
+        .slice(0, 5)
+        .map((c) => `• ${escapeMrkdwn(c.summary)} (${formatEt(c.start, { withWeekday: false })}–${formatEt(c.end, { withWeekday: false }).split(', ').pop()})`)
+        .join('\n');
+    return `⚠️ Overlaps with:\n${list}`;
+}
+
+function taskConfirmBlocks(intro, tasks) {
+    return [mrkdwnSection(intro), ...tasks.slice(0, 20).map((t) => taskRowBlock(t))];
+}
+
+async function runIntent(intent, text, ctx) {
+    const { channel, threadTs, tasks, people } = ctx;
+    const openById = new Map(tasks.map((t) => [String(t.id), t]));
+    const replyText = String(intent.reply || '').trim();
+
+    switch (intent.intent) {
+        case 'complete_task': {
+            const ids = (Array.isArray(intent.taskIds) ? intent.taskIds : []).map(String).filter((id) => openById.has(id));
+            if (!ids.length) {
+                await reply(channel, threadTs, `🤔 I couldn't match that to an open task. ${replyText}`.trim());
+                return;
+            }
+            const done = await completeTasks(ids);
+            const titles = done.map((t) => `• ~${escapeMrkdwn(t.title)}~`).join('\n');
+            await reply(channel, threadTs, done.length ? `✅ Completed ${done.length} task${done.length === 1 ? '' : 's'}:\n${titles}` : 'ℹ️ Already completed.');
+            return;
+        }
+
+        case 'add_task': {
+            const items = (Array.isArray(intent.newTasks) ? intent.newTasks : []).filter((t) => t && String(t.title || '').trim()).slice(0, 5);
+            if (!items.length) {
+                await reply(channel, threadTs, `🤔 I couldn't tell what to add. ${replyText}`.trim());
+                return;
+            }
+            const created = [];
+            for (const item of items) {
+                try {
+                    created.push(await createTask({ title: item.title, areaId: item.areaId, dueIso: item.dueIso }));
+                } catch (e) {
+                    console.error('[Slack HQ] add_task failed:', e.message || e);
+                }
+            }
+            scheduleHomeRefresh(0);
+            if (!created.length) {
+                await reply(channel, threadTs, '⚠️ Could not save the task.');
+                return;
+            }
+            const intro = `➕ Added ${created.length} task${created.length === 1 ? '' : 's'}${created
+                .map((t) => ` · ${getAreaEmoji(classifyTaskArea(t).id)}`)
+                .join('')}`;
+            await reply(channel, threadTs, intro, taskConfirmBlocks(`*${intro}*`, created));
+            return;
+        }
+
+        case 'schedule_solo': {
+            const s = intent.schedule || {};
+            if (!s.startIso || Number.isNaN(new Date(s.startIso).getTime())) {
+                await reply(channel, threadTs, `🤔 I need a time to schedule that. ${replyText}`.trim());
+                return;
+            }
+            const startIso = new Date(s.startIso).toISOString();
+            const duration = Math.max(5, Number(s.durationMinutes) || 30);
+            let task = s.taskId && openById.get(String(s.taskId));
+            const conflicts = await getConflicts(startIso, duration, task?.id);
+
+            if (task) {
+                const { error } = await supabase
+                    .from('tasks')
+                    .update({ due_date: startIso, estimated_minutes: duration, updated_at: new Date().toISOString() })
+                    .eq('id', task.id);
+                if (error) throw new Error(error.message);
+                task = { ...task, due_date: startIso, estimated_minutes: duration };
+            } else {
+                const title = String(s.title || '').trim();
+                if (!title) {
+                    await reply(channel, threadTs, `🤔 Which task should I schedule? ${replyText}`.trim());
+                    return;
+                }
+                task = await createTask({ title, dueIso: startIso, estimatedMinutes: duration });
+            }
+            const cal = await lazy.google().upsertTaskCalendarEvent(task, null);
+            scheduleHomeRefresh(0);
+            const calLine = cal.ok
+                ? '📅 On your justin@turnninety.com calendar.'
+                : `⚠️ Saved the time, but the calendar event failed (${escapeMrkdwn(cal.error || 'unknown')}). The 1-minute sync will retry.`;
+            const msg = `🗓️ Scheduled *${escapeMrkdwn(task.title)}* — ${formatEt(startIso)} ET (${duration} min)\n${calLine}\n${conflictNote(conflicts)}`;
+            await reply(channel, threadTs, msg, [mrkdwnSection(msg, button('✓ Done', 'hq_complete_task', task.id))]);
+            return;
+        }
+
+        case 'schedule_meeting': {
+            const m = intent.meeting || {};
+            if (!m.startIso || Number.isNaN(new Date(m.startIso).getTime()) || !String(m.summary || '').trim()) {
+                await reply(channel, threadTs, `🤔 I need a title and time for the meeting. ${replyText}`.trim());
+                return;
+            }
+            const knownEmails = new Set(people.map((p) => p.email).filter(Boolean));
+            const typed = text.toLowerCase();
+            const attendeeEmails = [
+                ...new Set(
+                    (Array.isArray(m.attendeeEmails) ? m.attendeeEmails : [])
+                        .map((e) => String(e || '').trim().toLowerCase())
+                        .filter((e) => isValidEmail(e) && e !== 'justin@turnninety.com' && (knownEmails.has(e) || typed.includes(e)))
+                ),
+            ].slice(0, 15);
+            const startIso = new Date(m.startIso).toISOString();
+            const durationMinutes = Math.max(5, Number(m.durationMinutes) || 30);
+            const summary = clip(String(m.summary).trim(), 150);
+            const conflicts = await getConflicts(startIso, durationMinutes);
+
+            const value = JSON.stringify({ summary, startIso, durationMinutes, attendeeEmails });
+            const lines = [
+                '*📅 Meeting proposal — nothing sent yet*',
+                `*${escapeMrkdwn(summary)}*`,
+                `🕒 ${formatEt(startIso)} ET · ${durationMinutes} min`,
+                `👥 ${attendeeEmails.length ? attendeeEmails.map(escapeMrkdwn).join(', ') : '_No attendees resolved — invite option disabled_'}`,
+            ];
+            const elements = [];
+            if (attendeeEmails.length) elements.push(button('✓ Create & Send Invite', 'hq_confirm_meeting_invite', value, 'primary'));
+            elements.push(button('Create Without Invite', 'hq_confirm_meeting_no_invite', value, attendeeEmails.length ? undefined : 'primary'));
+            elements.push(button('Cancel', 'hq_cancel_meeting', 'cancel'));
+            const blocks = [
+                mrkdwnSection(lines.join('\n')),
+                contextBlock(conflictNote(conflicts)),
+                { type: 'actions', block_id: 'hq_meeting_actions', elements },
+            ];
+            await reply(channel, threadTs, `Meeting proposal: ${summary}`, blocks);
+            return;
+        }
+
+        default:
+            await reply(channel, threadTs, replyText || "🤔 I'm not sure what to do with that. Try “todos”, “add …”, “done with …”, or “schedule …”.");
+    }
+}
+
+async function handleCommand(event, text) {
+    const channel = event.channel;
+    const threadTs = event.thread_ts && event.thread_ts !== event.ts ? event.thread_ts : undefined;
+    if (/^(todos?|list|tasks|to-?dos)$/i.test(text.trim())) {
+        await postTaskList(channel, threadTs);
+        return;
+    }
+    const [tasks, people] = await Promise.all([fetchPendingTasks(), getStaffDirectory()]);
+    let intent;
+    try {
+        intent = await interpretCommand(text, tasks, people);
+    } catch (e) {
+        console.error('[Slack HQ] Command interpretation failed:', e.message || e);
+        await reply(channel, threadTs, `⚠️ Couldn't process that (${clip(e.message || String(e), 200)}).`);
+        return;
+    }
+    try {
+        await runIntent(intent, text, { channel, threadTs, tasks, people });
+    } catch (e) {
+        console.error(`[Slack HQ] Intent ${intent.intent} failed:`, e.message || e);
+        await reply(channel, threadTs, `⚠️ ${intent.intent} failed: ${clip(e.message || String(e), 300)}`);
+    }
+}
+
+async function handleMeetingConfirm(body, action, withInvite) {
+    const lockKey = `meeting:${body.message?.ts}`;
+    if (inFlightActions.has(lockKey)) return;
+    inFlightActions.add(lockKey);
+    try {
+        const data = safeJsonParse(action.value, null);
+        if (!data || !data.summary || !data.startIso) {
+            await updateMessageStatus(body, { removeBlockIds: ['hq_meeting_actions'], statusText: '⚠️ Meeting details were unreadable — nothing created.' });
+            return;
+        }
+        await updateMessageStatus(body, { removeBlockIds: ['hq_meeting_actions'], statusText: '⏳ Creating event…' });
+        const res = await lazy.google().createTurn90CalendarEvent({
+            summary: data.summary,
+            startIso: data.startIso,
+            durationMinutes: data.durationMinutes,
+            attendeeEmails: withInvite ? data.attendeeEmails || [] : [],
+        });
+        const status = res.ok
+            ? `✅ Created${res.htmlLink ? ` — <${res.htmlLink}|open in Calendar>` : ''}. ${
+                  withInvite && (data.attendeeEmails || []).length ? `Invites sent to ${data.attendeeEmails.join(', ')}.` : 'No invites sent.'
+              }`
+            : `⚠️ Calendar event failed: ${escapeMrkdwn(res.error || 'unknown error')}`;
+        await updateMessageStatus(body, { removeBlockIds: ['hq_meeting_actions'], statusText: status });
+    } finally {
+        inFlightActions.delete(lockKey);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Socket Mode wiring
+// ---------------------------------------------------------------------------
+async function onMessage({ event, ack }) {
+    await ack();
+    try {
+        if (!event || event.bot_id || event.subtype === 'bot_message') return;
+        if (event.subtype && !['thread_broadcast', 'file_share'].includes(event.subtype)) return;
+        if (!isJustin(event.user)) return;
+        if (alreadySeen(`msg:${event.channel}:${event.ts}`)) return;
+
+        const hq = await getHqChannelId();
+        const inScope = event.channel === hq || event.channel_type === 'im';
+        if (!inScope) return;
+
+        const text = String(event.text || '').replace(/<@[A-Z0-9]+>/g, '').trim();
+        if (!text) return;
+
+        if (event.thread_ts && event.thread_ts !== event.ts) {
+            const handled = await handleThreadReply(event, text);
+            if (handled) return;
+        }
+        await handleCommand(event, text);
+    } catch (e) {
+        console.error('[Slack HQ] message handler error:', e.message || e);
+    }
+}
+
+async function onAppHomeOpened({ event, ack }) {
+    await ack();
+    if (!event || !isJustin(event.user) || event.tab !== 'home') return;
+    publishHomeTab({ force: true });
+}
+
+async function onInteractive({ body, ack }) {
+    if (!body || !isJustin(body.user?.id)) {
+        await ack();
+        return;
+    }
+
+    if (body.type === 'view_submission') {
+        const cb = body.view?.callback_id;
+        if (cb === 'hq_add_task_modal') {
+            const values = body.view.state?.values || {};
+            const title = cleanTaskTitle(values.title?.value?.value);
+            if (!title) {
+                await ack({ response_action: 'errors', errors: { title: 'Enter a task title.' } });
+                return;
+            }
+            await ack();
+            const areaId = values.area?.value?.selected_option?.value || null;
+            try {
+                const task = await createTask({ title, areaId });
+                scheduleHomeRefresh(0);
+                const area = areaId ? getWorkAreaById(areaId) : classifyTaskArea(task);
+                const intro = `➕ Added *${escapeMrkdwn(task.title)}* → ${getAreaEmoji(area.id)} ${escapeMrkdwn(area.name)}`;
+                await postToHq({ text: `Added task: ${task.title}`, blocks: [mrkdwnSection(intro, button('✓ Done', 'hq_complete_task', task.id))] });
+            } catch (e) {
+                console.error('[Slack HQ] Add task failed:', e.message || e);
+                await postToHq({ text: `⚠️ Could not add "${title}": ${e.message || e}` }).catch(() => {});
+            }
+            return;
+        }
+        if (cb === 'hq_edit_job_modal') {
+            const text = String(body.view.state?.values?.text?.value?.value || '').trim();
+            if (!text) {
+                await ack({ response_action: 'errors', errors: { text: 'The draft cannot be empty.' } });
+                return;
+            }
+            await ack();
+            handleEditJobSubmission(body.view).catch((e) => console.error('[Slack HQ] Edit save failed:', e.message || e));
+            return;
+        }
+        await ack();
+        return;
+    }
+
+    await ack();
+    if (body.type !== 'block_actions') return;
+
+    for (const action of body.actions || []) {
+        const lockKey = `${action.action_id}:${action.value}:${body.message?.ts || 'home'}`;
+        if (inFlightActions.has(lockKey)) continue;
+        inFlightActions.add(lockKey);
+        try {
+            switch (action.action_id) {
+                case 'hq_complete_task': {
+                    await completeTasks([action.value]);
+                    if (body.container?.type === 'message' && body.message) {
+                        await updateMessageStatus(body, { removeBlockIds: [], replaceBlocks: markTaskRowDone(body.message.blocks, action.value) });
+                    }
+                    break;
+                }
+                case 'hq_refresh_home':
+                    await publishHomeTab({ force: true });
+                    break;
+                case 'hq_open_add_task_modal':
+                    await web.views.open({ trigger_id: body.trigger_id, view: buildAddTaskModal() });
+                    break;
+                case 'hq_approve_job':
+                    await handleApproveJob(body, action);
+                    break;
+                case 'hq_edit_job':
+                    await handleOpenEditJob(body, action);
+                    break;
+                case 'hq_skip_job':
+                    await handleSkipJob(body, action);
+                    break;
+                case 'hq_stage_brief_slack':
+                    await handleStageBriefSlack(body, action);
+                    break;
+                case 'hq_confirm_meeting_invite':
+                    await handleMeetingConfirm(body, action, true);
+                    break;
+                case 'hq_confirm_meeting_no_invite':
+                    await handleMeetingConfirm(body, action, false);
+                    break;
+                case 'hq_cancel_meeting':
+                    await updateMessageStatus(body, { removeBlockIds: ['hq_meeting_actions'], statusText: '❌ Cancelled — nothing created.' });
+                    break;
+                default:
+                    break;
+            }
+        } catch (e) {
+            console.error(`[Slack HQ] Action ${action.action_id} failed:`, e.data?.error || e.message || e);
+        } finally {
+            inFlightActions.delete(lockKey);
+        }
+    }
+}
+
+function startRealtimeListeners() {
+    if (!supabase) return;
+    try {
+        supabase
+            .channel('slack-hq-agent-jobs')
+            .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'agent_jobs' }, (payload) => {
+                if (payload?.new?.status === 'needs_approval') setTimeout(() => syncNeedsYouToSlackHq(), 500);
+            })
+            .on('postgres_changes', { event: 'UPDATE', schema: 'public', table: 'agent_jobs' }, (payload) => {
+                const row = payload?.new;
+                if (row?.status === 'needs_approval' && !row.output_payload?.slackHqMessageTs) setTimeout(() => syncNeedsYouToSlackHq(), 500);
+            })
+            .subscribe((status) => {
+                if (status === 'SUBSCRIBED') console.log('[Slack HQ] Realtime agent_jobs listener active.');
+            });
+        supabase
+            .channel('slack-hq-tasks')
+            .on('postgres_changes', { event: '*', schema: 'public', table: 'tasks' }, () => scheduleHomeRefresh(3000))
+            .subscribe();
+    } catch (e) {
+        console.warn('[Slack HQ] Realtime unavailable; relying on 20s polling:', e.message || e);
+    }
+}
+
+async function startSlackHq() {
+    if (started) return;
+    const botToken = process.env.SLACK_BOT_TOKEN;
+    const appToken = process.env.SLACK_APP_TOKEN;
+    if (!botToken || !appToken) {
+        console.log('[Slack HQ] SLACK_BOT_TOKEN / SLACK_APP_TOKEN not set — Slack HQ disabled.');
+        return;
+    }
+    if (!supabase) {
+        console.log('[Slack HQ] Supabase not configured — Slack HQ disabled.');
+        return;
+    }
+    started = true;
+
+    const { WebClient } = require('@slack/web-api');
+    const { SocketModeClient, LogLevel } = require('@slack/socket-mode');
+    web = new WebClient(botToken);
+    socket = new SocketModeClient({ appToken, logLevel: LogLevel ? LogLevel.WARN : undefined });
+
+    socket.on('message', onMessage);
+    socket.on('app_home_opened', onAppHomeOpened);
+    socket.on('interactive', onInteractive);
+    socket.on('error', (e) => console.error('[Slack HQ] Socket error:', e?.message || e));
+
+    try {
+        await socket.start();
+        console.log('[Slack HQ] Socket Mode connected.');
+    } catch (e) {
+        console.error('[Slack HQ] Socket Mode failed to start:', e?.data?.error || e?.message || e);
+        started = false;
+        web = null;
+        socket = null;
+        return;
+    }
+
+    await getHqChannelId();
+    publishHomeTab({ force: true });
+    startRealtimeListeners();
+    syncNeedsYouToSlackHq();
+    sweepTimer = setInterval(() => syncNeedsYouToSlackHq(), NEEDS_YOU_INTERVAL_MS);
+    if (sweepTimer.unref) sweepTimer.unref();
+}
+
+module.exports = { startSlackHq, publishHomeTab, syncNeedsYouToSlackHq, getHqChannelId };
