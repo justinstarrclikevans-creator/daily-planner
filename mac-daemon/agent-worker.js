@@ -2,7 +2,7 @@ const crypto = require('crypto');
 const path = require('path');
 require('dotenv').config({ path: path.join(__dirname, '.env') });
 
-const { supabase } = require('./supabase');
+const { supabase, syncTaskToSupabase } = require('./supabase');
 const { callGeminiWithRetry, getGeminiMonthlyBudgetStatus } = require('./gemini-helper');
 const { hasGmailSendScope, sendGmailEmail } = require('./google');
 const { isLeadOceanConfigured, searchPeople, enrichPerson } = require('./leadocean');
@@ -1555,6 +1555,49 @@ async function executeApprovedJob(job) {
         messageTs: sendRes.ts,
       });
       console.log(`[Agent Worker] Sent approved Slack DM (${sendRes.ts}) to ${recipientName || userId}.`);
+      return;
+    }
+
+    // 0a2. Letterly Suggested To-Dos — approved as a whole (webapp / AI CEO). Add every still-pending item;
+    //      items already added or skipped one-by-one in Slack HQ are left alone.
+    if (currentJob.job_type === 'letterly_todo_proposals') {
+      const proposedTasks = Array.isArray(payload.proposedTasks) ? payload.proposedTasks : [];
+      const noteId = String(payload.letterlyNoteId || '');
+      let addedCount = 0;
+      const errors = [];
+      for (const item of proposedTasks) {
+        if (!item || item.status !== 'pending' || !String(item.title || '').trim()) continue;
+        const title = String(item.title).trim();
+        const description = `Verbatim (Letterly): "${String(item.verbatimQuote || '').trim()}"\n[Letterly #${noteId}]`;
+        try {
+          await addReminder('General', title, description, 'none').catch(() => false);
+          await syncTaskToSupabase({
+            title,
+            description,
+            listName: 'General',
+            projectId: null,
+            tags: [],
+            subtasks: [],
+            estimatedMinutes: null,
+            priority: 'none',
+            source: 'letterly',
+          });
+          item.status = 'added';
+          addedCount++;
+        } catch (e) {
+          errors.push(`"${title}": ${e.message || e}`);
+        }
+      }
+      await supabase
+        .from('agent_jobs')
+        .update({ output_payload: { ...payload, proposedTasks }, updated_at: new Date().toISOString() })
+        .eq('id', currentJob.id);
+      await markJobExecuted(currentJob.id, {
+        action: 'letterly_todos_added',
+        addedCount,
+        ...(errors.length ? { errors } : {}),
+      });
+      console.log(`[Agent Worker] Added ${addedCount} approved Letterly to-do(s) from job ${currentJob.id}.`);
       return;
     }
 

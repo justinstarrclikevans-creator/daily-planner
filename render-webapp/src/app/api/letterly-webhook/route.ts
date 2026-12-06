@@ -366,8 +366,14 @@ export async function POST(req: NextRequest) {
     const items = await triage(noteId, title, rawContent);
     const results: Record<string, unknown>[] = [];
 
-    for (const item of items) {
-      if (item.lane === 'task') {
+    // Suggested to-dos: stage ONE 'needs_approval' job per recording (1-tap approval in Slack HQ / AI CEO).
+    const taskItems = items.filter((i): i is Extract<RoutedItem, { lane: 'task' }> => i.lane === 'task');
+    if (taskItems.length > 0) {
+      const seen = new Set<string>();
+      const filtered: Extract<RoutedItem, { lane: 'task' }>[] = [];
+      for (const item of taskItems) {
+        const norm = normalizeTitle(item.title);
+        if (!norm || seen.has(norm)) continue;
         const existing = await sbJson<{ id: string }[]>(
           `/tasks?select=id,title&title=ilike.${encodeURIComponent(item.title.replace(/[*%,()]/g, ' '))}&limit=1`
         );
@@ -375,21 +381,39 @@ export async function POST(req: NextRequest) {
           results.push({ lane: 'task', title: item.title, skipped: 'duplicate' });
           continue;
         }
-        const now = new Date().toISOString();
-        const rows = await insertRow('tasks', {
-          id: crypto.randomUUID(),
-          title: item.title,
-          description: `Verbatim (Letterly): "${item.verbatimQuote}"\n${marker}`,
-          list_name: 'General',
-          status: 'pending',
-          source: 'letterly',
-          estimated_minutes: 5,
-          subtasks: [],
-          in_play_queue: false,
-          created_at: now,
-          updated_at: now,
+        seen.add(norm);
+        filtered.push(item);
+      }
+      if (filtered.length === 0) {
+        results.push({ lane: 'task', skipped: 'duplicate_or_empty' });
+      } else {
+        const job = await insertAgentJob({
+          agent_role: 'ceo',
+          job_type: 'letterly_todo_proposals',
+          title: `Letterly Suggested To-Dos: ${note.title ? title : `#${noteId}`}`,
+          prompt: filtered.map((t) => t.verbatimQuote).join('\n'),
+          status: 'needs_approval',
+          output_markdown: filtered
+            .map((t) => `- **${t.title}**\n  _Verbatim (Letterly #${noteId}):_ "${t.verbatimQuote.trim()}"`)
+            .join('\n'),
+          output_payload: {
+            letterlyNoteId: noteId,
+            recordingTitle: title,
+            proposedTasks: filtered.map((t, i) => ({
+              id: `lt-${i + 1}`,
+              title: t.title,
+              verbatimQuote: t.verbatimQuote.trim(),
+              status: 'pending',
+            })),
+          },
         });
-        results.push({ lane: 'task', title: item.title, id: rows?.[0]?.id || null, normalized: normalizeTitle(item.title) });
+        results.push({ lane: 'task', proposed: filtered.length, jobId: job?.id || null });
+      }
+    }
+
+    for (const item of items) {
+      if (item.lane === 'task') {
+        continue;
       } else if (item.lane === 'slack_message') {
         for (const recipient of item.recipients) {
           // Strict 1-tap approval. The daemon resolves the Slack user at approval time; nothing is sent before.

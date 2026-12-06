@@ -44,6 +44,8 @@ const TASK_SOURCE = 'justin-hq'; // deliberately NOT containing "slack" so class
 const DRAFT_JOB_TYPES = ['slack_message', 'email_draft', 'email_outreach'];
 const BRIEF_JOB_TYPES = ['training_brief', 'l10_brief'];
 const EMAIL_JOB_TYPES = new Set(['email_draft', 'email_outreach']);
+const LETTERLY_PROPOSALS_JOB_TYPE = 'letterly_todo_proposals';
+const LETTERLY_PROPOSALS_MAX_ITEMS = 12; // 1 header + 12×2 + overflow + bulk + status ≤ MESSAGE_BLOCK_LIMIT
 
 let web = null;
 let socket = null;
@@ -66,6 +68,7 @@ let lastBoardSignature = '';
 
 const seenEventKeys = new Map(); // socket-mode retry dedupe
 const inFlightActions = new Set();
+const letterlyJobLocks = new Map(); // jobId -> Promise (serializes per-card read-modify-write of proposedTasks)
 
 let directoryCache = { at: 0, people: [] };
 
@@ -801,10 +804,62 @@ function buildBriefCardBlocks(job) {
     return blocks.slice(0, MESSAGE_BLOCK_LIMIT);
 }
 
+function buildLetterlyProposalsBlocks(job, { note } = {}) {
+    const p = job.output_payload || {};
+    const recordingTitle = String(p.recordingTitle || job.title || `Letterly #${p.letterlyNoteId || ''}`);
+    const items = (Array.isArray(p.proposedTasks) ? p.proposedTasks : []).filter((t) => t && t.id && t.title);
+    const blocks = [mrkdwnSection('*🎙️ Suggested To-Dos from Letterly — ' + escapeMrkdwn(recordingTitle) + '*')];
+    for (const item of items.slice(0, LETTERLY_PROPOSALS_MAX_ITEMS)) {
+        if (item.status === 'added') {
+            blocks.push(mrkdwnSection('✅ *Added:* ' + escapeMrkdwn(item.title)));
+        } else if (item.status === 'skipped') {
+            blocks.push(mrkdwnSection('⏭️ ~Skipped: ' + escapeMrkdwn(item.title) + '~'));
+        } else if (item.status === 'pending') {
+            const area = classifyTaskArea({ title: item.title, description: item.verbatimQuote || '', source: 'letterly' });
+            blocks.push(
+                mrkdwnSection(
+                    '*• ' + escapeMrkdwn(item.title) + '*  _(' + getAreaEmoji(area.id) + ' ' + escapeMrkdwn(area.name) + ')_\n> _"' +
+                        escapeMrkdwn(clip(item.verbatimQuote, 350)) + '"_'
+                )
+            );
+            blocks.push({
+                type: 'actions',
+                block_id: 'hq_lt_item_' + item.id,
+                elements: [
+                    button('✓ Add', 'hq_letterly_task_add', JSON.stringify({ jobId: job.id, id: item.id }), 'primary'),
+                    button('Skip', 'hq_letterly_task_skip', JSON.stringify({ jobId: job.id, id: item.id })),
+                ],
+            });
+        }
+    }
+    if (items.length > LETTERLY_PROPOSALS_MAX_ITEMS) {
+        const hidden = items.length - LETTERLY_PROPOSALS_MAX_ITEMS;
+        blocks.push(contextBlock(`…plus ${hidden} more suggestion${hidden === 1 ? '' : 's'} — see AI CEO → Needs You in the webapp.`));
+    }
+    const pendingCount = items.filter((t) => t.status === 'pending').length;
+    if (pendingCount >= 2) {
+        blocks.push({
+            type: 'actions',
+            block_id: 'hq_lt_bulk',
+            elements: [
+                button('✓ Add All Remaining', 'hq_letterly_task_add_all', job.id, 'primary'),
+                button('Skip All Remaining', 'hq_letterly_task_skip_all', job.id),
+            ],
+        });
+    }
+    if (note) blocks.push({ ...contextBlock(note), block_id: 'hq_status' });
+    return blocks.slice(0, MESSAGE_BLOCK_LIMIT);
+}
+
 async function postJobCard(job, channel) {
     const isBrief = BRIEF_JOB_TYPES.includes(job.job_type);
-    const blocks = isBrief ? buildBriefCardBlocks(job) : buildDraftCardBlocks(job);
-    const text = isBrief ? `${job.title || 'Brief'} — ready for review` : `Needs You: ${job.title || 'draft'}`;
+    const isLetterly = job.job_type === LETTERLY_PROPOSALS_JOB_TYPE;
+    const blocks = isLetterly ? buildLetterlyProposalsBlocks(job) : isBrief ? buildBriefCardBlocks(job) : buildDraftCardBlocks(job);
+    const text = isLetterly
+        ? `Suggested To-Dos from Letterly — ${job.output_payload?.recordingTitle || job.title || ''}`
+        : isBrief
+        ? `${job.title || 'Brief'} — ready for review`
+        : `Needs You: ${job.title || 'draft'}`;
     const postRes = await web.chat.postMessage({ channel, text: clip(text, 3900), blocks, unfurl_links: false, unfurl_media: false });
 
     // Re-read before writing so concurrent webapp edits to output_payload are preserved.
@@ -834,7 +889,7 @@ async function syncNeedsYouToSlackHq() {
             .from('agent_jobs')
             .select('id, job_type, title, prompt, status, output_markdown, output_payload, created_at')
             .eq('status', 'needs_approval')
-            .in('job_type', [...DRAFT_JOB_TYPES, ...BRIEF_JOB_TYPES])
+            .in('job_type', [...DRAFT_JOB_TYPES, ...BRIEF_JOB_TYPES, LETTERLY_PROPOSALS_JOB_TYPE])
             .gte('created_at', sinceIso)
             .is('output_payload->>slackHqMessageTs', null)
             .order('created_at', { ascending: true })
@@ -998,6 +1053,129 @@ async function handleEditJobSubmission(view) {
             blocks: buildDraftCardBlocks(fresh, { note: `✏️ Edited ${formatEt(new Date().toISOString())} ET` }),
         })
         .catch((e) => console.warn('[Slack HQ] chat.update after edit failed:', e.data?.error || e.message));
+}
+
+/** Serialize per-job work so concurrent taps on the same Letterly card don't clobber each other's statuses. */
+function withLetterlyJobLock(jobId, fn) {
+    const prev = letterlyJobLocks.get(jobId) || Promise.resolve();
+    const next = prev.catch(() => {}).then(fn);
+    letterlyJobLocks.set(jobId, next);
+    next.finally(() => {
+        if (letterlyJobLocks.get(jobId) === next) letterlyJobLocks.delete(jobId);
+    }).catch(() => {});
+    return next;
+}
+
+async function handleLetterlyTaskAction(body, action) {
+    const isAdd = action.action_id === 'hq_letterly_task_add' || action.action_id === 'hq_letterly_task_add_all';
+    const isAll = action.action_id === 'hq_letterly_task_add_all' || action.action_id === 'hq_letterly_task_skip_all';
+    let jobId = null;
+    let itemId = null;
+    if (isAll) {
+        jobId = String(action.value || '');
+    } else {
+        const v = safeJsonParse(action.value, {}) || {};
+        jobId = String(v.jobId || '');
+        itemId = String(v.id || '');
+    }
+    if (!jobId) return;
+
+    await withLetterlyJobLock(jobId, async () => {
+        const { data: job, error: loadErr } = await supabase
+            .from('agent_jobs')
+            .select('id, job_type, title, status, output_payload')
+            .eq('id', jobId)
+            .maybeSingle();
+        if (loadErr || !job) {
+            await updateMessageStatus(body, { removeBlockIds: [], statusText: '⚠️ Could not load these suggestions.' });
+            return;
+        }
+        const channel = body.channel?.id || body.container?.channel_id || job.output_payload?.slackHqChannelId;
+        const ts = body.message?.ts || body.container?.message_ts || job.output_payload?.slackHqMessageTs;
+        const refreshCard = async (fresh, note) => {
+            if (!channel || !ts) return;
+            await web.chat
+                .update({
+                    channel,
+                    ts,
+                    text: clip(`Suggested To-Dos from Letterly — ${fresh.output_payload?.recordingTitle || fresh.title || ''}`, 3900),
+                    blocks: buildLetterlyProposalsBlocks(fresh, { note }),
+                })
+                .catch((e) => console.warn('[Slack HQ] chat.update (Letterly) failed:', e.data?.error || e.message));
+        };
+        if (job.status !== 'needs_approval') {
+            await refreshCard(job, `ℹ️ Already handled in the webapp (status: ${job.status}).`);
+            return;
+        }
+
+        const payload = job.output_payload || {};
+        const proposedTasks = (Array.isArray(payload.proposedTasks) ? payload.proposedTasks : []).map((t) => ({ ...t }));
+        const targets = proposedTasks.filter((t) => t && t.status === 'pending' && (isAll || String(t.id) === itemId));
+        if (targets.length === 0) {
+            await refreshCard(job);
+            return;
+        }
+
+        let addedCount = 0;
+        let skippedCount = 0;
+        const errors = [];
+        for (const item of targets) {
+            if (isAdd) {
+                try {
+                    const row = await createTask({
+                        title: item.title,
+                        description: 'Verbatim (Letterly): "' + item.verbatimQuote + '"\n[Letterly #' + (payload.letterlyNoteId || '') + ']',
+                    });
+                    item.status = 'added';
+                    item.taskId = row.id;
+                    addedCount++;
+                } catch (e) {
+                    errors.push(`"${item.title}": ${e.message || e}`);
+                }
+            } else {
+                item.status = 'skipped';
+                skippedCount++;
+            }
+        }
+
+        const nowIso = new Date().toISOString();
+        const remaining = proposedTasks.filter((t) => t && t.status === 'pending').length;
+        const patch = { output_payload: { ...payload, proposedTasks }, updated_at: nowIso };
+        if (remaining === 0) {
+            patch.status = 'executed';
+            patch.executed_at = nowIso;
+            patch.execution_error = '';
+            patch.execution_result = {
+                action: 'letterly_todos_resolved_in_slack',
+                addedCount: proposedTasks.filter((t) => t?.status === 'added').length,
+                skippedCount: proposedTasks.filter((t) => t?.status === 'skipped').length,
+            };
+        }
+        const { data: updated, error: updErr } = await supabase
+            .from('agent_jobs')
+            .update(patch)
+            .eq('id', job.id)
+            .eq('status', 'needs_approval')
+            .select('id, job_type, title, status, output_payload');
+        const fresh = updated && updated[0] ? updated[0] : { ...job, ...patch };
+        let note = null;
+        if (updErr || !updated || updated.length === 0) {
+            note = `⚠️ Could not save card state${updErr ? ` (${updErr.message})` : ' — it was handled in the webapp meanwhile'}.`;
+        } else if (errors.length) {
+            note = `⚠️ Failed to add ${errors.length}: ${errors.join('; ')}`;
+        } else if (remaining === 0) {
+            note = '✅ All suggestions handled.';
+        }
+        await refreshCard(fresh, note);
+
+        if (addedCount > 0) {
+            scheduleHomeRefresh(0);
+            syncPinnedTodoBoard({ force: true }).catch(() => {});
+        }
+        if (addedCount || skippedCount) {
+            console.log(`[Slack HQ] Letterly job ${job.id}: +${addedCount} added, ${skippedCount} skipped, ${remaining} pending.`);
+        }
+    });
 }
 
 async function handleStageBriefSlack(body, action) {
@@ -1685,6 +1863,12 @@ async function onInteractive({ body, ack }) {
                     break;
                 case 'hq_stage_brief_slack':
                     await handleStageBriefSlack(body, action);
+                    break;
+                case 'hq_letterly_task_add':
+                case 'hq_letterly_task_add_all':
+                case 'hq_letterly_task_skip':
+                case 'hq_letterly_task_skip_all':
+                    await handleLetterlyTaskAction(body, action);
                     break;
                 case 'hq_confirm_meeting_invite':
                     await handleMeetingConfirm(body, action, true);

@@ -12,8 +12,8 @@ require('dotenv').config({ path: path.join(__dirname, '.env') });
 
 const { triageLetterlyNote } = require('./ai');
 const { resolveSlackRecipient } = require('./slack');
-const { getIncompleteReminders, getRecentCompletedReminders, addReminder } = require('./reminders');
-const { supabase, syncTaskToSupabase } = require('./supabase');
+const { getIncompleteReminders, getRecentCompletedReminders } = require('./reminders');
+const { supabase } = require('./supabase');
 const {
     insertNote,
     appendToL10Agenda,
@@ -86,29 +86,51 @@ async function insertAgentJob(row) {
     return Array.isArray(data) ? data[0] : payload;
 }
 
-async function routeTask(item, note, ctx) {
-    const norm = normalizeTitle(item.title);
-    if (!norm) return { lane: 'task', skipped: 'empty' };
-    if (ctx.activeTitles.has(norm) || ctx.completedTitles.has(norm)) {
-        console.log(`[Letterly Router] Task already exists/completed, skipping: "${item.title}"`);
-        return { lane: 'task', skipped: 'duplicate', title: item.title };
+/**
+ * Stage all of a recording's suggested to-dos as ONE 'needs_approval' agent job (1-tap approval in
+ * Slack HQ / AI CEO). Nothing is added to Reminders until Justin approves.
+ */
+async function stageLetterlyTodoProposals(taskItems, note, ctx) {
+    const seen = new Set();
+    const filtered = [];
+    for (const item of taskItems || []) {
+        if (!item || item.lane !== 'task') continue;
+        const norm = normalizeTitle(item.title);
+        if (!norm || seen.has(norm)) continue;
+        if (ctx.activeTitles.has(norm) || ctx.completedTitles.has(norm)) {
+            console.log(`[Letterly Router] Task already exists/completed, skipping: "${item.title}"`);
+            continue;
+        }
+        seen.add(norm);
+        filtered.push(item);
     }
-    const description = `Verbatim (Letterly): "${quoteForNotes(item.verbatimQuote)}"\n[Letterly #${note.id}]`;
-    const ok = await addReminder('General', item.title, description, 'none');
-    if (ok) ctx.activeTitles.add(norm);
-    await syncTaskToSupabase({
-        title: item.title,
-        description,
-        listName: 'General',
-        projectId: null,
-        tags: [],
-        subtasks: [],
-        estimatedMinutes: null,
-        priority: 'none',
-        source: 'letterly',
+    if (filtered.length === 0) return { lane: 'task', skipped: 'duplicate_or_empty' };
+
+    const output_markdown = filtered
+        .map((t) => `- **${t.title}**\n  _Verbatim (Letterly #${note.id}):_ "${quoteForNotes(t.verbatimQuote)}"`)
+        .join('\n');
+    const job = await insertAgentJob({
+        agent_role: 'ceo',
+        job_type: 'letterly_todo_proposals',
+        title: 'Letterly Suggested To-Dos: ' + (note.title || '#' + note.id),
+        prompt: filtered.map((t) => t.verbatimQuote).join('\n'),
+        status: 'needs_approval',
+        output_markdown,
+        output_payload: {
+            letterlyNoteId: String(note.id),
+            recordingTitle: String(note.title || 'Letterly #' + note.id),
+            proposedTasks: filtered.map((t, i) => ({
+                id: 'lt-' + (i + 1),
+                title: t.title,
+                verbatimQuote: quoteForNotes(t.verbatimQuote),
+                status: 'pending',
+            })),
+        },
     });
-    console.log(`[Letterly Router] Task added: "${item.title}"`);
-    return { lane: 'task', title: item.title, reminderAdded: ok };
+    // Reserve titles so a later recording in the same run doesn't re-propose them.
+    for (const t of filtered) ctx.activeTitles.add(normalizeTitle(t.title));
+    console.log(`[Letterly Router] Staged ${filtered.length} suggested to-do(s) for #${note.id} -> Needs You (1-tap approval).`);
+    return { lane: 'task', proposed: filtered.length, jobId: job?.id || null };
 }
 
 async function routeSlackMessage(item, note) {
@@ -303,9 +325,18 @@ async function processLetterlyNotes(notes = [], { force = false } = {}) {
                 console.log(`[Letterly Router] Triage Letterly #${note.id}: "${note.title}"`);
                 const items = await triageLetterlyNote(note, { existingTodos: active, completedTodos: completed });
                 const routed = [];
+                const taskItems = items.filter((item) => item && item.lane === 'task');
+                if (taskItems.length > 0) {
+                    try {
+                        routed.push(await stageLetterlyTodoProposals(taskItems, note, ctx));
+                    } catch (taskErr) {
+                        console.error(`[Letterly Router] Failed staging task proposals for #${note.id}:`, taskErr.message);
+                        routed.push({ lane: 'task', error: taskErr.message });
+                    }
+                }
                 for (const item of items) {
                     try {
-                        if (item.lane === 'task') routed.push(await routeTask(item, note, ctx));
+                        if (item.lane === 'task') continue;
                         else if (item.lane === 'slack_message') routed.push(...(await routeSlackMessage(item, note)));
                         else if (item.lane === 'delegate') routed.push(await routeDelegate(item, note));
                         else if (item.lane === 'vault_note') routed.push(await routeVaultNote(item, note));
