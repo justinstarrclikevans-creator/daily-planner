@@ -28,7 +28,7 @@ const { appendCoachingRule, normalizeRuleScope } = require('./coaching-rules');
 
 const CLAUDE_CODE_BIN = '/Users/justinevans/.local/bin/claude';
 const ANTIGRAVITY_API_BIN = '/Users/justinevans/.gemini/antigravity/bin/agentapi';
-const LETTERLY_TOKENS_PATH = '/Users/justinevans/.gemini/antigravity/mcp_oauth_tokens.json';
+const LETTERLY_TOKENS_PATH = path.join(__dirname, 'token_letterly.json');
 
 const TURN90_SQLITE_DB_PATH = '/Users/justinevans/Desktop/Turn90/docs/lscmi/audio-interview-app/data/app_database.sqlite';
 const HITL_FEEDBACK_LOG_PATH =

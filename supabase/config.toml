@@ -1,0 +1,2 @@
+[functions.letterly-webhook]
+verify_jwt = false

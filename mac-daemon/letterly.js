@@ -3,19 +3,54 @@ const path = require('path');
 require('dotenv').config({ path: path.join(__dirname, '.env') });
 
 const MCP_URL = 'https://mcp.letterly.app/mcp';
-const OAUTH_TOKENS_PATH = '/Users/justinevans/.gemini/antigravity/mcp_oauth_tokens.json';
+const OAUTH_TOKENS_PATH = path.join(__dirname, 'token_letterly.json');
+// Legacy shared store — read once only to seed token_letterly.json if it doesn't exist yet.
+const LEGACY_OAUTH_TOKENS_PATH = '/Users/justinevans/.gemini/antigravity/mcp_oauth_tokens.json';
 
-async function refreshOAuthToken() {
-    if (!fs.existsSync(OAUTH_TOKENS_PATH)) return null;
+// Single-flight lock: concurrent crons (15-min + hourly) share one in-flight refresh so a
+// rotating refresh_token is never spent twice.
+let refreshPromise = null;
+
+function writeJsonAtomic(filePath, data) {
+    const tmpPath = `${filePath}.tmp`;
+    fs.writeFileSync(tmpPath, JSON.stringify(data, null, 2), { mode: 0o600 });
+    fs.renameSync(tmpPath, filePath);
+}
+
+// Returns the parsed token store ({ [MCP_URL]: { token, client_id, token_url } }) or null.
+function loadTokenStore() {
+    if (fs.existsSync(OAUTH_TOKENS_PATH)) {
+        return JSON.parse(fs.readFileSync(OAUTH_TOKENS_PATH, 'utf8'));
+    }
+    if (fs.existsSync(LEGACY_OAUTH_TOKENS_PATH)) {
+        try {
+            const legacy = JSON.parse(fs.readFileSync(LEGACY_OAUTH_TOKENS_PATH, 'utf8'));
+            const entry = legacy[MCP_URL] || legacy['letterly'];
+            if (entry) {
+                const store = { [MCP_URL]: entry };
+                writeJsonAtomic(OAUTH_TOKENS_PATH, store);
+                console.log('[Letterly MCP] Migrated Letterly OAuth entry from legacy store to token_letterly.json');
+                return store;
+            }
+        } catch (e) {
+            console.error('[Letterly MCP] Failed to read legacy token store:', e.message);
+        }
+    }
+    return null;
+}
+
+async function doRefreshOAuthToken() {
     try {
-        const raw = JSON.parse(fs.readFileSync(OAUTH_TOKENS_PATH, 'utf8'));
+        const raw = loadTokenStore();
+        if (!raw) return null;
         const entry = raw[MCP_URL] || raw['letterly'];
         if (!entry || !entry.token?.refresh_token || !entry.token_url) return null;
 
         const params = new URLSearchParams({
             grant_type: 'refresh_token',
             refresh_token: entry.token.refresh_token,
-            client_id: entry.client_id || ''
+            client_id: entry.client_id || '',
+            resource: MCP_URL
         });
         const resp = await fetch(entry.token_url, {
             method: 'POST',
@@ -29,11 +64,12 @@ async function refreshOAuthToken() {
             if (refreshed.expires_in) {
                 entry.token.expiry = new Date(Date.now() + refreshed.expires_in * 1000).toISOString();
             }
-            fs.writeFileSync(OAUTH_TOKENS_PATH, JSON.stringify(raw, null, 2));
+            writeJsonAtomic(OAUTH_TOKENS_PATH, raw);
             console.log('[Letterly MCP] Successfully refreshed OAuth access token.');
             return entry.token.access_token;
         } else {
-            console.error('[Letterly MCP] Refresh token call failed HTTP:', resp.status);
+            const body = await resp.text().catch(() => '');
+            console.error('[Letterly MCP] Refresh token call failed HTTP:', resp.status, body.slice(0, 300));
             return null;
         }
     } catch (e) {
@@ -42,21 +78,30 @@ async function refreshOAuthToken() {
     }
 }
 
+function refreshOAuthToken() {
+    if (!refreshPromise) {
+        refreshPromise = doRefreshOAuthToken().finally(() => {
+            refreshPromise = null;
+        });
+    }
+    return refreshPromise;
+}
+
 async function getValidAccessToken(forceRefresh = false) {
     if (forceRefresh) {
         return await refreshOAuthToken();
     }
 
-    if (!fs.existsSync(OAUTH_TOKENS_PATH)) {
-        if (process.env.LETTERLY_ACCESS_TOKEN && process.env.LETTERLY_ACCESS_TOKEN.trim()) {
-            return process.env.LETTERLY_ACCESS_TOKEN.trim();
-        }
-        console.error('[Letterly MCP] Missing mcp_oauth_tokens.json');
-        return null;
-    }
-
     try {
-        const raw = JSON.parse(fs.readFileSync(OAUTH_TOKENS_PATH, 'utf8'));
+        const raw = loadTokenStore();
+        if (!raw) {
+            if (process.env.LETTERLY_ACCESS_TOKEN && process.env.LETTERLY_ACCESS_TOKEN.trim()) {
+                return process.env.LETTERLY_ACCESS_TOKEN.trim();
+            }
+            console.error('[Letterly MCP] Missing token_letterly.json — run auth-letterly-mcp.js');
+            return null;
+        }
+
         const entry = raw[MCP_URL] || raw['letterly'];
         if (!entry || !entry.token || !entry.token.access_token) {
             if (process.env.LETTERLY_ACCESS_TOKEN) return process.env.LETTERLY_ACCESS_TOKEN.trim();
