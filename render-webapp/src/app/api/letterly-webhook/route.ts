@@ -14,10 +14,6 @@ const GEMINI_API_KEY = process.env.GEMINI_API_KEY;
 const WEBHOOK_SECRET = (process.env.LETTERLY_WEBHOOK_SECRET || '').trim();
 
 const L10_FOLDER = 'Turn90 Ops & Dual L10s';
-const L10_AGENDA_TITLES: Record<'leadership' | 'program', string> = {
-  leadership: 'Leadership L10 — Running Agenda',
-  program: 'Program L10 — Running Agenda',
-};
 const CANONICAL: readonly string[] = CANONICAL_NOTE_FOLDERS;
 const DELEGATE_JOB_TYPES = ['email_outreach', 'rerun_coworker', 'task_assist'] as const;
 const CODE_REPOS = ['todo', 'turn90', 'synapse', 'liturgy', 'resource'] as const;
@@ -284,20 +280,6 @@ async function insertRow(table: string, row: Record<string, unknown>) {
   });
 }
 
-async function insertNote(title: string, content: string, folder: string) {
-  const now = new Date().toISOString();
-  const rows = await insertRow('notes', {
-    id: crypto.randomUUID(),
-    title: title.slice(0, 180) || 'Letterly Note',
-    content,
-    folder,
-    source: 'letterly',
-    created_at: now,
-    updated_at: now,
-  });
-  return rows?.[0] || null;
-}
-
 async function insertAgentJob(row: Record<string, unknown>) {
   const now = new Date().toISOString();
   const rows = await insertRow('agent_jobs', {
@@ -318,39 +300,14 @@ async function insertAgentJob(row: Record<string, unknown>) {
   return rows?.[0] || null;
 }
 
-async function appendToL10Agenda(l10Type: 'leadership' | 'program', verbatim: string, dateStr: string, marker: string) {
-  const title = L10_AGENDA_TITLES[l10Type];
-  const existing = await sbJson<{ id: string; content: string }[]>(
-    `/notes?select=id,content&title=eq.${encodeURIComponent(title)}&folder=eq.${encodeURIComponent(L10_FOLDER)}&order=updated_at.desc&limit=1`
-  );
-  let note = existing?.[0] || null;
-  if (!note) {
-    const header =
-      l10Type === 'leadership'
-        ? '# Leadership L10 — Running Agenda\n_Wednesdays 12:00–13:30 · Verbatim items captured from Letterly_\n'
-        : '# Program L10 — Running Agenda\n_Tuesdays · Verbatim items captured from Letterly_\n';
-    const created = await insertNote(title, header, L10_FOLDER);
-    if (!created) return null;
-    note = { id: String(created.id), content: String(created.content || header) };
-  }
-  if (String(note.content || '').includes(marker)) return note.id;
-  const line = `- **[${dateStr} — Letterly Verbatim]:** ${verbatim} ${marker}`;
-  const nextContent = `${String(note.content || '').replace(/\s+$/, '')}\n${line}\n`;
-  await supabaseFetch(`/notes?id=eq.${encodeURIComponent(note.id)}`, {
-    method: 'PATCH',
-    body: JSON.stringify({ content: nextContent, updated_at: new Date().toISOString() }),
-  });
-  return note.id;
-}
-
 async function isAlreadyRouted(noteId: string): Promise<boolean> {
+  // Vault notes live in Apple Notes now (written by the Mac daemon), so only agent_jobs + tasks are checked here.
   const marker = encodeURIComponent(`*[Letterly #${noteId}]*`);
-  const [jobs, notes, tasks] = await Promise.all([
+  const [jobs, tasks] = await Promise.all([
     sbJson<unknown[]>(`/agent_jobs?select=id&output_payload->>letterlyNoteId=eq.${encodeURIComponent(noteId)}&limit=1`),
-    sbJson<unknown[]>(`/notes?select=id&content=ilike.${marker}&limit=1`),
     sbJson<unknown[]>(`/tasks?select=id&description=ilike.${marker}&limit=1`),
   ]);
-  return [jobs, notes, tasks].some((r) => Array.isArray(r) && r.length > 0);
+  return [jobs, tasks].some((r) => Array.isArray(r) && r.length > 0);
 }
 
 function normalizeTitle(s: string) {
@@ -477,21 +434,28 @@ export async function POST(req: NextRequest) {
         });
         results.push({ lane: 'delegate', jobType: item.jobType, jobId: job?.id || null });
       } else if (item.lane === 'vault_note') {
-        if (item.l10Target) {
-          const id = await appendToL10Agenda(item.l10Target, item.verbatimTranscript, dateStr, marker);
-          results.push({ lane: 'vault_note', l10Target: item.l10Target, noteId: id });
-        } else {
-          const saved = await insertNote(
-            item.title,
-            `${item.verbatimTranscript}\n\n---\n_Source: ${marker} · ${dateStr} · verbatim${
+        // Vault notes are written to Apple Notes by the Mac daemon (job_type 'apple_note_save'); nothing goes to Supabase notes.
+        const job = await insertAgentJob({
+          agent_role: 'ceo',
+          job_type: 'apple_note_save',
+          title: `Apple Note: ${item.title}`,
+          prompt: item.verbatimTranscript,
+          status: 'queued',
+          output_payload: {
+            title: item.title,
+            content: `${item.verbatimTranscript}\n\n---\n_Source: ${marker} · ${dateStr} · verbatim${
               item.isTrainingCorpus ? ' · training corpus' : ''
             }_`,
-            item.folder
-          );
-          results.push({ lane: 'vault_note', folder: item.folder, noteId: saved?.id || null });
-        }
-        // Training-Agent transcript files live on the Mac; the daemon mirrors them from these notes.
-        if (item.isTrainingCorpus) results.push({ lane: 'training_corpus', pendingLocalWrite: true });
+            verbatimTranscript: item.verbatimTranscript,
+            folder: item.folder,
+            l10Target: item.l10Target,
+            isTrainingCorpus: item.isTrainingCorpus,
+            dateStr,
+            marker,
+            letterlyNoteId: noteId,
+          },
+        });
+        results.push({ lane: 'vault_note', folder: item.folder, l10Target: item.l10Target, jobId: job?.id || null });
       } else if (item.lane === 'code_change') {
         const job = await insertAgentJob({
           agent_role: 'ceo',
@@ -507,13 +471,6 @@ export async function POST(req: NextRequest) {
             pushOnApprove: false,
           },
         });
-        await insertNote(
-          `Code Change: ${item.title}`,
-          `**Repo:** ${item.targetRepo} · **Mode:** ${
-            item.executionMode === 'claude_direct' ? 'Direct Claude Code' : 'Antigravity → Claude Code'
-          }\n**Agent Job:** ${job?.id || 'not queued'}\n\n---\n\n${item.verbatimSpec}\n\n---\n_Source: ${marker} · verbatim_`,
-          'App Build Backlog'
-        );
         results.push({ lane: 'code_change', jobId: job?.id || null });
       }
     }

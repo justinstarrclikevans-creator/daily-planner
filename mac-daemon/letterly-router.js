@@ -19,6 +19,7 @@ const {
     appendToL10Agenda,
     writeTrainingTranscript,
     todayEastern,
+    noteMarkerExists,
 } = require('./vault-notes');
 
 const STATE_FILE = path.join(__dirname, 'state.json');
@@ -233,44 +234,29 @@ async function routeCodeChange(item, note) {
  * render-webapp /api/letterly-webhook (shared `[Letterly #id]` marker / letterlyNoteId).
  */
 async function isLetterlyNoteRoutedInSupabase(noteId) {
-    if (!supabase || noteId == null) return false;
+    if (noteId == null) return false;
     const marker = `%[Letterly #${String(noteId).replace(/[%_]/g, '')}]%`;
     try {
-        const [jobs, notes, tasks] = await Promise.all([
-            supabase.from('agent_jobs').select('id').eq('output_payload->>letterlyNoteId', String(noteId)).limit(1),
-            supabase.from('notes').select('id').ilike('content', marker).limit(1),
-            supabase.from('tasks').select('id').ilike('description', marker).limit(1),
-        ]);
-        return [jobs, notes, tasks].some((r) => !r.error && Array.isArray(r.data) && r.data.length > 0);
+        if (supabase) {
+            const [jobs, tasks] = await Promise.all([
+                supabase.from('agent_jobs').select('id').eq('output_payload->>letterlyNoteId', String(noteId)).limit(1),
+                supabase.from('tasks').select('id').ilike('description', marker).limit(1),
+            ]);
+            if ([jobs, tasks].some((r) => !r.error && Array.isArray(r.data) && r.data.length > 0)) return true;
+        }
+        // Vault notes live in Apple Notes now.
+        return await noteMarkerExists(`[Letterly #${noteId}]`);
     } catch (e) {
         return false;
     }
 }
 
 /**
- * When the render-webapp webhook routed a note first, it cannot write local files.
- * Mirror any training-corpus vault notes for this Letterly id into the Training-Agent transcripts folder.
+ * No-op: vault notes are no longer stored in Supabase. Webhook-routed training notes arrive as
+ * 'apple_note_save' agent_jobs, and agent-worker writes the Training-Agent transcript when it saves the note.
  */
 async function mirrorTrainingTranscriptsFromSupabase(note) {
-    if (!supabase) return 0;
-    const marker = `[Letterly #${note.id}]`;
-    const { data, error } = await supabase
-        .from('notes')
-        .select('id, title, content, folder')
-        .ilike('content', `%${marker.replace(/[%_]/g, '')}%`)
-        .limit(20);
-    if (error || !Array.isArray(data)) return 0;
-    let written = 0;
-    for (const row of data) {
-        const content = String(row.content || '');
-        const isTraining = row.folder === 'Training (Turn90 & SYNAPSE)' || content.includes('· training corpus');
-        if (!isTraining) continue;
-        const footerIdx = content.lastIndexOf('\n\n---\n_Source:');
-        const verbatimText = (footerIdx > -1 ? content.slice(0, footerIdx) : content).trim();
-        if (!verbatimText) continue;
-        if (writeTrainingTranscript({ id: note.id, title: row.title, verbatimText })) written++;
-    }
-    return written;
+    return 0;
 }
 
 /**

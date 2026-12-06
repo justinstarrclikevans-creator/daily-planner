@@ -13,10 +13,17 @@ const { addReminder } = require('./reminders');
 const { generateDailyTrainingBrief } = require('./training-brief');
 const { drainPendingHitlQuestions } = require('./hitl-qa');
 const { generateL10Brief, buildL10HitlItems, L10_SCOPES } = require('./l10-brief');
+const { generateLiturgyBrief } = require('./liturgy-brief');
 const { handleKnowledgePromoteDraft, executeKnowledgePromote, fixSttSpellings } = require('./knowledge-promote');
 const { runCodeChangeJob, approveCodeChangeJob, estimateCodeChangeCredits } = require('./code-runner');
 const { execFileSync } = require('child_process');
-const { todayEastern, TRAINER_DAILY_BRIEFS_DIR } = require('./vault-notes');
+const {
+  todayEastern,
+  TRAINER_DAILY_BRIEFS_DIR,
+  insertNote,
+  appendToL10Agenda,
+  writeTrainingTranscript,
+} = require('./vault-notes');
 const { appendCoachingRule, normalizeRuleScope } = require('./coaching-rules');
 
 const CLAUDE_CODE_BIN = '/Users/justinevans/.local/bin/claude';
@@ -156,24 +163,17 @@ async function getTaskById(taskId) {
   return data || null;
 }
 
+// Deliverables are saved to Apple Notes (never Supabase/Render).
 async function saveDeliverableNote({ title, content, folder, source = 'ai_ceo' }) {
-  if (!supabase || !content) return null;
-  const now = new Date().toISOString();
-  const payload = {
-    id: crypto.randomUUID(),
-    title: String(title || 'AI Agent Deliverable').trim().slice(0, 180),
+  if (!content) return null;
+  const note = await insertNote({
+    title: String(title || 'AI Agent Deliverable').trim().slice(0, 180) || 'AI Agent Deliverable',
     content: String(content),
     folder: String(folder || 'AI CEO').trim() || 'AI CEO',
     source,
-    created_at: now,
-    updated_at: now,
-  };
-  const { data, error } = await supabase.from('notes').insert([payload]).select();
-  if (error) {
-    console.error('[Agent Worker] Failed saving note:', error.message);
-    return null;
-  }
-  return Array.isArray(data) ? data[0] : payload;
+  });
+  if (!note) console.error('[Agent Worker] Failed saving deliverable to Apple Notes.');
+  return note;
 }
 
 const FALLBACK_CALENDAR_PATH = path.join(__dirname, '..', 'render-webapp', 'src', 'lib', 'fallback-calendar.json');
@@ -1253,6 +1253,43 @@ async function processQueuedJob(job) {
         .eq('id', currentJob.id);
     }
 
+    // Letterly vault note (queued by the render-webapp webhook) — written to Apple Notes on this Mac only.
+    if (currentJob.job_type === 'apple_note_save') {
+      const p = currentJob.output_payload || {};
+      const { title, content, verbatimTranscript, folder, l10Target, isTrainingCorpus, dateStr, marker, letterlyNoteId } = p;
+      let saved = null;
+      if (l10Target === 'leadership' || l10Target === 'program') {
+        saved = await appendToL10Agenda(l10Target, verbatimTranscript || content || '', {
+          dateStr: dateStr || todayEastern(),
+          marker: marker || '',
+        });
+      } else {
+        saved = await insertNote({ title, content, folder, source: 'letterly' });
+      }
+      if (!saved) {
+        await markJobFailed(currentJob.id, 'Could not save note to Apple Notes.');
+        return;
+      }
+      let transcriptPath = null;
+      if (isTrainingCorpus && verbatimTranscript) {
+        transcriptPath = writeTrainingTranscript({
+          id: letterlyNoteId,
+          title: title || `Letterly #${letterlyNoteId}`,
+          verbatimText: verbatimTranscript,
+          dateStr: dateStr || todayEastern(),
+        });
+      }
+      await markJobExecuted(currentJob.id, {
+        savedToAppleNotes: true,
+        folder: saved.folder || folder || 'Notes',
+        appleNoteId: saved.id,
+        ...(l10Target ? { l10Target } : {}),
+        ...(transcriptPath ? { transcriptPath } : {}),
+      });
+      console.log(`[Agent Worker] Saved Letterly #${letterlyNoteId} to Apple Notes (${saved.folder || folder}).`);
+      return;
+    }
+
     let result;
     switch (currentJob.job_type) {
       case 'plan_venture':
@@ -1340,6 +1377,15 @@ async function processQueuedJob(job) {
         }
         delete result.output_payload.noteId;
         break;
+      case 'liturgy_brief': {
+        const liturgy = await generateLiturgyBrief();
+        result = {
+          title: liturgy.title,
+          output_markdown: liturgy.markdown,
+          output_payload: { ...(currentJob.output_payload || {}), ...liturgy.payload },
+        };
+        break;
+      }
       case 'knowledge_promote':
         result = await handleKnowledgePromoteDraft(currentJob);
         break;
@@ -1361,6 +1407,7 @@ async function processQueuedJob(job) {
       .from('agent_jobs')
       .update({
         status: 'needs_approval',
+        ...(result.title ? { title: result.title } : {}),
         output_markdown: result.output_markdown || '',
         output_payload: result.output_payload || {},
         execution_error: '',
@@ -1554,6 +1601,12 @@ async function executeApprovedJob(job) {
     if (currentJob.job_type === 'l10_brief') {
       const result = await processL10BriefApproval(currentJob);
       await markJobExecuted(currentJob.id, result);
+      return;
+    }
+
+    // 0c0. Daily Liturgy — read-only acknowledgement. No external side effects.
+    if (currentJob.job_type === 'liturgy_brief') {
+      await markJobExecuted(currentJob.id, { action: 'liturgy_brief_read', acknowledgedAt: new Date().toISOString() });
       return;
     }
 
