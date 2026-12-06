@@ -11,3 +11,4 @@ mac-daemon/.env
 render-webapp/.env*
 render-webapp/.next/
 mac-daemon/gemini-budget.json
+mac-daemon/slack-hq-board.json

@@ -32,6 +32,7 @@ const MESSAGE_BLOCK_LIMIT = 48; // Slack hard limit is 50
 const SECTION_TEXT_LIMIT = 2900; // Slack hard limit is 3000
 const MAX_BRIEF_SECTIONS = 12;
 const MAX_STAGE_BUTTONS = 10;
+const BOARD_STATE_PATH = path.join(__dirname, 'slack-hq-board.json');
 const NEEDS_YOU_INTERVAL_MS = 20_000;
 const NEEDS_YOU_MAX_PER_SWEEP = 8;
 const NEEDS_YOU_LOOKBACK_MS = 24 * 3600_000;
@@ -59,6 +60,9 @@ let homePublishRunning = false;
 let homePublishQueued = false;
 let homeDebounceTimer = null;
 let lastHomeSignature = '';
+let boardSyncRunning = false;
+let boardSyncQueued = false;
+let lastBoardSignature = '';
 
 const seenEventKeys = new Map(); // socket-mode retry dedupe
 const inFlightActions = new Set();
@@ -488,11 +492,127 @@ async function publishHomeTab({ force = false } = {}) {
     }
 }
 
+function readBoardState() {
+    try {
+        const parsed = JSON.parse(fs.readFileSync(BOARD_STATE_PATH, 'utf8'));
+        return parsed && typeof parsed === 'object' ? parsed : {};
+    } catch {
+        return {};
+    }
+}
+
+function writeBoardState(state) {
+    try {
+        fs.writeFileSync(BOARD_STATE_PATH, JSON.stringify(state, null, 2));
+    } catch (e) {
+        console.warn('[Slack HQ] Failed saving board state:', e.message);
+    }
+}
+
+async function buildPinnedBoardPayload() {
+    const tasks = await fetchPendingTasks();
+    const header = [
+        mrkdwnSection(`*📋 Open To-Dos (${tasks.length})*  ·  _Updated ${formatEt(new Date().toISOString())} ET_`),
+        {
+            type: 'actions',
+            block_id: 'hq_board_actions',
+            elements: [
+                button('➕ Add Task', 'hq_open_add_task_modal', 'board', 'primary'),
+                button('🔄 Refresh', 'hq_refresh_home', 'board'),
+            ],
+        },
+        { type: 'divider' },
+    ];
+    const body =
+        tasks.length === 0
+            ? [mrkdwnSection('🎉 *No open tasks.* Click ➕ Add Task or type `add ...` below.')]
+            : buildTaskGroupBlocks(tasks, MESSAGE_BLOCK_LIMIT - header.length);
+    const blocks = [...header, ...body].slice(0, MESSAGE_BLOCK_LIMIT);
+    const signature = JSON.stringify(blocks.slice(1));
+    return { text: `Open To-Dos (${tasks.length})`, blocks, signature };
+}
+
+async function findExistingPinnedBoard(channel) {
+    try {
+        const pins = await web.pins.list({ channel });
+        for (const item of pins.items || []) {
+            const msg = item?.message;
+            if (msg?.ts && (String(msg.text || '').startsWith('Open To-Dos (') || String(msg.blocks?.[0]?.text?.text || '').includes('Open To-Dos ('))) {
+                return msg.ts;
+            }
+        }
+    } catch (e) {
+        console.warn('[Slack HQ] pins.list skipped:', e.data?.error || e.message);
+    }
+    return null;
+}
+
+async function syncPinnedTodoBoard({ force = false } = {}) {
+    if (!web || !supabase) return false;
+    if (boardSyncRunning) {
+        boardSyncQueued = true;
+        return false;
+    }
+    boardSyncRunning = true;
+    try {
+        const channel = await getHqChannelId();
+        if (!channel) return false;
+        const { text, blocks, signature } = await buildPinnedBoardPayload();
+        if (!force && signature === lastBoardSignature) return true;
+
+        const saved = readBoardState();
+        let ts = saved.channelId === channel && saved.ts ? saved.ts : null;
+        if (!ts) {
+            ts = await findExistingPinnedBoard(channel);
+            if (ts) writeBoardState({ channelId: channel, ts });
+        }
+
+        if (ts) {
+            try {
+                await web.chat.update({ channel, ts, text, blocks });
+                lastBoardSignature = signature;
+                return true;
+            } catch (e) {
+                if (e.data?.error !== 'message_not_found') {
+                    console.warn('[Slack HQ] Pinned board update failed:', e.data?.error || e.message);
+                    return false;
+                }
+                ts = null;
+            }
+        }
+
+        const postRes = await postToHq({ channel, text, blocks });
+        if (postRes?.ts) {
+            writeBoardState({ channelId: channel, ts: postRes.ts });
+            try {
+                await web.pins.add({ channel, timestamp: postRes.ts });
+            } catch (pinErr) {
+                if (pinErr.data?.error !== 'already_pinned') {
+                    console.warn('[Slack HQ] pins.add failed:', pinErr.data?.error || pinErr.message);
+                }
+            }
+            lastBoardSignature = signature;
+            return true;
+        }
+        return false;
+    } catch (e) {
+        console.error('[Slack HQ] Pinned board sync failed:', e.data?.error || e.message);
+        return false;
+    } finally {
+        boardSyncRunning = false;
+        if (boardSyncQueued) {
+            boardSyncQueued = false;
+            setTimeout(() => syncPinnedTodoBoard({ force }), 250);
+        }
+    }
+}
+
 function scheduleHomeRefresh(delayMs = 3000) {
     if (homeDebounceTimer) clearTimeout(homeDebounceTimer);
     homeDebounceTimer = setTimeout(() => {
         homeDebounceTimer = null;
         publishHomeTab();
+        syncPinnedTodoBoard();
     }, delayMs);
 }
 
@@ -1536,13 +1656,20 @@ async function onInteractive({ body, ack }) {
             switch (action.action_id) {
                 case 'hq_complete_task': {
                     await completeTasks([action.value]);
-                    if (body.container?.type === 'message' && body.message) {
+                    const boardState = readBoardState();
+                    const isPinnedBoard = Boolean(body.message?.ts && boardState.ts && body.message.ts === boardState.ts);
+                    if (isPinnedBoard) {
+                        await syncPinnedTodoBoard({ force: true });
+                    } else if (body.container?.type === 'message' && body.message) {
                         await updateMessageStatus(body, { removeBlockIds: [], replaceBlocks: markTaskRowDone(body.message.blocks, action.value) });
+                        await syncPinnedTodoBoard({ force: true });
+                    } else {
+                        await syncPinnedTodoBoard({ force: true });
                     }
                     break;
                 }
                 case 'hq_refresh_home':
-                    await publishHomeTab({ force: true });
+                    await Promise.all([publishHomeTab({ force: true }), syncPinnedTodoBoard({ force: true })]);
                     break;
                 case 'hq_open_add_task_modal':
                     await web.views.open({ trigger_id: body.trigger_id, view: buildAddTaskModal() });
@@ -1640,10 +1767,11 @@ async function startSlackHq() {
 
     await getHqChannelId();
     publishHomeTab({ force: true });
+    syncPinnedTodoBoard({ force: true });
     startRealtimeListeners();
     syncNeedsYouToSlackHq();
     sweepTimer = setInterval(() => syncNeedsYouToSlackHq(), NEEDS_YOU_INTERVAL_MS);
     if (sweepTimer.unref) sweepTimer.unref();
 }
 
-module.exports = { startSlackHq, publishHomeTab, syncNeedsYouToSlackHq, getHqChannelId };
+module.exports = { startSlackHq, publishHomeTab, syncPinnedTodoBoard, syncNeedsYouToSlackHq, getHqChannelId };
