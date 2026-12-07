@@ -74,14 +74,22 @@ async function trelloRequest(creds, method, apiPath, params = {}) {
     const url = new URL(TRELLO_API + apiPath);
     url.searchParams.set('key', creds.key);
     url.searchParams.set('token', creds.token);
-    for (const [k, v] of Object.entries(params)) {
-        if (v !== undefined && v !== null) url.searchParams.set(k, String(v));
+    const init = { method, signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) };
+    if (method === 'POST' || method === 'PUT') {
+        // Send params as a JSON body so long descriptions never overflow URL length limits.
+        const body = {};
+        for (const [k, v] of Object.entries(params)) {
+            if (v !== undefined) body[k] = v;
+        }
+        init.headers = { Accept: 'application/json', 'Content-Type': 'application/json' };
+        init.body = JSON.stringify(body);
+    } else {
+        for (const [k, v] of Object.entries(params)) {
+            if (v !== undefined && v !== null) url.searchParams.set(k, String(v));
+        }
+        init.headers = { Accept: 'application/json' };
     }
-    const res = await fetch(url, {
-        method,
-        headers: { Accept: 'application/json' },
-        signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
-    });
+    const res = await fetch(url, init);
     if (!res.ok) {
         const body = await res.text().catch(() => '');
         throw new Error(`Trello ${method} ${apiPath} → HTTP ${res.status}${body ? `: ${body.slice(0, 200)}` : ''}`);
@@ -117,7 +125,7 @@ async function syncTrelloBoard() {
     if (trelloSyncRunning) return { skipped: true, reason: 'already_running' };
     trelloSyncRunning = true;
 
-    const result = { completedInSupabase: 0, movedToDone: 0, imported: 0, errors: [] };
+    const result = { completedInSupabase: 0, movedToDone: 0, imported: 0, createdInTrello: 0, errors: [] };
     try {
         const boardId = restId(map.board?.objectId || map.board?.id || map.board?.shortLink);
         const lists = Object.fromEntries(Object.entries(map.lists || {}).map(([k, v]) => [k, restId(v)]));
@@ -141,6 +149,19 @@ async function syncTrelloBoard() {
         for (const [taskId, ref] of Object.entries(map.cardsByTaskId || {})) {
             const cardId = restId(ref);
             if (cardId) taskIdByCardId.set(cardId, taskId);
+        }
+
+        // ---- Backfill: any card already stamped with "taskId:" but missing from the map -------
+        // Guarantees we never create a duplicate card for a task that already has one.
+        const mappedTaskIdSet = new Set(Object.keys(map.cardsByTaskId || {}));
+        for (const card of cards) {
+            const m = TASK_ID_RE.exec(card.desc || '');
+            if (!m) continue;
+            const taskId = m[1];
+            if (mappedTaskIdSet.has(taskId) || taskIdByCardId.has(card.id)) continue;
+            recordCardMappings({ [taskId]: cardRefFor(map, card.id) });
+            taskIdByCardId.set(card.id, taskId);
+            mappedTaskIdSet.add(taskId);
         }
 
         // ---- Mapped cards: reconcile completion both ways ---------------------------------------
@@ -212,9 +233,59 @@ async function syncTrelloBoard() {
             }
         }
 
-        if (result.completedInSupabase || result.movedToDone || result.imported) {
+        // ---- Supabase → New Trello cards ------------------------------------------------------
+        const { data: pendingTasks, error: pendingErr } = await supabase
+            .from('tasks')
+            .select('id, title, description, list_name, status, due_date, source, created_at')
+            .eq('status', 'pending')
+            .order('created_at', { ascending: true });
+        if (pendingErr) {
+            result.errors.push(`fetch pending tasks: ${pendingErr.message}`);
+        } else {
+            const knownTaskIds = new Set([...Object.keys(map.cardsByTaskId || {}), ...taskIdByCardId.values()]);
+            for (const task of pendingTasks || []) {
+                const taskId = String(task.id);
+                if (knownTaskIds.has(taskId)) continue;
+                const name = String(task.title || '').trim().slice(0, 500);
+                if (!name) continue;
+
+                try {
+                    const areaId = classifyTaskArea(task).id;
+                    const targetListId = areaId === 'calls' ? (lists.calls || lists.inbox) : (lists.inbox || lists.today || lists.backlog);
+                    if (!targetListId) throw new Error('no destination list in trello-map.json');
+                    const labelId = map.labels?.[areaId] ? restId(map.labels[areaId]) : undefined;
+
+                    const descParts = [];
+                    const baseDesc = String(task.description || '').trim();
+                    if (baseDesc) descParts.push(baseDesc.slice(0, 4000));
+                    descParts.push(`taskId: ${task.id}`);
+                    descParts.push(`area: ${areaId}`);
+                    const desc = descParts.join('\n');
+
+                    const created = await trelloRequest(creds, 'POST', '/cards', {
+                        idList: targetListId,
+                        name,
+                        desc,
+                        pos: 'top',
+                        ...(task.due_date ? { due: new Date(task.due_date).toISOString() } : {}),
+                        ...(labelId ? { idLabels: labelId } : {}),
+                    });
+                    if (!created || !created.id) throw new Error('create returned no id');
+
+                    recordCardMappings({ [taskId]: cardRefFor(map, created.id) });
+                    knownTaskIds.add(taskId);
+                    taskIdByCardId.set(created.id, taskId);
+                    result.createdInTrello++;
+                } catch (e) {
+                    result.errors.push(`create card "${name}": ${e.message}`);
+                }
+            }
+        }
+
+        if (result.completedInSupabase || result.movedToDone || result.imported || result.createdInTrello) {
             console.log(
-                `[Trello Sync] ${result.completedInSupabase} completed in Supabase · ${result.movedToDone} moved to Done · ${result.imported} imported`
+                `[Trello Sync] ${result.completedInSupabase} completed in Supabase · ${result.movedToDone} moved to Done · ${result.imported} imported` +
+                    (result.createdInTrello ? ` · ${result.createdInTrello} created in Trello` : '')
             );
         }
         if (result.errors.length) console.warn('[Trello Sync] Errors:', result.errors.join(' | '));

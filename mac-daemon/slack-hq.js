@@ -42,7 +42,8 @@ const DIRECTORY_TTL_MS = 6 * 3600_000;
 const TASK_SOURCE = 'justin-hq'; // deliberately NOT containing "slack" so classifyTaskArea doesn't force the Slack area
 
 const DRAFT_JOB_TYPES = ['slack_message', 'email_draft', 'email_outreach'];
-const BRIEF_JOB_TYPES = ['training_brief', 'l10_brief'];
+const BRIEF_JOB_TYPES = ['training_brief', 'l10_brief', 'liturgy_brief', 'friday_admin_brief'];
+const ELDERS_COUNCIL_PATH = path.join(__dirname, 'elders-council.json');
 const EMAIL_JOB_TYPES = new Set(['email_draft', 'email_outreach']);
 const LETTERLY_PROPOSALS_JOB_TYPE = 'letterly_todo_proposals';
 const LETTERLY_PROPOSALS_MAX_ITEMS = 12; // 1 header + 12×2 + overflow + bulk + status ≤ MESSAGE_BLOCK_LIMIT
@@ -84,6 +85,7 @@ const lazy = {
     trainingBrief: () => require('./training-brief'),
     coachingRules: () => require('./coaching-rules'),
     agentWorker: () => require('./agent-worker'),
+    trelloSync: () => require('./trello-sync'),
 };
 
 // ---------------------------------------------------------------------------
@@ -621,6 +623,7 @@ function scheduleHomeRefresh(delayMs = 3000) {
     homeDebounceTimer = setTimeout(() => {
         homeDebounceTimer = null;
         publishHomeTab();
+        lazy.trelloSync().syncTrelloBoard().catch((e) => console.warn('[Slack HQ] Trello sync failed:', e.message || e));
         // Pinned To-Do board auto-sync intentionally disabled (no more 42-task wall in #justin-hq).
     }, delayMs);
 }
@@ -871,6 +874,8 @@ function buildDraftCardBlocks(job, { note } = {}) {
 function buildBriefCardBlocks(job) {
     const p = job.output_payload || {};
     const isTraining = job.job_type === 'training_brief';
+    const isLiturgy = job.job_type === 'liturgy_brief';
+    const isFridayAdmin = job.job_type === 'friday_admin_brief';
     let markdown = String(job.output_markdown || p.briefMarkdown || '').trim();
     if (isTraining) {
         try {
@@ -879,7 +884,15 @@ function buildBriefCardBlocks(job) {
             /* keep as-is */
         }
     }
-    const blocks = [{ type: 'header', text: plain(`${isTraining ? '🎓' : '🗓️'} ${job.title || (isTraining ? 'Training Brief' : 'L10 Brief')}`) }];
+    const headerText = isLiturgy
+        ? `🌅 ${job.title || 'Start Your Day Well'}`
+        : isFridayAdmin
+          ? `📬 ${job.title || 'Friday Admin Inbox Sweep'}`
+          : `${isTraining ? '🎓' : '🗓️'} ${job.title || (isTraining ? 'Training Brief' : 'L10 Brief')}`;
+    const blocks = [{ type: 'header', text: plain(clip(headerText, 150)) }];
+    if (isLiturgy) {
+        blocks.push(mrkdwnSection(`<@${JUSTIN_USER_ID}> _Good morning — pause 60 seconds to start your day well._`));
+    }
     const chunks = splitIntoChunks(markdownToMrkdwn(markdown) || '_(empty brief)_', SECTION_TEXT_LIMIT);
     const checkins = (Array.isArray(p.proposedSlackCheckins) ? p.proposedSlackCheckins : [])
         .map((c, idx) => ({ c, idx }))
@@ -887,14 +900,14 @@ function buildBriefCardBlocks(job) {
         .slice(0, MAX_STAGE_BUTTONS);
     const checkinBlocks = Math.ceil(checkins.length / 5);
     // header + sections + overflow note + actions + checkin rows + context ≤ MESSAGE_BLOCK_LIMIT
-    const maxSections = Math.min(MAX_BRIEF_SECTIONS, MESSAGE_BLOCK_LIMIT - 1 - 1 - 1 - checkinBlocks - 1);
+    const maxSections = Math.min(MAX_BRIEF_SECTIONS, MESSAGE_BLOCK_LIMIT - blocks.length - 1 - 1 - checkinBlocks - 1);
     for (const chunk of chunks.slice(0, maxSections)) blocks.push(mrkdwnSection(chunk));
     if (chunks.length > maxSections) blocks.push(contextBlock('✂️ Brief truncated here — full brief is in the webapp (AI CEO → Needs You).'));
 
     blocks.push({
         type: 'actions',
         block_id: 'hq_job_actions',
-        elements: [button('✓ Mark Reviewed', 'hq_approve_job', job.id, 'primary')],
+        elements: [button(isLiturgy ? '✓ Started My Day Well' : '✓ Mark Reviewed', 'hq_approve_job', job.id, 'primary')],
     });
     for (let i = 0; i < checkins.length; i += 5) {
         blocks.push({
@@ -905,7 +918,15 @@ function buildBriefCardBlocks(job) {
             ),
         });
     }
-    blocks.push(contextBlock('Reply in this thread to ask for [MM:SS] transcript examples or details.'));
+    blocks.push(
+        contextBlock(
+            isLiturgy
+                ? '🪑 Reply in this thread before any meeting or hard conversation today to confer with your Council of Elders (or ask for the full reading).'
+                : isFridayAdmin
+                  ? 'Reply in this thread to draft a reply or create a follow-up task.'
+                  : 'Reply in this thread to ask for [MM:SS] transcript examples or details.'
+        )
+    );
     return blocks.slice(0, MESSAGE_BLOCK_LIMIT);
 }
 
@@ -962,6 +983,8 @@ async function postJobCard(job, channel) {
     const blocks = isLetterly ? buildLetterlyProposalsBlocks(job) : isBrief ? buildBriefCardBlocks(job) : buildDraftCardBlocks(job);
     const text = isLetterly
         ? `Suggested To-Dos from Letterly — ${job.output_payload?.recordingTitle || job.title || ''}`
+        : job.job_type === 'liturgy_brief'
+        ? `<@${JUSTIN_USER_ID}> 🌅 ${job.title || 'Start Your Day Well'}`
         : isBrief
         ? `${job.title || 'Brief'} — ready for review`
         : `Needs You: ${job.title || 'draft'}`;
@@ -1488,9 +1511,10 @@ Answer:`;
 }
 
 async function answerL10BriefQuestion(job, question, threadContext) {
-    const prompt = `You are Justin's L10 meeting assistant. Answer his follow-up question ONLY from the L10 brief below. If the brief doesn't contain the answer, say so plainly. Format for Slack: concise, "• " bullets, *single asterisks* for bold. No preamble.
+    const isFridayAdmin = job.job_type === 'friday_admin_brief';
+    const prompt = `You are Justin's ${isFridayAdmin ? 'executive assistant for his Friday Admin Inbox Sweep. If he asks you to draft a reply, write a short ready-to-send draft grounded in the brief' : 'L10 meeting assistant'}. Answer his follow-up question ONLY from the ${isFridayAdmin ? 'inbox sweep' : 'L10 brief'} below. If the brief doesn't contain the answer, say so plainly. Format for Slack: concise, "• " bullets, *single asterisks* for bold. No preamble.
 
-## Brief: ${job.title || 'L10 Brief'}
+## Brief: ${job.title || (isFridayAdmin ? 'Friday Admin Inbox Sweep' : 'L10 Brief')}
 ${clip(job.output_markdown || '', 30000)}
 
 ${threadContext ? `## Earlier in this thread\n${threadContext}\n` : ''}
@@ -1500,6 +1524,74 @@ ${question}
 Answer:`;
     const { callGeminiWithRetry } = lazy.gemini();
     const res = await callGeminiWithRetry({ model: GEMINI_MODEL, contents: prompt, config: { temperature: 0.2 } }, 2);
+    const answer = String(res?.text || '').trim();
+    if (!answer) throw new Error('Gemini returned an empty answer.');
+    return answer;
+}
+
+const FULL_READING_SECTIONS = [
+    { key: 'openingPrayer', label: 'Opening Prayer', re: /\bopening\b/i },
+    { key: 'commonPrayer', label: 'Common Prayer', re: /\bcommon\s*prayer\b|\bclaiborne\b/i },
+    { key: 'thichNhatHanh', label: 'Thich Nhat Hanh', re: /\bthich\b|\bnhat\s*hanh\b|\bthay\b/i },
+    { key: 'personalReflection', label: 'Personal Reflection', re: /\bpersonal\b|\breflection\b/i },
+    { key: 'cac', label: 'Richard Rohr (CAC)', re: /\brohr\b|\bcac\b|\brichard\b/i },
+];
+
+function loadEldersCouncil(job) {
+    const fromPayload = job.output_payload?.eldersCouncil;
+    if (Array.isArray(fromPayload) && fromPayload.length) return fromPayload;
+    try {
+        const parsed = JSON.parse(fs.readFileSync(ELDERS_COUNCIL_PATH, 'utf8'));
+        return Array.isArray(parsed) ? parsed : [];
+    } catch {
+        return [];
+    }
+}
+
+/** If Justin asks for the full reading, return the requested raw section(s) verbatim; otherwise null. */
+function getFullLiturgyReading(job, question) {
+    if (!/\b(full|entire|whole|complete)\b.*\b(reading|readings|liturgy|text|prayer|section)\b|\bread (me )?the\b/i.test(question)) return null;
+    const raw = job.output_payload?.rawSections || {};
+    const requested = FULL_READING_SECTIONS.filter((s) => s.re.test(question) && raw[s.key]);
+    const picks = requested.length ? requested : FULL_READING_SECTIONS.filter((s) => raw[s.key]);
+    if (!picks.length) return '_The full reading isn\'t stored on this card — open the Liturgy companion page for today\'s text._';
+    return picks.map((s) => `*${s.label}*\n${String(raw[s.key]).trim()}`).join('\n\n');
+}
+
+async function answerLiturgyEldersQuestion(job, question, threadContext) {
+    const fullReading = getFullLiturgyReading(job, question);
+    if (fullReading) return fullReading;
+
+    const elders = loadEldersCouncil(job);
+    const raw = job.output_payload?.rawSections || {};
+    const eldersBlock = elders.map((e) => `- ${e.name} — lens: ${e.lens}. Signature question: ${e.prompt}`).join('\n');
+    const readingsBlock = FULL_READING_SECTIONS.filter((s) => raw[s.key])
+        .map((s) => `### ${s.label}\n${clip(String(raw[s.key]), 3000)}`)
+        .join('\n\n');
+    const prompt = `You are channeling Justin's personal Council of Elders to help him show up well before a meeting, decision, or hard conversation today.
+
+HIS COUNCIL OF ELDERS:
+${eldersBlock || '(roster unavailable)'}
+
+RULES:
+1. Pick the 2–3 Elders most relevant to Justin's message. For each, write *Elder Name* in bold followed by 1–2 sentences in that Elder's authentic voice and lens. Never invent biographical facts or quotes for Grandpa, Grandma, or Mom — speak only from their stated lens.
+2. You may draw lightly on today's liturgy below where it genuinely fits; never fabricate quotes from it.
+3. End with exactly one line: *30-second grounding:* a concrete breath or body move he can do right now before walking in.
+4. Format for Slack mrkdwn: concise (under ~900 characters), *single asterisks* for bold, no preamble, no sign-off.
+
+## Today's brief
+${clip(job.output_markdown || '', 3000)}
+
+## Today's readings
+${readingsBlock || '(not available)'}
+
+${threadContext ? `## Earlier in this thread\n${threadContext}\n` : ''}
+## Justin's message
+${question}
+
+Answer:`;
+    const { callGeminiWithRetry } = lazy.gemini();
+    const res = await callGeminiWithRetry({ model: GEMINI_MODEL, contents: prompt, config: { temperature: 0.5 } }, 2);
     const answer = String(res?.text || '').trim();
     if (!answer) throw new Error('Gemini returned an empty answer.');
     return answer;
@@ -1520,13 +1612,21 @@ async function handleThreadReply(event, text) {
         return true;
     }
 
-    const placeholder = await reply(event.channel, event.thread_ts, '🔎 Reading the full transcripts…');
+    const placeholderText =
+        job.job_type === 'liturgy_brief'
+            ? '🪑 Conferring with your Council of Elders…'
+            : job.job_type === 'training_brief'
+              ? '🔎 Reading the full transcripts…'
+              : '🔎 Reading the brief…';
+    const placeholder = await reply(event.channel, event.thread_ts, placeholderText);
     try {
         const threadContext = await fetchThreadContext(event.channel, event.thread_ts, event.ts);
         const answer =
             job.job_type === 'training_brief'
                 ? await answerTrainingBriefQuestion(job, text, threadContext)
-                : await answerL10BriefQuestion(job, text, threadContext);
+                : job.job_type === 'liturgy_brief'
+                  ? await answerLiturgyEldersQuestion(job, text, threadContext)
+                  : await answerL10BriefQuestion(job, text, threadContext);
         await web.chat.update({ channel: event.channel, ts: placeholder.ts, text: clip(markdownToMrkdwn(answer), 12000) });
     } catch (e) {
         console.error('[Slack HQ] Brief Q&A failed:', e.message || e);
