@@ -12,4 +12,5 @@ render-webapp/.env*
 render-webapp/.next/
 mac-daemon/gemini-budget.json
 mac-daemon/slack-hq-board.json
+mac-daemon/trello-map.json
 mac-daemon/exported-supabase-notes-backup.json

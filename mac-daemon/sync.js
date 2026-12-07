@@ -14,6 +14,8 @@ const { todayEastern } = require('./vault-notes');
 const { CLASSROOM_CENTERS, previousClassDateEastern } = require('./training-brief');
 const { runTodoNudge } = require('./todo-nudger');
 const { processTurn90CalendarFollowups } = require('./calendar-followups');
+const { runCalendarGapNudge } = require('./gap-nudger');
+const { syncTrelloBoard } = require('./trello-sync');
 
 const STATE_FILE = path.join(__dirname, 'state.json');
 
@@ -56,6 +58,10 @@ function saveState(state) {
             // todo-nudger.js owns `todoNudges`; never let a stale in-memory copy roll back its anti-spam log.
             if (onDisk.todoNudges && ((onDisk.todoNudges.lastSentAt || 0) >= ((state.todoNudges || {}).lastSentAt || 0))) {
                 state.todoNudges = onDisk.todoNudges;
+            }
+            // gap-nudger.js / slack-hq.js own `gapNudges` (rate limits + snoozes) and write it straight to disk.
+            if (onDisk.gapNudges) {
+                state.gapNudges = onDisk.gapNudges;
             }
         }
     } catch (e) {}
@@ -668,6 +674,11 @@ async function runFastReminderSync() {
     } catch (e) {
         console.error("[Fast Sync] Error:", e.message);
     }
+    try {
+        await syncTrelloBoard();
+    } catch (e) {
+        console.error("[Trello Sync] Error:", e.message || e);
+    }
 }
 
 async function syncAllRemindersToCloud(events = [], incomingReminders = null) {
@@ -820,6 +831,16 @@ cron.schedule('0 11 * * 3', () => queueL10Brief('leadership'), { timezone: 'Amer
 // Important To-Do SMS nudges — every 30 min, 8:30 AM–8:00 PM Eastern (window enforced in todo-nudger.js;
 // toggle via agent_settings.sms_nudges_enabled; max 1 nudge/task/day + 2h minimum gap between texts)
 cron.schedule('*/30 8-20 * * *', () => runTodoNudge(), { timezone: 'America/New_York' });
+
+// Calendar gap nudges — every 20 min, Mon–Fri 8:30 AM–5:30 PM Eastern (window, 2/day cap and 2.5h spacing
+// enforced in gap-nudger.js). Posts ONE calm card to #justin-hq when there's a >= 20 min free pocket.
+cron.schedule('*/20 8-17 * * 1-5', async () => {
+    try {
+        await runCalendarGapNudge();
+    } catch (e) {
+        console.error("[Gap Nudger] Error:", e.message || e);
+    }
+}, { timezone: 'America/New_York' });
 
 console.log("Sync daemon started (v2 1-Minute Live Reminder Sync + Hourly Slack/Email AI Extraction).");
 console.log("- Syncing active Apple Reminders and web completions every 1 minute");

@@ -550,7 +550,13 @@ async function findExistingPinnedBoard(channel) {
     return null;
 }
 
-async function syncPinnedTodoBoard({ force = false } = {}) {
+/**
+ * MANUAL-ONLY. The pinned "Open To-Dos" wall is retired from #justin-hq — calm 1-card gap nudges
+ * (postGapNudgeCard) replace it. Every automatic caller is a no-op; pass { manual: true } to run it
+ * deliberately (e.g. from a one-off script).
+ */
+async function syncPinnedTodoBoard({ force = false, manual = false } = {}) {
+    if (!manual) return false;
     if (!web || !supabase) return false;
     if (boardSyncRunning) {
         boardSyncQueued = true;
@@ -605,7 +611,7 @@ async function syncPinnedTodoBoard({ force = false } = {}) {
         boardSyncRunning = false;
         if (boardSyncQueued) {
             boardSyncQueued = false;
-            setTimeout(() => syncPinnedTodoBoard({ force }), 250);
+            setTimeout(() => syncPinnedTodoBoard({ force, manual }), 250);
         }
     }
 }
@@ -615,8 +621,107 @@ function scheduleHomeRefresh(delayMs = 3000) {
     homeDebounceTimer = setTimeout(() => {
         homeDebounceTimer = null;
         publishHomeTab();
-        syncPinnedTodoBoard();
+        // Pinned To-Do board auto-sync intentionally disabled (no more 42-task wall in #justin-hq).
     }, delayMs);
+}
+
+// ---------------------------------------------------------------------------
+// Calendar gap nudges (one calm card at a time; snooze state lives in state.json → gapNudges)
+// ---------------------------------------------------------------------------
+const STATE_FILE = path.join(__dirname, 'state.json');
+const DEFAULT_TRELLO_BOARD_URL = 'https://trello.com/b/RYikLjpL/justin-hq-daily-flow';
+const GAP_NUDGE_ACTIONS_BLOCK_ID = 'hq_gap_nudge_actions';
+
+/** Re-read state.json right before writing and only touch gapNudges.snoozedUntil, so other writers aren't clobbered. */
+function persistGapNudgeSnooze(taskId, untilMs) {
+    let onDisk = {};
+    try {
+        if (fs.existsSync(STATE_FILE)) onDisk = JSON.parse(fs.readFileSync(STATE_FILE, 'utf8'));
+    } catch (e) {
+        onDisk = {};
+    }
+    const gap = onDisk.gapNudges && typeof onDisk.gapNudges === 'object' ? onDisk.gapNudges : {};
+    const now = Date.now();
+    const snoozed = {};
+    for (const [id, until] of Object.entries(gap.snoozedUntil || {})) {
+        if (Number(until) > now) snoozed[id] = Number(until); // prune expired snoozes
+    }
+    snoozed[String(taskId)] = untilMs;
+    onDisk.gapNudges = { ...gap, snoozedUntil: snoozed };
+    fs.writeFileSync(STATE_FILE, JSON.stringify(onDisk, null, 2));
+}
+
+async function handleSnoozeGapNudge(body, action) {
+    let parsed = {};
+    try {
+        parsed = JSON.parse(action.value || '{}');
+    } catch (e) {
+        parsed = { taskId: action.value };
+    }
+    const taskId = parsed.taskId ? String(parsed.taskId) : '';
+    const daysNum = Number(parsed.days);
+    const days = Number.isFinite(daysNum) && daysNum > 0 ? daysNum : 2;
+    if (!taskId) return;
+    persistGapNudgeSnooze(taskId, Date.now() + days * 86400000);
+    await updateMessageStatus(body, { removeBlockIds: [GAP_NUDGE_ACTIONS_BLOCK_ID], statusText: 'Snoozed for ' + days + ' days' });
+}
+
+function formatEtTime(iso) {
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return '';
+    return new Intl.DateTimeFormat('en-US', { timeZone: TZ, hour: 'numeric', minute: '2-digit' }).format(d);
+}
+
+function cleanNudgeTitle(title) {
+    return String(title || '')
+        .replace(/\[⏱\s*\d+m\]/g, '')
+        .replace(/\s+/g, ' ')
+        .trim();
+}
+
+/** Post ONE calm Block Kit card to #justin-hq suggesting a single task for the current free window. */
+async function postGapNudgeCard({ task, freeMinutes, nextEventTitle, nextEventStartIso, ageDays, trelloBoardUrl } = {}) {
+    if (!web) throw new Error('Slack HQ not started');
+    if (!task || !task.id) throw new Error('postGapNudgeCard requires a task with an id');
+
+    const isCall = classifyTaskArea(task).id === 'calls';
+    const header = isCall
+        ? '📞 *10-Min Pocket — ' + freeMinutes + ' min free*'
+        : '🎯 *Next Up — ' + freeMinutes + ' min free*';
+
+    const title = cleanNudgeTitle(task.title) || 'Untitled task';
+    const age = Number(ageDays) >= 1 ? `  _${Math.floor(Number(ageDays))}d old_` : '';
+
+    const contextParts = [];
+    if (nextEventTitle) {
+        const at = nextEventStartIso ? formatEtTime(nextEventStartIso) : '';
+        contextParts.push(`Next: ${escapeMrkdwn(clip(nextEventTitle, 120))}${at ? ` at ${at} ET` : ''}`);
+    } else {
+        contextParts.push('Clear until 5:30 PM ET');
+    }
+
+    const blocks = [
+        mrkdwnSection(header),
+        mrkdwnSection(`*${escapeMrkdwn(clip(title, 280))}*${age}`),
+        contextBlock(contextParts.join('  ·  ')),
+        {
+            type: 'actions',
+            block_id: GAP_NUDGE_ACTIONS_BLOCK_ID,
+            elements: [
+                button('✓ Done', 'hq_complete_task', task.id, 'primary'),
+                button('Snooze 2 Days', 'hq_snooze_nudge', JSON.stringify({ taskId: task.id, days: 2 })),
+                {
+                    type: 'button',
+                    text: plain('Open Trello Board', 75),
+                    action_id: 'hq_open_trello_board',
+                    url: trelloBoardUrl || DEFAULT_TRELLO_BOARD_URL,
+                },
+            ],
+        },
+    ];
+
+    const text = `${isCall ? '📞 10-Min Pocket' : '🎯 Next Up'} — ${freeMinutes} min free: ${title}`;
+    return postToHq({ text: clip(text, 3900), blocks });
 }
 
 function buildAddTaskModal(prefillTitle = '') {
@@ -1170,7 +1275,6 @@ async function handleLetterlyTaskAction(body, action) {
 
         if (addedCount > 0) {
             scheduleHomeRefresh(0);
-            syncPinnedTodoBoard({ force: true }).catch(() => {});
         }
         if (addedCount || skippedCount) {
             console.log(`[Slack HQ] Letterly job ${job.id}: +${addedCount} added, ${skippedCount} skipped, ${remaining} pending.`);
@@ -1834,20 +1938,19 @@ async function onInteractive({ body, ack }) {
             switch (action.action_id) {
                 case 'hq_complete_task': {
                     await completeTasks([action.value]);
-                    const boardState = readBoardState();
-                    const isPinnedBoard = Boolean(body.message?.ts && boardState.ts && body.message.ts === boardState.ts);
-                    if (isPinnedBoard) {
-                        await syncPinnedTodoBoard({ force: true });
+                    // Pinned board auto-sync is retired: update the clicked message in place instead.
+                    if (action.block_id === GAP_NUDGE_ACTIONS_BLOCK_ID && body.message) {
+                        await updateMessageStatus(body, { removeBlockIds: [GAP_NUDGE_ACTIONS_BLOCK_ID], statusText: '✅ Done' });
                     } else if (body.container?.type === 'message' && body.message) {
                         await updateMessageStatus(body, { removeBlockIds: [], replaceBlocks: markTaskRowDone(body.message.blocks, action.value) });
-                        await syncPinnedTodoBoard({ force: true });
-                    } else {
-                        await syncPinnedTodoBoard({ force: true });
                     }
                     break;
                 }
+                case 'hq_snooze_nudge':
+                    await handleSnoozeGapNudge(body, action);
+                    break;
                 case 'hq_refresh_home':
-                    await Promise.all([publishHomeTab({ force: true }), syncPinnedTodoBoard({ force: true })]);
+                    await publishHomeTab({ force: true });
                     break;
                 case 'hq_open_add_task_modal':
                     await web.views.open({ trigger_id: body.trigger_id, view: buildAddTaskModal() });
@@ -1951,11 +2054,11 @@ async function startSlackHq() {
 
     await getHqChannelId();
     publishHomeTab({ force: true });
-    syncPinnedTodoBoard({ force: true });
+    // Pinned To-Do board is no longer auto-posted/synced (see syncPinnedTodoBoard — manual-only).
     startRealtimeListeners();
     syncNeedsYouToSlackHq();
     sweepTimer = setInterval(() => syncNeedsYouToSlackHq(), NEEDS_YOU_INTERVAL_MS);
     if (sweepTimer.unref) sweepTimer.unref();
 }
 
-module.exports = { startSlackHq, publishHomeTab, syncPinnedTodoBoard, syncNeedsYouToSlackHq, getHqChannelId };
+module.exports = { startSlackHq, publishHomeTab, syncPinnedTodoBoard, syncNeedsYouToSlackHq, getHqChannelId, postGapNudgeCard };

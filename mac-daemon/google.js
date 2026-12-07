@@ -763,6 +763,7 @@ module.exports = {
     getTodaysCalendarEvents,
     getUpcomingCalendarEvents,
     getTurn90StaffAndCenterEvents,
+    findTurn90JustinCalendar,
     createTurn90CalendarEvent,
     listTurn90StaffCalendarDirectory,
     upsertTaskCalendarEvent,
