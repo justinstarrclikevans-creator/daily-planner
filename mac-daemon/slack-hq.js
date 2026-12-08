@@ -46,6 +46,8 @@ const BRIEF_JOB_TYPES = ['training_brief', 'l10_brief', 'liturgy_brief', 'friday
 const ELDERS_COUNCIL_PATH = path.join(__dirname, 'elders-council.json');
 const EMAIL_JOB_TYPES = new Set(['email_draft', 'email_outreach']);
 const LETTERLY_PROPOSALS_JOB_TYPE = 'letterly_todo_proposals';
+const PUBLISH_JOB_TYPES = new Set(['blog_post', 'social_schedule']);
+const MAX_SOCIAL_EDIT_POSTS = 6;
 const LETTERLY_PROPOSALS_MAX_ITEMS = 12; // 1 header + 12×2 + overflow + bulk + status ≤ MESSAGE_BLOCK_LIMIT
 
 let web = null;
@@ -823,6 +825,15 @@ async function postTaskList(channel, threadTs) {
 // ---------------------------------------------------------------------------
 function draftDetails(job) {
     const p = job.output_payload || {};
+    if (PUBLISH_JOB_TYPES.has(job.job_type)) {
+        return {
+            kind: job.job_type === 'blog_post' ? 'blog' : 'social',
+            recipient: job.job_type === 'blog_post' ? `843fc.org/blog/${p.slug || ''}` : 'RobinReach (all profiles)',
+            subject: String(p.title || job.title || '').trim(),
+            text: String(p.excerpt || '').trim(),
+            socialPosts: Array.isArray(p.robinReachPosts) ? p.robinReachPosts : [],
+        };
+    }
     if (job.job_type === 'rerun_coworker') {
         const parsed = lazy.rerun().parseRerunEmailDraft(job);
         if (parsed.isEmail) {
@@ -876,6 +887,63 @@ function buildDraftCardBlocks(job, { note } = {}) {
     });
     if (note) blocks.push({ ...contextBlock(note), block_id: 'hq_status' });
     return blocks;
+}
+
+function buildBlogPostCardBlocks(job, { note } = {}) {
+    const p = job.output_payload || {};
+    const isSocial = job.job_type === 'social_schedule';
+    const posts = (Array.isArray(p.robinReachPosts) ? p.robinReachPosts : []).filter((x) => x && x.content);
+    const blocks = [
+        {
+            type: 'header',
+            text: plain(isSocial ? '🎬 Needs You — 843FC Viral Reels Schedule' : '📝 Needs You — Blog Post + Incremental RobinReach'),
+        },
+    ];
+    const lines = [`*Title:* ${escapeMrkdwn(p.title || job.title || '(untitled)')}`];
+    if (!isSocial) lines.push(`*Path / Tag:* /blog/${escapeMrkdwn(p.slug || '(no slug)')} · ${escapeMrkdwn(p.tag || '843 FC')}`);
+    if (p.excerpt) lines.push(`*Excerpt:* ${escapeMrkdwn(p.excerpt)}`);
+    if (p.hostingerPublishedUrl) lines.push(`*Live:* ${escapeMrkdwn(p.hostingerPublishedUrl)}`);
+    blocks.push(mrkdwnSection(lines.join('\n')));
+
+    if (!isSocial) {
+        const body = String(p.contentMarkdown || '').trim() || String(p.contentHtml || '').replace(/<[^>]+>/g, ' ');
+        const preview = clip(body.replace(/\s+/g, ' ').trim(), 700);
+        if (preview) blocks.push(mrkdwnSection(`*Article preview:*\n>${escapeMrkdwn(preview)}`));
+    }
+
+    if (posts.length) {
+        const done = new Set(Array.isArray(p.robinReachScheduledIndexes) ? p.robinReachScheduledIndexes : []);
+        const items = posts.slice(0, 10).map(
+            (x, i) =>
+                `${i + 1}. *${escapeMrkdwn(x.slotLabel || `Share ${i + 1}`)}*${done.has(i) ? ' ✅ _scheduled_' : ''}\n>${escapeMrkdwn(
+                    clip(String(x.content).replace(/\s+/g, ' ').trim(), 220)
+                )}`
+        );
+        blocks.push(
+            mrkdwnSection(
+                `*RobinReach — ${posts.length} spaced post${posts.length === 1 ? '' : 's'} (09:30 / 17:30 ET, ≥20h apart):*\n${items.join('\n')}`
+            )
+        );
+    }
+    const warn = p.lastExecutionError || (Array.isArray(p.policyWarnings) && p.policyWarnings.length ? `Policy check flagged: ${p.policyWarnings.join(', ')}` : '');
+    if (warn) blocks.push(contextBlock(`⚠️ ${escapeMrkdwn(warn)}`));
+
+    blocks.push({
+        type: 'actions',
+        block_id: 'hq_job_actions',
+        elements: [
+            button(isSocial ? '✓ Schedule Incremental Reels' : '✓ Publish & Schedule RobinReach', 'hq_approve_job', job.id, 'primary'),
+            button('✏️ Edit Excerpt / Social', 'hq_edit_job', job.id),
+            button('Skip', 'hq_skip_job', job.id),
+        ],
+    });
+    if (note) blocks.push({ ...contextBlock(note), block_id: 'hq_status' });
+    return blocks.slice(0, MESSAGE_BLOCK_LIMIT);
+}
+
+/** Card blocks for any draft-style job (used on first post and on re-render after a Slack edit). */
+function buildEditableCardBlocks(job, opts = {}) {
+    return PUBLISH_JOB_TYPES.has(job.job_type) ? buildBlogPostCardBlocks(job, opts) : buildDraftCardBlocks(job, opts);
 }
 
 function buildBriefCardBlocks(job) {
@@ -1013,13 +1081,17 @@ async function postJobCard(job, channel) {
           ? buildBriefCardBlocks(job)
           : isRerun && !lazy.rerun().parseRerunEmailDraft(job).isEmail
             ? buildRerunDeliverableBlocks(job)
-            : buildDraftCardBlocks(job);
+            : buildEditableCardBlocks(job);
     const text = isLetterly
         ? `Suggested To-Dos from Letterly — ${job.output_payload?.recordingTitle || job.title || ''}`
         : job.job_type === 'liturgy_brief'
         ? `<@${JUSTIN_USER_ID}> 🌅 ${job.title || 'Start Your Day Well'}`
         : isBrief
         ? `${job.title || 'Brief'} — ready for review`
+        : job.job_type === 'blog_post'
+        ? `Needs You: publish blog post — ${job.output_payload?.title || job.title || ''}`
+        : job.job_type === 'social_schedule'
+        ? `Needs You: schedule reels — ${job.title || ''}`
         : `Needs You: ${job.title || 'draft'}`;
     const postRes = await web.chat.postMessage({ channel, text: clip(text, 3900), blocks, unfurl_links: false, unfurl_media: false });
 
@@ -1050,7 +1122,7 @@ async function syncNeedsYouToSlackHq() {
             .from('agent_jobs')
             .select('id, job_type, title, prompt, status, output_markdown, output_payload, created_at')
             .eq('status', 'needs_approval')
-            .in('job_type', [...DRAFT_JOB_TYPES, ...BRIEF_JOB_TYPES, LETTERLY_PROPOSALS_JOB_TYPE, 'rerun_coworker'])
+            .in('job_type', [...DRAFT_JOB_TYPES, ...BRIEF_JOB_TYPES, LETTERLY_PROPOSALS_JOB_TYPE, 'rerun_coworker', 'blog_post', 'social_schedule'])
             .gte('created_at', sinceIso)
             .is('output_payload->>slackHqMessageTs', null)
             .order('created_at', { ascending: true })
@@ -1112,7 +1184,11 @@ async function handleApproveJob(body, action) {
             ? '✅ Marked reviewed & saved to Notes.'
             : isBrief
               ? '✅ Marked reviewed.'
-              : '✅ Approved — sending now...',
+              : res.job.job_type === 'blog_post'
+                ? '✅ Approved — publishing to 843fc.org & scheduling RobinReach posts...'
+                : res.job.job_type === 'social_schedule'
+                  ? '✅ Approved — scheduling incremental reels on RobinReach...'
+                  : '✅ Approved — sending now...',
     });
 }
 
@@ -1160,6 +1236,10 @@ async function handleOpenEditJob(body, action) {
         return;
     }
     const d = draftDetails(job);
+    if (d.kind === 'blog' || d.kind === 'social') {
+        await web.views.open({ trigger_id: body.trigger_id, view: buildPublishEditModal(job, d, body) });
+        return;
+    }
     if (d.text.length > 3000) {
         await updateMessageStatus(body, {
             removeBlockIds: [],
@@ -1196,6 +1276,73 @@ async function handleOpenEditJob(body, action) {
     });
 }
 
+function buildPublishEditModal(job, d, body) {
+    const textInput = (blockId, label, value, { multiline = false, max = 3000, optional = false } = {}) => ({
+        type: 'input',
+        block_id: blockId,
+        optional,
+        label: plain(label),
+        element: {
+            type: 'plain_text_input',
+            action_id: 'value',
+            multiline,
+            max_length: max,
+            ...(value ? { initial_value: clip(value, max) } : {}),
+        },
+    });
+    const blocks = [
+        contextBlock(`*Publishes to:* ${escapeMrkdwn(d.recipient)} — nothing goes live until you tap Approve on the card.`),
+        textInput('title', d.kind === 'blog' ? 'Blog title' : 'Schedule title', d.subject, { max: 200 }),
+    ];
+    if (d.kind === 'blog') blocks.push(textInput('excerpt', 'Excerpt', d.text, { multiline: true, max: 500, optional: true }));
+    d.socialPosts.slice(0, MAX_SOCIAL_EDIT_POSTS).forEach((post, i) => {
+        blocks.push(
+            textInput(`social_${i}`, clip(`Social ${i + 1} — ${post.slotLabel || 'RobinReach post'}`, 150), String(post.content || ''), {
+                multiline: true,
+                max: 3000,
+                optional: true,
+            })
+        );
+    });
+    if (d.socialPosts.length) blocks.push(contextBlock('Keep `{{BLOG_URL}}` where the article link should go. Clear a box to drop that post.'));
+    return {
+        type: 'modal',
+        callback_id: 'hq_edit_job_modal',
+        private_metadata: JSON.stringify({ jobId: job.id, channel: body.channel?.id || null, ts: body.message?.ts || null }),
+        title: plain(d.kind === 'blog' ? 'Edit Blog Post' : 'Edit Reels Schedule', 24),
+        submit: plain('Save', 24),
+        close: plain('Cancel', 24),
+        blocks,
+    };
+}
+
+function applyPublishEdits(job, values) {
+    const payload = { ...(job.output_payload || {}) };
+    const patch = {};
+    const title = String(values.title?.value?.value || '').trim();
+    if (title) {
+        payload.title = title;
+        patch.title = title;
+    }
+    if (values.excerpt) payload.excerpt = String(values.excerpt.value?.value || '').trim();
+    const posts = Array.isArray(payload.robinReachPosts) ? payload.robinReachPosts : [];
+    if (posts.length) {
+        const done = new Set(Array.isArray(payload.robinReachScheduledIndexes) ? payload.robinReachScheduledIndexes : []);
+        const edited = [];
+        const keptDone = [];
+        posts.forEach((post, i) => {
+            const field = values[`social_${i}`];
+            const content = field ? String(field.value?.value || '').trim() : String(post?.content || '');
+            if (!content) return; // cleared → drop
+            if (done.has(i)) keptDone.push(edited.length);
+            edited.push({ ...post, content });
+        });
+        payload.robinReachPosts = edited;
+        if (payload.robinReachScheduledIndexes) payload.robinReachScheduledIndexes = keptDone;
+    }
+    return { payload, patch };
+}
+
 async function handleEditJobSubmission(view) {
     const meta = safeJsonParse(view.private_metadata, {}) || {};
     const values = view.state?.values || {};
@@ -1212,7 +1359,11 @@ async function handleEditJobSubmission(view) {
     const payload = { ...(job.output_payload || {}) };
     const patch = { updated_at: new Date().toISOString() };
     const rerunEmail = job.job_type === 'rerun_coworker' ? lazy.rerun().parseRerunEmailDraft(job) : null;
-    if (rerunEmail && rerunEmail.isEmail) {
+    if (d.kind === 'blog' || d.kind === 'social') {
+        const edits = applyPublishEdits(job, values);
+        Object.assign(payload, edits.payload);
+        Object.assign(patch, edits.patch);
+    } else if (rerunEmail && rerunEmail.isEmail) {
         const newSubject = subject != null && subject ? subject : rerunEmail.subject;
         payload.to = rerunEmail.to;
         payload.subject = newSubject;
@@ -1247,7 +1398,7 @@ async function handleEditJobSubmission(view) {
             channel: meta.channel,
             ts: meta.ts,
             text: `Needs You: ${fresh.title || 'draft'} (edited)`,
-            blocks: buildDraftCardBlocks(fresh, { note: `✏️ Edited ${formatEt(new Date().toISOString())} ET` }),
+            blocks: buildEditableCardBlocks(fresh, { note: `✏️ Edited ${formatEt(new Date().toISOString())} ET` }),
         })
         .catch((e) => console.warn('[Slack HQ] chat.update after edit failed:', e.data?.error || e.message));
 }
@@ -2083,7 +2234,18 @@ async function onInteractive({ body, ack }) {
             return;
         }
         if (cb === 'hq_edit_job_modal') {
-            const text = String(body.view.state?.values?.text?.value?.value || '').trim();
+            const submitted = body.view.state?.values || {};
+            if (submitted.title && !submitted.text) {
+                // Blog post / social schedule modal: title is required, excerpt & social posts are optional.
+                if (!String(submitted.title.value?.value || '').trim()) {
+                    await ack({ response_action: 'errors', errors: { title: 'Title cannot be empty.' } });
+                    return;
+                }
+                await ack();
+                handleEditJobSubmission(body.view).catch((e) => console.error('[Slack HQ] Edit save failed:', e.message || e));
+                return;
+            }
+            const text = String(submitted.text?.value?.value || '').trim();
             if (!text) {
                 await ack({ response_action: 'errors', errors: { text: 'The draft cannot be empty.' } });
                 return;

@@ -183,8 +183,18 @@ async function routeDelegate(item, note) {
     if (item.jobType === 'rerun_coworker' && item.recipientName) {
         outputPayload.coworkerName = item.recipientName;
     }
+    if (item.jobType === 'blog_post') {
+        // Justin's spoken story is woven into the draft verbatim; publishing still waits for 1-tap approval.
+        outputPayload.verbatimStory = item.verbatimQuote;
+        outputPayload.tag = 'From the Field';
+    }
+    const agentRole =
+        item.jobType === 'email_outreach' ? 'outreach'
+            : item.jobType === 'rerun_coworker' ? 'rerun'
+                : item.jobType === 'blog_post' ? 'content'
+                    : 'ceo';
     const job = await insertAgentJob({
-        agent_role: item.jobType === 'email_outreach' ? 'outreach' : item.jobType === 'rerun_coworker' ? 'rerun' : 'ceo',
+        agent_role: agentRole,
         job_type: item.jobType,
         title,
         prompt: `${item.prompt}\n\nJustin's verbatim words (Letterly #${note.id}): "${item.verbatimQuote}"`,

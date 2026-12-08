@@ -15,7 +15,7 @@ const WEBHOOK_SECRET = (process.env.LETTERLY_WEBHOOK_SECRET || '').trim();
 
 const L10_FOLDER = 'Turn90 Ops & Dual L10s';
 const CANONICAL: readonly string[] = CANONICAL_NOTE_FOLDERS;
-const DELEGATE_JOB_TYPES = ['email_outreach', 'rerun_coworker', 'task_assist'] as const;
+const DELEGATE_JOB_TYPES = ['email_outreach', 'rerun_coworker', 'task_assist', 'blog_post'] as const;
 const CODE_REPOS = ['todo', 'turn90', 'synapse', 'liturgy', 'resource'] as const;
 
 type RoutedItem =
@@ -147,7 +147,7 @@ ABSOLUTE RULE — VERBATIM FIRST:
 LANES (pick exactly one per item):
 1. "task": personal to-do for Justin. Fields: title (his own phrasing, drop lead-ins like "remind me to" / "I need to", no "!" no "#").
 2. "slack_message": Justin asks to Slack/message/tell/ping a staff member. Fields: recipients (array of first names), messageText (in Justin's own words and direct supportive tone, first person).
-3. "delegate": work for an AI agent. Fields: jobType ("email_outreach" | "rerun_coworker" | "task_assist"), recipientName, subject, prompt.
+3. "delegate": work for an AI agent. Fields: jobType ("email_outreach" | "rerun_coworker" | "task_assist" | "blog_post"; use "blog_post" when he asks to turn a story, reflection, or concept into a blog post / article / journal post), recipientName, subject, prompt.
 4. "vault_note": ideas, reflections, training content, quotes, L10 agenda items, budget/home notes. Fields: folder (EXACTLY one of ${JSON.stringify(CANONICAL)}), title, l10Target ("leadership" for org rocks/finance/HR/Gusto/partners/donors/strategy/Amy/Katie/Sean/Daisy; "program" for center scorecards/Apricot/Briefcase/LS/CMI/training/SkillCat/Matt/Jenn/Diyoung/TB/LaShawn/Stacy/Casey; else null), isTrainingCorpus (true for classroom facilitation, case management, SYNAPSE, Pro-Social Modeling, CBT, communication or coaching content).
 5. "code_change": a change to one of his apps. Fields: targetRepo (${JSON.stringify(CODE_REPOS)}), executionMode ("antigravity_claude" | "claude_direct"), title.
 
@@ -448,8 +448,20 @@ export async function POST(req: NextRequest) {
           payload.isEmail = true;
         }
         if (item.jobType === 'rerun_coworker' && item.recipientName) payload.coworkerName = item.recipientName;
+        if (item.jobType === 'blog_post') {
+          payload.verbatimStory = item.verbatimQuote;
+          payload.tag = 'From the Field';
+        }
+        const agentRole =
+          item.jobType === 'email_outreach'
+            ? 'outreach'
+            : item.jobType === 'rerun_coworker'
+              ? 'rerun'
+              : item.jobType === 'blog_post'
+                ? 'content'
+                : 'ceo';
         const job = await insertAgentJob({
-          agent_role: item.jobType === 'email_outreach' ? 'outreach' : item.jobType === 'rerun_coworker' ? 'rerun' : 'ceo',
+          agent_role: agentRole,
           job_type: item.jobType,
           title: jobTitle,
           prompt: `${item.prompt}\n\nJustin's verbatim words (Letterly #${noteId}): "${item.verbatimQuote}"`,

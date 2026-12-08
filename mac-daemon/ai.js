@@ -248,7 +248,7 @@ const CANONICAL_FOLDERS = [
 ];
 
 const LANES = ['task', 'slack_message', 'delegate', 'vault_note', 'code_change'];
-const DELEGATE_JOB_TYPES = ['email_outreach', 'rerun_coworker', 'task_assist'];
+const DELEGATE_JOB_TYPES = ['email_outreach', 'rerun_coworker', 'task_assist', 'blog_post'];
 const CODE_REPOS = ['todo', 'turn90', 'synapse', 'liturgy', 'resource'];
 
 /**
@@ -360,7 +360,7 @@ ABSOLUTE RULE — VERBATIM FIRST:
 LANES (pick exactly one per item):
 1. "task": a personal to-do for Justin. Fields: title (Justin's own phrasing, drop lead-ins like "remind me to" / "I need to", no "!" no "#", start with the action verb he used).
 2. "slack_message": Justin asks to Slack/message/tell/ping a staff member. Fields: recipients (array of first names, e.g. ["Matt"]), messageText (the message to send, in Justin's own words and direct supportive tone, first person, no greeting fluff).
-3. "delegate": work for an AI agent. Fields: jobType ("email_outreach" when he wants an email sent to someone; "rerun_coworker" for handing a workflow to a Rerun coworker; "task_assist" for research/drafting), recipientName, subject, prompt.
+3. "delegate": work for an AI agent. Fields: jobType ("email_outreach" when he wants an email sent to someone; "rerun_coworker" for handing a workflow to a Rerun coworker; "task_assist" for research/drafting; "blog_post" when he asks to turn a story, reflection, or concept into a blog post / article / journal post), recipientName, subject, prompt.
 4. "vault_note": ideas, reflections, training content, quotes, L10 agenda items, budget/home notes. Fields: folder (EXACTLY one of ${JSON.stringify(CANONICAL_FOLDERS)}), title (short, his words), l10Target ("leadership" for org rocks/finance/HR/Gusto/partners/donors/strategy/Amy/Katie/Sean/Daisy items he wants on the Leadership L10; "program" for center scorecards/Apricot/Briefcase/LS/CMI/training/SkillCat/Matt/Jenn/Diyoung/TB/LaShawn/Stacy/Casey items for the Program L10; otherwise null), isTrainingCorpus (true when it is classroom facilitation, case management, SYNAPSE, Pro-Social Modeling, CBT, communication or coaching teaching content).
 5. "code_change": Justin describes a change to one of his apps. Fields: targetRepo (one of ${JSON.stringify(CODE_REPOS)}: todo = this ToDo/AI CEO app, turn90 = Turn90 apps/pipelines, synapse = SYNAPSE App, liturgy = Liturgy App, resource = Turn90 Resource App), executionMode ("antigravity_claude" for larger/architectural changes, "claude_direct" for small surgical changes), title.
 

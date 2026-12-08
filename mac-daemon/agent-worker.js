@@ -32,6 +32,13 @@ const {
   writeTrainingTranscript,
 } = require('./vault-notes');
 const { appendCoachingRule, normalizeRuleScope } = require('./coaching-rules');
+const {
+  isHostinger843fcConfigured,
+  isRobinReachConfigured,
+  publishToHostinger843fc,
+  scheduleIncrementalRobinReach,
+  draftBlogPostFromBrief,
+} = require('./publishing');
 
 const CLAUDE_CODE_BIN = '/Users/justinevans/.local/bin/claude';
 const ANTIGRAVITY_API_BIN = '/Users/justinevans/.gemini/antigravity/bin/agentapi';
@@ -221,6 +228,8 @@ async function updateDaemonHeartbeat() {
       antigravityApiReady: fs.existsSync(ANTIGRAVITY_API_BIN),
       calendarEvents: readLiveCalendarEvents(),
       geminiBudget: safeGeminiBudgetStatus(),
+      hostinger843fcConfigured: isHostinger843fcConfigured(),
+      robinReachConfigured: isRobinReachConfigured(),
     };
 
     const { error } = await supabase.from('agent_settings').upsert(
@@ -305,6 +314,9 @@ function is843fcColdEmailBlocked(job, venture, project = null) {
 
 /** True when this job would generate, propose, research or draft 843FC sponsors / sponsorship asks. */
 function is843fcSponsorProposalBlocked(job, venture, project = null) {
+  // Blog posts / social schedules are drafted under the no-sponsor-language rule (see publishing.js)
+  // and their conversion footer mentions player scholarships, so they are never sponsor proposals.
+  if (job?.job_type === 'blog_post' || job?.job_type === 'social_schedule') return false;
   if (!job || !is843fcJob(job, venture, project)) return false;
   return SPONSOR_PROPOSAL_RE.test(`${job?.title || ''} ${job?.prompt || ''} ${JSON.stringify(job?.output_payload || {})}`);
 }
@@ -658,6 +670,45 @@ Write a ready-to-publish Markdown draft (include suggested headline, hook/meta d
     output_payload: {
       ventureName: venture?.name || '',
       contentType: job.title,
+    },
+  };
+}
+
+async function handleBlogPostDraft(job, venture) {
+  const existing = job.output_payload || {};
+  const draft = await draftBlogPostFromBrief({
+    title: existing.title || job.title,
+    brief: [
+      job.prompt || job.title,
+      venture ? `Venture: ${venture.name} — ${venture.idea_prompt || ''}` : '',
+    ]
+      .filter(Boolean)
+      .join('\n\n'),
+    verbatimStory: existing.verbatimStory || '',
+    tag: existing.tag || '843 FC',
+    feedback: job.revision_feedback || '',
+    generateTextWithGemini,
+    parseJsonFromGemini,
+  });
+  const socialList = draft.robinReachPosts
+    .map((p, i) => `${i + 1}. **${p.slotLabel}**\n${p.content}`)
+    .join('\n\n');
+  return {
+    title: draft.title,
+    output_markdown: `# ${draft.title}\n\n_/blog/${draft.slug} · ${draft.tag}_\n\n> ${draft.excerpt}\n\n${draft.contentMarkdown}\n\n---\n\n## RobinReach shares (spaced, scheduled on approval)\n\n${socialList}${
+      draft.policyWarnings?.length ? `\n\n⚠️ Policy check flagged: ${draft.policyWarnings.join(', ')} — edit before approving.` : ''
+    }`,
+    output_payload: {
+      ...existing,
+      title: draft.title,
+      slug: draft.slug,
+      tag: draft.tag,
+      excerpt: draft.excerpt,
+      cover: draft.cover,
+      contentHtml: draft.contentHtml,
+      contentMarkdown: draft.contentMarkdown,
+      robinReachPosts: draft.robinReachPosts,
+      ...(draft.policyWarnings?.length ? { policyWarnings: draft.policyWarnings } : {}),
     },
   };
 }
@@ -1342,6 +1393,9 @@ async function processQueuedJob(job) {
       case 'content_draft':
         result = await handleContentDraft(currentJob, venture);
         break;
+      case 'blog_post':
+        result = await handleBlogPostDraft(currentJob, venture);
+        break;
       case 'task_assist':
         result = await handleTaskAssist(currentJob, venture);
         break;
@@ -1497,6 +1551,137 @@ async function maybeDispatchRerunForJob(job, venture, settings) {
     results.push({ coworker: target.name, ...res });
   }
   return results;
+}
+
+/**
+ * Put an approved job back into "Needs You" with an explanation (missing credentials, partial failure).
+ * Progress already made (e.g. hostingerPublishedUrl) is persisted so a re-approval never double-publishes.
+ * The Slack HQ message pointer is cleared so a fresh card (with Approve buttons) is re-posted.
+ */
+async function revertJobToNeedsApproval(job, payload, message) {
+  const { slackHqMessageTs, slackHqChannelId, ...rest } = payload || {};
+  console.warn(`[Agent Worker] ${job.job_type} "${job.title}" back to Needs You: ${message}`);
+  await supabase
+    .from('agent_jobs')
+    .update({
+      status: 'needs_approval',
+      execution_error: String(message),
+      output_payload: { ...rest, lastExecutionError: String(message), lastExecutionErrorAt: new Date().toISOString() },
+      updated_at: new Date().toISOString(),
+    })
+    .eq('id', job.id);
+}
+
+async function saveJobPayload(jobId, payload) {
+  await supabase
+    .from('agent_jobs')
+    .update({ output_payload: payload, updated_at: new Date().toISOString() })
+    .eq('id', jobId);
+}
+
+async function executeBlogPostJob(currentJob, payload) {
+  let next = { ...payload };
+  let hostingerUrl = String(next.hostingerPublishedUrl || '').trim();
+
+  if (!hostingerUrl) {
+    if (!isHostinger843fcConfigured()) {
+      await revertJobToNeedsApproval(
+        currentJob,
+        next,
+        'Not published: add HOSTINGER_843FC_EMAIL and HOSTINGER_843FC_PASSWORD (or HOSTINGER_843FC_TOKEN) to mac-daemon/.env, restart daily-planner-sync, then approve again.'
+      );
+      return;
+    }
+    const pub = await publishToHostinger843fc({
+      title: next.title || currentJob.title,
+      slug: next.slug,
+      tag: next.tag || '843 FC',
+      excerpt: next.excerpt || '',
+      contentHtml: next.contentHtml,
+      cover: next.cover || '',
+      status: 'published',
+    });
+    if (!pub.ok) {
+      await revertJobToNeedsApproval(currentJob, next, `843fc.org publish failed: ${pub.error || 'unknown error'}`);
+      return;
+    }
+    hostingerUrl = pub.url;
+    next = {
+      ...next,
+      slug: pub.slug || next.slug,
+      hostingerPublishedUrl: pub.url,
+      hostingerRecordId: pub.recordId,
+      hostingerPublishedAt: new Date().toISOString(),
+    };
+    await saveJobPayload(currentJob.id, next); // persist before scheduling so a retry never re-publishes
+    console.log(`[Agent Worker] Published to 843fc.org: ${pub.url}`);
+  }
+
+  let rrRes = next.robinReachResult || null;
+  const posts = Array.isArray(next.robinReachPosts) ? next.robinReachPosts : [];
+  const doneIdx = new Set(Array.isArray(next.robinReachScheduledIndexes) ? next.robinReachScheduledIndexes : []);
+  const pending = posts
+    .map((post, i) => ({ post, i }))
+    .filter(({ post, i }) => !doneIdx.has(i) && String(post?.content || '').trim());
+  if (!next.robinReachScheduled && pending.length) {
+    if (isRobinReachConfigured()) {
+      rrRes = await scheduleIncrementalRobinReach({ posts: pending.map((x) => x.post), blogUrl: hostingerUrl });
+      for (const r of rrRes.results || []) {
+        if (r.ok && pending[r.index]) doneIdx.add(pending[r.index].i);
+      }
+      const allDone = pending.every(({ i }) => doneIdx.has(i));
+      next = {
+        ...next,
+        robinReachScheduledIndexes: [...doneIdx].sort((a, b) => a - b),
+        robinReachScheduled: allDone,
+        robinReachResult: rrRes,
+      };
+      await saveJobPayload(currentJob.id, next);
+      if (!allDone) {
+        // Blog is live; keep the job in Needs You so Justin can retry only the unscheduled social posts.
+        await revertJobToNeedsApproval(
+          currentJob,
+          next,
+          `Published to ${hostingerUrl}, but RobinReach scheduled ${doneIdx.size}/${posts.length} post(s): ${rrRes.error || 'unknown error'}. Approve again to retry the remaining social posts only.`
+        );
+        return;
+      }
+      console.log(`[Agent Worker] Scheduled ${rrRes.scheduledCount} RobinReach share(s) for ${hostingerUrl}`);
+    } else {
+      rrRes = { ok: false, needsCredentials: true, error: 'Missing ROBINREACH_API_KEY in mac-daemon/.env — social posts not scheduled.' };
+    }
+  }
+
+  const savedNote = await saveDeliverableNote({
+    title: next.title || currentJob.title,
+    content: `${hostingerUrl}\n\n${currentJob.output_markdown || next.contentMarkdown || ''}`,
+    folder: '843FC',
+    source: 'ai_ceo',
+  });
+  await markJobExecuted(currentJob.id, {
+    action: 'blog_published_and_scheduled',
+    hostingerUrl,
+    robinReach: rrRes,
+    noteId: savedNote?.id || null,
+  });
+}
+
+async function executeSocialScheduleJob(currentJob, payload) {
+  if (!isRobinReachConfigured()) {
+    await revertJobToNeedsApproval(
+      currentJob,
+      payload,
+      'Not scheduled: add ROBINREACH_API_KEY to mac-daemon/.env, restart daily-planner-sync, then approve again.'
+    );
+    return;
+  }
+  const posts = Array.isArray(payload.robinReachPosts) ? payload.robinReachPosts : [];
+  const rrRes = await scheduleIncrementalRobinReach({ posts, blogUrl: payload.blogUrl || payload.hostingerPublishedUrl || '' });
+  if (!rrRes.ok) {
+    await revertJobToNeedsApproval(currentJob, payload, `RobinReach scheduling failed: ${rrRes.error || 'unknown error'}`);
+    return;
+  }
+  await markJobExecuted(currentJob.id, { action: 'social_scheduled', robinReach: rrRes });
 }
 
 async function executeApprovedJob(job) {
@@ -1725,6 +1910,18 @@ async function executeApprovedJob(job) {
         return;
       }
       await markJobExecuted(currentJob.id, commitRes);
+      return;
+    }
+
+    // 0e. Blog post — publish to 843fc.org, then schedule spaced RobinReach shares. Runs ONLY after 1-tap approval.
+    if (currentJob.job_type === 'blog_post') {
+      await executeBlogPostJob(currentJob, payload);
+      return;
+    }
+
+    // 0f. Social schedule — spaced RobinReach posts (e.g. 843FC reels). Runs ONLY after 1-tap approval.
+    if (currentJob.job_type === 'social_schedule') {
+      await executeSocialScheduleJob(currentJob, payload);
       return;
     }
 
