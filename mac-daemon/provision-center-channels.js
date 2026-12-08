@@ -50,25 +50,54 @@ async function listMembers(web, channel) {
     return out;
 }
 
-async function ensureChannel(web, center, existing, botUserId) {
+async function ensureChannel(web, adminWeb, center, existing, botUserId) {
     let channel = existing.find((c) => c && c.name === center.channelName) || null;
     if (!channel) {
         if (VERIFY_ONLY) throw new Error(`#${center.channelName} does not exist (verify-only mode)`);
-        const res = await web.conversations.create({ name: center.channelName, is_private: true });
-        channel = res.channel;
-        log(`Created private #${center.channelName} (${channel.id})`);
+        try {
+            const res = await web.conversations.create({ name: center.channelName, is_private: true });
+            channel = res.channel;
+            log(`Created private #${center.channelName} (${channel.id})`);
+        } catch (e) {
+            const err = e.data?.error || e.message;
+            if (!adminWeb || (err !== 'restricted_action' && err !== 'missing_scope')) throw e;
+            const res = await adminWeb.conversations.create({ name: center.channelName, is_private: true });
+            channel = res.channel;
+            log(`Created private #${center.channelName} (${channel.id}) via admin user token`);
+            try {
+                await adminWeb.conversations.invite({ channel: channel.id, users: botUserId });
+                log(`  invited bot ${botUserId} to #${center.channelName}`);
+            } catch (ie) {
+                const ierr = ie.data?.error || ie.message;
+                if (ierr !== 'already_in_channel' && ierr !== 'cant_invite_self') {
+                    throw new Error(`invite bot ${botUserId}: ${ierr}`);
+                }
+            }
+        }
     } else {
         log(`Found #${center.channelName} (${channel.id}${channel.is_private ? ', private' : ', PUBLIC'})`);
         if (!channel.is_private) console.warn(`[Provision] ⚠️ #${center.channelName} is public — expected private.`);
         if (!channel.is_member && !VERIFY_ONLY) {
-            if (channel.is_private) throw new Error(`bot (${botUserId}) is not a member of private #${center.channelName} — invite the app first`);
-            await web.conversations.join({ channel: channel.id });
+            if (channel.is_private) {
+                if (!adminWeb) throw new Error(`bot (${botUserId}) is not a member of private #${center.channelName} — invite the app first`);
+                try {
+                    await adminWeb.conversations.invite({ channel: channel.id, users: botUserId });
+                    log(`  invited bot ${botUserId} to existing private #${center.channelName}`);
+                } catch (ie) {
+                    const ierr = ie.data?.error || ie.message;
+                    if (ierr !== 'already_in_channel' && ierr !== 'cant_invite_self') {
+                        throw new Error(`invite bot ${botUserId}: ${ierr}`);
+                    }
+                }
+            } else {
+                await web.conversations.join({ channel: channel.id });
+            }
         }
     }
     return channel;
 }
 
-async function inviteMembers(web, channelId, members) {
+async function inviteMembers(web, adminWeb, channelId, members) {
     const invited = [];
     for (const userId of members) {
         if (centerOps.isExcludedUser(userId)) throw new Error(`refusing to invite excluded user ${userId}`);
@@ -78,16 +107,27 @@ async function inviteMembers(web, channelId, members) {
         } catch (e) {
             const err = e.data?.error || e.message;
             if (err === 'already_in_channel' || err === 'cant_invite_self') continue;
+            if (adminWeb && (err === 'restricted_action' || err === 'missing_scope' || err === 'not_in_channel')) {
+                try {
+                    await adminWeb.conversations.invite({ channel: channelId, users: userId });
+                    invited.push(userId);
+                    continue;
+                } catch (ae) {
+                    const aerr = ae.data?.error || ae.message;
+                    if (aerr === 'already_in_channel' || aerr === 'cant_invite_self') continue;
+                    throw new Error(`invite ${userId}: ${aerr}`);
+                }
+            }
             throw new Error(`invite ${userId}: ${err}`);
         }
     }
     return invited;
 }
 
-async function provisionCenter(web, center, existing, botUserId) {
-    const channel = await ensureChannel(web, center, existing, botUserId);
+async function provisionCenter(web, adminWeb, center, existing, botUserId) {
+    const channel = await ensureChannel(web, adminWeb, center, existing, botUserId);
     const configured = center.members.filter((m) => m !== botUserId);
-    const invited = VERIFY_ONLY ? [] : await inviteMembers(web, channel.id, configured);
+    const invited = VERIFY_ONLY ? [] : await inviteMembers(web, adminWeb, channel.id, configured);
     if (invited.length) log(`  invited: ${invited.join(', ')}`);
 
     let members = await listMembers(web, channel.id);
@@ -98,7 +138,16 @@ async function provisionCenter(web, center, existing, botUserId) {
         try {
             await web.conversations.kick({ channel: channel.id, user: excluded });
         } catch (e) {
-            throw new Error(`EXCLUDED USER ${excluded} IS IN #${center.channelName} and kick failed: ${e.data?.error || e.message}`);
+            const err = e.data?.error || e.message;
+            if (adminWeb && (err === 'restricted_action' || err === 'missing_scope' || err === 'not_in_channel')) {
+                try {
+                    await adminWeb.conversations.kick({ channel: channel.id, user: excluded });
+                } catch (ae) {
+                    throw new Error(`EXCLUDED USER ${excluded} IS IN #${center.channelName} and kick failed: ${ae.data?.error || ae.message}`);
+                }
+            } else {
+                throw new Error(`EXCLUDED USER ${excluded} IS IN #${center.channelName} and kick failed: ${err}`);
+            }
         }
         members = await listMembers(web, channel.id);
         if (members.includes(excluded)) throw new Error(`EXCLUDED USER ${excluded} STILL IN #${center.channelName} after kick`);
@@ -130,14 +179,29 @@ async function main() {
     log(`Authenticated as ${auth.user} (${botUserId}) in ${auth.team}${VERIFY_ONLY ? ' — VERIFY ONLY' : ''}`);
     if (botUserId !== centerOps.BOT_USER_ID) console.warn(`[Provision] ⚠️ bot user is ${botUserId}, config expects ${centerOps.BOT_USER_ID}`);
 
-    const existing = await listAllChannels(web);
+    const adminToken = process.env.SLACK_ADMIN_USER_TOKEN || process.env.SLACK_USER_TOKEN || '';
+    const adminWeb = adminToken ? new WebClient(adminToken) : null;
+
+    const botChannels = await listAllChannels(web);
+    const byId = new Map(botChannels.filter(Boolean).map((c) => [c.id, c]));
+    if (adminWeb) {
+        try {
+            const adminChannels = await listAllChannels(adminWeb);
+            for (const c of adminChannels) {
+                if (c && c.id && !byId.has(c.id)) byId.set(c.id, c);
+            }
+        } catch (e) {
+            console.warn('[Provision] Admin channel list fallback skipped:', e.data?.error || e.message || e);
+        }
+    }
+    const existing = Array.from(byId.values());
     const registry = centerOps.readCenterChannels();
     const failures = [];
     let amyViolation = false;
 
     for (const center of centerOps.CENTERS) {
         try {
-            registry[center.key] = await provisionCenter(web, center, existing, botUserId);
+            registry[center.key] = await provisionCenter(web, adminWeb, center, existing, botUserId);
         } catch (e) {
             const msg = e.data?.error || e.message || String(e);
             if (/EXCLUDED USER/.test(msg)) amyViolation = true;
