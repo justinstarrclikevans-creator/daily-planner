@@ -35,7 +35,7 @@ const MAX_STAGE_BUTTONS = 10;
 const BOARD_STATE_PATH = path.join(__dirname, 'slack-hq-board.json');
 const NEEDS_YOU_INTERVAL_MS = 20_000;
 const NEEDS_YOU_MAX_PER_SWEEP = 8;
-const NEEDS_YOU_LOOKBACK_MS = 24 * 3600_000;
+const NEEDS_YOU_LOOKBACK_MS = 72 * 3600_000;
 const MAX_QA_TRANSCRIPT_CHARS = 150_000;
 const MAX_QA_ROWS = 8;
 const DIRECTORY_TTL_MS = 6 * 3600_000;
@@ -86,6 +86,7 @@ const lazy = {
     coachingRules: () => require('./coaching-rules'),
     agentWorker: () => require('./agent-worker'),
     trelloSync: () => require('./trello-sync'),
+    rerun: () => require('./rerun'),
 };
 
 // ---------------------------------------------------------------------------
@@ -822,6 +823,12 @@ async function postTaskList(channel, threadTs) {
 // ---------------------------------------------------------------------------
 function draftDetails(job) {
     const p = job.output_payload || {};
+    if (job.job_type === 'rerun_coworker') {
+        const parsed = lazy.rerun().parseRerunEmailDraft(job);
+        if (parsed.isEmail) {
+            return { kind: 'email', recipient: parsed.to, subject: parsed.subject, text: parsed.body };
+        }
+    }
     if (EMAIL_JOB_TYPES.has(job.job_type) || p.isEmail) {
         return {
             kind: 'email',
@@ -977,10 +984,36 @@ function buildLetterlyProposalsBlocks(job, { note } = {}) {
     return blocks.slice(0, MESSAGE_BLOCK_LIMIT);
 }
 
+function buildRerunDeliverableBlocks(job) {
+    const blocks = [{ type: 'header', text: plain('🤖 ' + clip(job.title || 'Rerun Coworker Deliverable', 145)) }];
+    const chunks = splitIntoChunks(markdownToMrkdwn(job.output_markdown || '') || '_(empty deliverable)_', SECTION_TEXT_LIMIT);
+    // header + sections + overflow note + actions ≤ MESSAGE_BLOCK_LIMIT
+    const maxSections = MESSAGE_BLOCK_LIMIT - blocks.length - 1 - 1;
+    for (const chunk of chunks.slice(0, maxSections)) blocks.push(mrkdwnSection(chunk));
+    if (chunks.length > maxSections) blocks.push(contextBlock('✂️ Deliverable truncated here — full text is in the webapp (AI CEO → Needs You).'));
+    blocks.push({
+        type: 'actions',
+        block_id: 'hq_job_actions',
+        elements: [
+            button('✓ Save & Add to Trello', 'hq_rerun_add_trello', job.id, 'primary'),
+            button('✓ Mark Reviewed', 'hq_approve_job', job.id),
+            button('Skip', 'hq_skip_job', job.id),
+        ],
+    });
+    return blocks.slice(0, MESSAGE_BLOCK_LIMIT);
+}
+
 async function postJobCard(job, channel) {
     const isBrief = BRIEF_JOB_TYPES.includes(job.job_type);
     const isLetterly = job.job_type === LETTERLY_PROPOSALS_JOB_TYPE;
-    const blocks = isLetterly ? buildLetterlyProposalsBlocks(job) : isBrief ? buildBriefCardBlocks(job) : buildDraftCardBlocks(job);
+    const isRerun = job.job_type === 'rerun_coworker';
+    const blocks = isLetterly
+        ? buildLetterlyProposalsBlocks(job)
+        : isBrief
+          ? buildBriefCardBlocks(job)
+          : isRerun && !lazy.rerun().parseRerunEmailDraft(job).isEmail
+            ? buildRerunDeliverableBlocks(job)
+            : buildDraftCardBlocks(job);
     const text = isLetterly
         ? `Suggested To-Dos from Letterly — ${job.output_payload?.recordingTitle || job.title || ''}`
         : job.job_type === 'liturgy_brief'
@@ -1017,7 +1050,7 @@ async function syncNeedsYouToSlackHq() {
             .from('agent_jobs')
             .select('id, job_type, title, prompt, status, output_markdown, output_payload, created_at')
             .eq('status', 'needs_approval')
-            .in('job_type', [...DRAFT_JOB_TYPES, ...BRIEF_JOB_TYPES, LETTERLY_PROPOSALS_JOB_TYPE])
+            .in('job_type', [...DRAFT_JOB_TYPES, ...BRIEF_JOB_TYPES, LETTERLY_PROPOSALS_JOB_TYPE, 'rerun_coworker'])
             .gte('created_at', sinceIso)
             .is('output_payload->>slackHqMessageTs', null)
             .order('created_at', { ascending: true })
@@ -1057,7 +1090,7 @@ async function transitionJob(jobId, nextStatus) {
         .update({ status: nextStatus, updated_at: new Date().toISOString() })
         .eq('id', jobId)
         .eq('status', 'needs_approval')
-        .select('id, job_type, title');
+        .select('id, job_type, title, output_markdown, output_payload');
     if (error) throw new Error(error.message);
     if (data && data.length > 0) return { ok: true, job: data[0] };
     const { data: current } = await supabase.from('agent_jobs').select('status').eq('id', jobId).maybeSingle();
@@ -1072,7 +1105,36 @@ async function handleApproveJob(body, action) {
         return;
     }
     const isBrief = BRIEF_JOB_TYPES.includes(res.job.job_type);
-    await updateMessageStatus(body, { statusText: isBrief ? '✅ Marked reviewed.' : '✅ Approved — sending now...' });
+    const isRerunDeliverable =
+        res.job.job_type === 'rerun_coworker' && !lazy.rerun().parseRerunEmailDraft(res.job).isEmail;
+    await updateMessageStatus(body, {
+        statusText: isRerunDeliverable
+            ? '✅ Marked reviewed & saved to Notes.'
+            : isBrief
+              ? '✅ Marked reviewed.'
+              : '✅ Approved — sending now...',
+    });
+}
+
+async function handleRerunAddTrello(body, action) {
+    const jobId = action.value;
+    const res = await transitionJob(jobId, 'approved');
+    if (!res.ok) {
+        await updateMessageStatus(body, { statusText: `ℹ️ Already handled in the webapp (status: ${res.status}).` });
+        return;
+    }
+    try {
+        await createTask({
+            title: res.job.title || 'Rerun Deliverable',
+            description: clip(String(res.job.output_markdown || ''), 3500),
+        });
+    } catch (e) {
+        console.error('[Slack HQ] Rerun → Trello task create failed:', e.message || e);
+        await updateMessageStatus(body, { statusText: `⚠️ Saved to Notes, but adding the Trello task failed: ${escapeMrkdwn(e.message || String(e))}` });
+        return;
+    }
+    scheduleHomeRefresh(0);
+    await updateMessageStatus(body, { statusText: '✅ Saved to Notes & added to Trello Inbox.' });
 }
 
 async function handleSkipJob(body, action) {
@@ -1149,7 +1211,14 @@ async function handleEditJobSubmission(view) {
     const d = draftDetails(job);
     const payload = { ...(job.output_payload || {}) };
     const patch = { updated_at: new Date().toISOString() };
-    if (d.kind === 'email') {
+    const rerunEmail = job.job_type === 'rerun_coworker' ? lazy.rerun().parseRerunEmailDraft(job) : null;
+    if (rerunEmail && rerunEmail.isEmail) {
+        const newSubject = subject != null && subject ? subject : rerunEmail.subject;
+        payload.to = rerunEmail.to;
+        payload.subject = newSubject;
+        payload.body = text;
+        patch.output_markdown = '**To:** ' + rerunEmail.to + '\n**Subject:** ' + newSubject + '\n\n---\n\n' + text;
+    } else if (d.kind === 'email') {
         payload.body = text;
         if (subject != null) payload.subject = subject;
     } else {
@@ -2063,6 +2132,9 @@ async function onInteractive({ body, ack }) {
                     break;
                 case 'hq_skip_job':
                     await handleSkipJob(body, action);
+                    break;
+                case 'hq_rerun_add_trello':
+                    await handleRerunAddTrello(body, action);
                     break;
                 case 'hq_stage_brief_slack':
                     await handleStageBriefSlack(body, action);

@@ -155,8 +155,103 @@ async function callRerunMcpTool(toolName, args = {}) {
   }
 }
 
+const EMAIL_RE = /^[^\s@<>|]+@[^\s@<>|]+\.[^\s@<>|]+$/;
+const MD_TO_RE = /^\s*\*\*To:\*\*\s*([^\s\n<>|]+@[^\s\n<>|]+)/im;
+const MD_SUBJECT_RE = /^\s*\*\*Subject:\*\*\s*(.+)$/im;
+
+function stripEmailHeaderLines(markdown) {
+  const lines = String(markdown || '').replace(/\r\n/g, '\n').split('\n');
+  let i = 0;
+  // Skip leading blank lines and **To:** / **Subject:** header lines.
+  while (i < lines.length) {
+    const line = lines[i];
+    if (!line.trim() || /^\s*\*\*(To|Subject):\*\*/i.test(line)) {
+      i++;
+      continue;
+    }
+    break;
+  }
+  // Optional horizontal rule separating header from body.
+  if (i < lines.length && /^\s*-{3,}\s*$/.test(lines[i])) i++;
+  return lines.slice(i).join('\n').trim();
+}
+
+/**
+ * Detect whether a rerun_coworker job's deliverable is an outbound email draft.
+ * Checks output_payload (to / recipientEmail) first, then the top of output_markdown
+ * for `**To:** <email>` and optional `**Subject:** <line>` headers.
+ */
+function parseRerunEmailDraft(job) {
+  if (!job) return { isEmail: false };
+  const payload = job.output_payload || {};
+  const markdown = String(job.output_markdown || '');
+
+  let to = String(payload.to || payload.recipientEmail || '').trim();
+  let subject = String(payload.subject || '').trim();
+  let body = '';
+
+  if (to && EMAIL_RE.test(to)) {
+    body = String(payload.body || '').trim() || stripEmailHeaderLines(markdown);
+    if (!subject) {
+      const sm = markdown.match(MD_SUBJECT_RE);
+      if (sm) subject = sm[1].trim();
+    }
+  } else {
+    const tm = markdown.match(MD_TO_RE);
+    to = tm ? tm[1].trim() : '';
+    if (!to || !EMAIL_RE.test(to)) return { isEmail: false };
+    const sm = markdown.match(MD_SUBJECT_RE);
+    if (sm) subject = sm[1].trim();
+    body = stripEmailHeaderLines(markdown);
+  }
+
+  return { isEmail: true, to, subject: subject || job.title || 'Follow-up', body };
+}
+
+const SYNAPSE_SPRINT_RE = /\b(synapse|book|chapter|manuscript|name framework|inner why|splashmap|splashmapping|tlc|tlcs|gpcsl|dojo)\b/i;
+
+/**
+ * Mirror a Letterly voice sprint about the SYNAPSE book into the Rerun book agent's workspace.
+ * Never throws.
+ */
+async function maybeMirrorSynapseSprintToRerun({ noteId, title, verbatimText, folder, dateStr } = {}) {
+  try {
+    const agentId = (process.env.SYNAPSE_BOOK_RERUN_AGENT_ID || '').trim();
+    if (!agentId || !isRerunMcpConfigured() || !verbatimText) return { skipped: true };
+
+    const haystack = (folder || '') + '\n' + (title || '') + '\n' + verbatimText;
+    if (!SYNAPSE_SPRINT_RE.test(haystack)) return { skipped: true };
+
+    const path =
+      'voice-sprints/' +
+      (dateStr || new Date().toISOString().slice(0, 10)) +
+      '_letterly-' +
+      String(noteId || Date.now()).replace(/[^a-zA-Z0-9_-]/g, '') +
+      '.md';
+    const content =
+      '# ' + (title || 'Letterly Voice Sprint') +
+      '\n- Date: ' + (dateStr || '') +
+      '\n- Letterly ID: ' + (noteId || '') +
+      '\n- Folder: ' + (folder || '') +
+      '\n\n## Verbatim Transcript\n\n' + verbatimText + '\n';
+
+    const res = await callRerunMcpTool('upload_workspace_file', { agentId, path, content, encoding: 'utf8' });
+    if (!res.ok) {
+      console.warn(`[Rerun] SYNAPSE sprint mirror failed (${path}):`, res.error);
+      return { ok: false, error: res.error };
+    }
+    console.log(`[Rerun] Mirrored SYNAPSE voice sprint to Rerun workspace: ${path}`);
+    return { ok: true, path };
+  } catch (err) {
+    console.warn('[Rerun] SYNAPSE sprint mirror error:', err?.message || err);
+    return { ok: false, error: err?.message || String(err) };
+  }
+}
+
 module.exports = {
   isRerunMcpConfigured,
   triggerRerunWebhook,
   callRerunMcpTool,
+  parseRerunEmailDraft,
+  maybeMirrorSynapseSprintToRerun,
 };

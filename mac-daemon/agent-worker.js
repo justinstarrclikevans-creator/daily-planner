@@ -6,7 +6,13 @@ const { supabase, syncTaskToSupabase } = require('./supabase');
 const { callGeminiWithRetry, getGeminiMonthlyBudgetStatus } = require('./gemini-helper');
 const { hasGmailSendScope, sendGmailEmail } = require('./google');
 const { isLeadOceanConfigured, searchPeople, enrichPerson } = require('./leadocean');
-const { isRerunMcpConfigured, triggerRerunWebhook, callRerunMcpTool } = require('./rerun');
+const {
+  isRerunMcpConfigured,
+  triggerRerunWebhook,
+  callRerunMcpTool,
+  parseRerunEmailDraft,
+  maybeMirrorSynapseSprintToRerun,
+} = require('./rerun');
 const fs = require('fs');
 const { resolveSlackRecipient, sendSlackMessageToRecipient } = require('./slack');
 const { addReminder } = require('./reminders');
@@ -14,6 +20,7 @@ const { generateDailyTrainingBrief } = require('./training-brief');
 const { drainPendingHitlQuestions } = require('./hitl-qa');
 const { generateL10Brief, buildL10HitlItems, L10_SCOPES } = require('./l10-brief');
 const { generateLiturgyBrief } = require('./liturgy-brief');
+const { generateFridayAdminBrief } = require('./friday-admin-brief');
 const { handleKnowledgePromoteDraft, executeKnowledgePromote, fixSttSpellings } = require('./knowledge-promote');
 const { runCodeChangeJob, approveCodeChangeJob, estimateCodeChangeCredits } = require('./code-runner');
 const { execFileSync } = require('child_process');
@@ -1270,6 +1277,13 @@ async function processQueuedJob(job) {
         await markJobFailed(currentJob.id, 'Could not save note to Apple Notes.');
         return;
       }
+      maybeMirrorSynapseSprintToRerun({
+        noteId: letterlyNoteId || saved.id,
+        title,
+        verbatimText: verbatimTranscript || content,
+        folder,
+        dateStr,
+      }).catch(() => null);
       let transcriptPath = null;
       if (isTrainingCorpus && verbatimTranscript) {
         transcriptPath = writeTrainingTranscript({
@@ -1383,6 +1397,15 @@ async function processQueuedJob(job) {
           title: liturgy.title,
           output_markdown: liturgy.markdown,
           output_payload: { ...(currentJob.output_payload || {}), ...liturgy.payload },
+        };
+        break;
+      }
+      case 'friday_admin_brief': {
+        const adminBrief = await generateFridayAdminBrief();
+        result = {
+          title: adminBrief.title,
+          output_markdown: adminBrief.markdown,
+          output_payload: { ...(currentJob.output_payload || {}), ...adminBrief.payload },
         };
         break;
       }
@@ -1653,6 +1676,12 @@ async function executeApprovedJob(job) {
       return;
     }
 
+    // 0c0b. Friday Admin Inbox Sweep — read-only acknowledgement. No emails sent.
+    if (currentJob.job_type === 'friday_admin_brief') {
+      await markJobExecuted(currentJob.id, { action: 'friday_admin_brief_reviewed', acknowledgedAt: new Date().toISOString() });
+      return;
+    }
+
     // 0c1. Supervisor coaching rule ("Change How Feedback Is Given") — local file append only. Never emails/Slacks.
     if (currentJob.job_type === 'knowledge_rule_save') {
       const ruleText = fixSttSpellings(String(payload.ruleText || '').trim()).trim();
@@ -1916,7 +1945,56 @@ async function executeApprovedJob(job) {
       return;
     }
 
-    // 4. Rerun Coworker direct handoff
+    // 4. Rerun Coworker: inbound deliverable approved by Justin (pushed via /api/agents/rerun-webhook).
+    // Outbound handoffs always carry mcpTool or the rerunWebhookUrl key set by handleRerunCoworkerPrep.
+    const isOutboundRerunHandoff =
+      Boolean(String(payload.mcpTool || '').trim()) ||
+      Object.prototype.hasOwnProperty.call(payload, 'rerunWebhookUrl') ||
+      Boolean(String(payload.webhookUrl || '').trim());
+    if (currentJob.job_type === 'rerun_coworker' && !isOutboundRerunHandoff) {
+      const parsedEmail = parseRerunEmailDraft(currentJob);
+      if (parsedEmail.isEmail) {
+        if (is843fcColdEmailBlocked(currentJob, venture, project)) {
+          await markJobSkippedByPolicy(currentJob, { to: parsedEmail.to });
+          return;
+        }
+        console.log(`[Agent Worker] Sending approved Rerun email draft to ${parsedEmail.to}...`);
+        const sendRes = await sendGmailEmail({ to: parsedEmail.to, subject: parsedEmail.subject, body: parsedEmail.body });
+        if (!sendRes.ok) {
+          const friendlyErr = sendRes.needsReauth
+            ? 'Gmail auto-send requires one-time OAuth permission. Run: node "/Users/justinevans/Desktop/ToDo App/mac-daemon/auth-gmail-send.js"'
+            : sendRes.error || 'Failed to send email via Gmail.';
+          await markJobFailed(currentJob.id, friendlyErr);
+          return;
+        }
+        await markJobExecuted(currentJob.id, {
+          action: 'gmail_sent',
+          source: 'rerun_coworker',
+          messageId: sendRes.messageId,
+          threadId: sendRes.threadId,
+          tokenFile: sendRes.tokenFile,
+          to: parsedEmail.to,
+          subject: parsedEmail.subject,
+        });
+        console.log(`[Agent Worker] Sent Rerun email draft (${sendRes.messageId}) to ${parsedEmail.to}.`);
+        return;
+      }
+
+      const savedNote = await saveDeliverableNote({
+        title: currentJob.title,
+        content: currentJob.output_markdown,
+        folder: /\b(synapse|book|chapter)\b/i.test(currentJob.title || '') ? 'SYNAPSE Book' : 'AI CEO / Rerun',
+        source: 'rerun',
+      });
+      await markJobExecuted(currentJob.id, {
+        action: 'saved_to_notes',
+        source: 'rerun_coworker',
+        noteId: savedNote?.id || null,
+      });
+      return;
+    }
+
+    // 4b. Rerun Coworker outbound handoff (MCP tool / webhook) — unchanged.
     if (currentJob.job_type === 'rerun_coworker') {
       const mcpTool = String(payload.mcpTool || '').trim();
       const webhookUrl = String(

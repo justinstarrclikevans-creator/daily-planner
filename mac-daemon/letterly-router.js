@@ -14,6 +14,7 @@ const { triageLetterlyNote } = require('./ai');
 const { resolveSlackRecipient } = require('./slack');
 const { getIncompleteReminders, getRecentCompletedReminders } = require('./reminders');
 const { supabase } = require('./supabase');
+const { parseRerunEmailDraft, maybeMirrorSynapseSprintToRerun } = require('./rerun');
 const {
     insertNote,
     appendToL10Agenda,
@@ -211,6 +212,13 @@ async function routeVaultNote(item, note) {
             source: 'letterly',
         });
         result.noteId = saved?.id || null;
+        maybeMirrorSynapseSprintToRerun({
+            noteId: note.id,
+            title: item.title,
+            verbatimText: item.verbatimTranscript,
+            folder: item.folder,
+            dateStr,
+        }).catch(() => null);
     }
 
     if (item.folder === 'Training (Turn90 & SYNAPSE)' || item.isTrainingCorpus) {
