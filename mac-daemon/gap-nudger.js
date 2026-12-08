@@ -15,6 +15,10 @@
  *   - min 2.5 hours between nudges
  *   - tasks snoozed from the card (slack-hq.js → hq_snooze_nudge) are skipped until snoozedUntil
  * dryRun skips the window + rate-limit checks and never posts or writes state.
+ *
+ * Personal approvals never generate their own #justin-hq alert: tasks that are really approval items
+ * (carry a "jobId:" marker or read like "Approve …") are skipped, and pending needs_approval jobs are only
+ * mentioned as one context line pointing at Trello "Needs Approval (1-Tap)".
  */
 
 const fs = require('fs');
@@ -184,6 +188,30 @@ async function fetchTodaysBusyCandidates(nowMs, workdayEndMs) {
 // ---------------------------------------------------------------------------
 // Tasks
 // ---------------------------------------------------------------------------
+const APPROVAL_TASK_RE = /^\s*(?:approve|needs?\s+approval|review\s+(?:and|&)\s+approve)\b/i;
+const JOB_ID_MARKER_RE = /jobId:\s*[0-9a-f-]{36}/i;
+// Same set trello-sync.js keeps out of Trello (briefs stay in #justin-hq).
+const BRIEF_JOB_TYPES = ['training_brief', 'l10_brief', 'friday_admin_brief', 'liturgy_brief'];
+
+/** Approval items belong on Trello "Needs Approval (1-Tap)", never in a gap nudge. */
+function isApprovalTask(row) {
+    return APPROVAL_TASK_RE.test(String(row?.title || '')) || JOB_ID_MARKER_RE.test(String(row?.description || ''));
+}
+
+/** Count of personal approvals waiting on Trello (0 on any error — this is a hint line only). */
+async function countPendingPersonalApprovals() {
+    try {
+        const { count, error } = await supabase
+            .from('agent_jobs')
+            .select('id', { count: 'exact', head: true })
+            .eq('status', 'needs_approval')
+            .not('job_type', 'in', `(${BRIEF_JOB_TYPES.join(',')})`);
+        return error ? 0 : Number(count || 0);
+    } catch {
+        return 0;
+    }
+}
+
 async function fetchPendingTasks() {
     const { data, error } = await supabase
         .from('tasks')
@@ -206,6 +234,7 @@ function pickNudgeTask(rows, { nowMs, snoozedUntil = {}, avoidTaskId = null }) {
     const eligible = rows.filter((row) => {
         if (!row || !row.id || !String(row.title || '').trim()) return false;
         if (String(row.description || '').includes('[Calendar Event]')) return false;
+        if (isApprovalTask(row)) return false;
         if (Number(snoozedUntil[row.id]) > nowMs) return false;
         return true;
     });
@@ -287,6 +316,7 @@ async function runCalendarGapNudge({ dryRun = false } = {}) {
             nextEventStartIso: gap.nextEvent ? gap.nextEvent.start.dateTime : null,
             ageDays,
             trelloBoardUrl: readTrelloBoardUrl(),
+            pendingApprovals: await countPendingPersonalApprovals(),
         };
 
         if (dryRun) {
@@ -301,6 +331,7 @@ async function runCalendarGapNudge({ dryRun = false } = {}) {
                 nextEventStartIso: payload.nextEventStartIso,
                 ageDays,
                 trelloBoardUrl: payload.trelloBoardUrl,
+                pendingApprovals: payload.pendingApprovals,
             };
         }
 
@@ -325,4 +356,5 @@ module.exports = {
     isBusyEvent,
     isWithinGapWindow,
     pickNudgeTask,
+    isApprovalTask,
 };

@@ -4,14 +4,21 @@
  * Justin HQ — Slack Command Center (Socket Mode).
  *
  *  A. App Home tab: open tasks grouped by Work Area with 1-tap ✓ Done, ➕ Add Task modal, 🔄 Refresh.
- *  B. Needs You → HQ channel: needs_approval agent_jobs (Slack/email drafts, training & L10 briefs) posted as
- *     Block Kit cards with Approve / Edit / Skip (drafts) or Mark Reviewed / Stage Slack (briefs).
+ *  B. Needs You → HQ channel: ONLY Morning Liturgy + Classroom/Program Evals (brief job types) and the Turn90
+ *     Combined Issues Roll-Up. Personal needs_approval drafts (Gmail/Slack/blog/…) go to Trello
+ *     "Needs Approval (1-Tap)" (trello-sync.js) — posted here only as a fallback when Trello isn't configured.
  *  C. Thread replies on a training brief → full-transcript Q&A (verbatim [MM:SS] quotes, ZERO numeric scores).
  *  D. Top-level chat commands in HQ channel / bot DM: "todos", or natural language → one Gemini JSON intent call
  *     (complete_task | add_task | schedule_solo | schedule_meeting). Meeting invites NEVER go out without a 1-tap
  *     confirmation button.
  *
- * Every event / action / view is hard-gated to Justin (JUSTIN_USER_ID). Bot messages are ignored.
+ *  E. Turn90 Center Ops (#t90-*-ops, see center-ops.js): Justin's 🚀 Dispatch button posts per-center flag cards;
+ *     Directors tap ✓ Handled / ✏️ Correct Report and reply in threads (Q&A, resolve, Tier 1 correction applied
+ *     immediately, Tier 2 rule proposal → Justin's Trello 1-tap approval). The Roll-Up updates in place.
+ *
+ * Everything in #justin-hq / DMs is hard-gated to Justin (JUSTIN_USER_ID). In #t90-*-ops only that center's configured
+ * members (and Justin) are served, and only for flag buttons + thread replies. U02AGAUDSFL is ignored everywhere.
+ * Bot messages are ignored.
  */
 
 const path = require('path');
@@ -89,6 +96,7 @@ const lazy = {
     agentWorker: () => require('./agent-worker'),
     trelloSync: () => require('./trello-sync'),
     rerun: () => require('./rerun'),
+    centerOps: () => require('./center-ops'),
 };
 
 // ---------------------------------------------------------------------------
@@ -686,7 +694,7 @@ function cleanNudgeTitle(title) {
 }
 
 /** Post ONE calm Block Kit card to #justin-hq suggesting a single task for the current free window. */
-async function postGapNudgeCard({ task, freeMinutes, nextEventTitle, nextEventStartIso, ageDays, trelloBoardUrl } = {}) {
+async function postGapNudgeCard({ task, freeMinutes, nextEventTitle, nextEventStartIso, ageDays, trelloBoardUrl, pendingApprovals = 0 } = {}) {
     if (!web) throw new Error('Slack HQ not started');
     if (!task || !task.id) throw new Error('postGapNudgeCard requires a task with an id');
 
@@ -704,6 +712,10 @@ async function postGapNudgeCard({ task, freeMinutes, nextEventTitle, nextEventSt
         contextParts.push(`Next: ${escapeMrkdwn(clip(nextEventTitle, 120))}${at ? ` at ${at} ET` : ''}`);
     } else {
         contextParts.push('Clear until 5:30 PM ET');
+    }
+    if (Number(pendingApprovals) > 0) {
+        // Personal approvals live on Trello — mention them once here instead of posting separate HQ cards.
+        contextParts.push(`📥 ${Number(pendingApprovals)} waiting in Trello → Needs Approval (1-Tap)`);
     }
 
     const blocks = [
@@ -1106,6 +1118,29 @@ async function postJobCard(job, channel) {
     return postRes.ts;
 }
 
+function personalApprovalsOnTrello() {
+    try {
+        return lazy.trelloSync().isTrelloApprovalSyncConfigured();
+    } catch {
+        return false;
+    }
+}
+
+let trelloApprovalTimer = null;
+/** Debounced push of new personal approvals to Trello (the 1-minute fast sync is the safety net). */
+function scheduleTrelloApprovalSync(delayMs = 2000) {
+    if (!personalApprovalsOnTrello()) return;
+    if (trelloApprovalTimer) clearTimeout(trelloApprovalTimer);
+    trelloApprovalTimer = setTimeout(() => {
+        trelloApprovalTimer = null;
+        lazy
+            .trelloSync()
+            .syncNeedsApprovalToTrello()
+            .catch((e) => console.warn('[Slack HQ] Trello approval sync failed:', e.message || e));
+    }, delayMs);
+    if (trelloApprovalTimer.unref) trelloApprovalTimer.unref();
+}
+
 async function syncNeedsYouToSlackHq() {
     if (!web || !supabase) return 0;
     if (sweepRunning) {
@@ -1118,11 +1153,17 @@ async function syncNeedsYouToSlackHq() {
         const channel = await getHqChannelId();
         if (!channel) return 0;
         const sinceIso = new Date(Date.now() - NEEDS_YOU_LOOKBACK_MS).toISOString();
+        // #justin-hq is scoped to Morning Liturgy + Classroom/Program Evals (+ the Center Ops Roll-Up). Personal
+        // approvals (Gmail/Slack/blog/Letterly/Rerun/…) live on Trello "Needs Approval (1-Tap)" instead. Only if
+        // Trello isn't configured do we fall back to posting them here, so nothing is ever silently dropped.
+        const hqJobTypes = personalApprovalsOnTrello()
+            ? [...BRIEF_JOB_TYPES]
+            : [...DRAFT_JOB_TYPES, ...BRIEF_JOB_TYPES, LETTERLY_PROPOSALS_JOB_TYPE, 'rerun_coworker', 'blog_post', 'social_schedule'];
         const { data, error } = await supabase
             .from('agent_jobs')
             .select('id, job_type, title, prompt, status, output_markdown, output_payload, created_at')
             .eq('status', 'needs_approval')
-            .in('job_type', [...DRAFT_JOB_TYPES, ...BRIEF_JOB_TYPES, LETTERLY_PROPOSALS_JOB_TYPE, 'rerun_coworker', 'blog_post', 'social_schedule'])
+            .in('job_type', hqJobTypes)
             .gte('created_at', sinceIso)
             .is('output_payload->>slackHqMessageTs', null)
             .order('created_at', { ascending: true })
@@ -1593,6 +1634,7 @@ const QA_COLUMNS = {
     cmHitlItems: {
         table: 'case_management_evaluations',
         kind: 'Case management',
+        // Deliberately excludes every numeric score column (total_score, rubric columns, scores_json).
         columns: ['id', 'location', 'session_title', 'cm_name', 'session_type', 'created_at', 'summary_markdown', 'feedback', 'next_session_recommendations', 'transcript_text', 'program'],
         person: (r) => r.cm_name,
         feedback: (r) => r.feedback,
@@ -1617,9 +1659,107 @@ function pickRelevantItems(items, question) {
     return (matches.length ? matches : items).slice(0, MAX_QA_ROWS);
 }
 
+const TURN90_SQLITE_DB_PATH = '/Users/justinevans/Desktop/Turn90/docs/lscmi/audio-interview-app/data/app_database.sqlite';
+
+// Read-only, WAL-safe SQLite query (sqlite3 timeout=5.0). Table/column names are validated in JS before use;
+// every value is a bound parameter.
+const SQLITE_EVAL_QUERY_PY = `
+import sys, json, sqlite3
+a = json.loads(sys.argv[2])
+con = sqlite3.connect('file:' + sys.argv[1] + '?mode=ro', uri=True, timeout=5.0)
+con.row_factory = sqlite3.Row
+where, params = [], []
+if a.get('ids'):
+    where.append('id IN (%s)' % ','.join('?' * len(a['ids']))); params += a['ids']
+if a.get('location'):
+    where.append('lower(location) = lower(?)'); params.append(a['location'])
+if a.get('program'):
+    where.append("lower(coalesce(program, '')) LIKE lower(?)"); params.append('%' + a['program'] + '%')
+if a.get('since'):
+    where.append('created_at >= ?'); params.append(a['since'])
+sql = 'SELECT ' + ', '.join(a['columns']) + ' FROM ' + a['table']
+if where:
+    sql += ' WHERE ' + ' AND '.join(where)
+sql += ' ORDER BY ' + a['order'] + ' LIMIT ?'
+params.append(int(a['limit']))
+rows = [dict(r) for r in con.execute(sql, params)]
+con.close()
+sys.stdout.write(json.dumps(rows, default=str))
+`;
+
+function assertSafeEvalSpec(spec) {
+    if (!['class_facilitation_evaluations', 'case_management_evaluations'].includes(spec.table)) throw new Error('bad eval table');
+    for (const c of spec.columns) {
+        // Zero numeric scores: never select a score column, even by accident.
+        if (!/^[a-z_]+$/.test(c) || /score|rating/i.test(c)) throw new Error(`refusing to select column ${c}`);
+    }
+}
+
+async function queryEvalRowsSqlite(spec, { ids = null, location = null, program = null, since = null, limit = MAX_QA_ROWS } = {}) {
+    assertSafeEvalSpec(spec);
+    if (!fs.existsSync(TURN90_SQLITE_DB_PATH)) throw new Error('Turn90 SQLite DB not found — transcripts are unavailable.');
+    const { execFile } = require('child_process');
+    const args = JSON.stringify({
+        table: spec.table,
+        columns: spec.columns,
+        ids: ids && ids.length ? ids : null,
+        location,
+        program: program && spec.columns.includes('program') ? program : null,
+        since,
+        order: ids && ids.length ? 'id' : 'created_at DESC',
+        limit,
+    });
+    const out = await new Promise((resolve, reject) => {
+        execFile('python3', ['-I', '-c', SQLITE_EVAL_QUERY_PY, TURN90_SQLITE_DB_PATH, args], { timeout: 20000, maxBuffer: 64 * 1024 * 1024 }, (err, stdout, stderr) =>
+            err ? reject(new Error(`SQLite read failed: ${String(stderr || err.message).split('\n').filter(Boolean).pop()}`)) : resolve(stdout)
+        );
+    });
+    return JSON.parse(out || '[]');
+}
+
+async function queryEvalRowsPostgres(spec, { ids = null, location = null, program = null, since = null, limit = MAX_QA_ROWS } = {}) {
+    assertSafeEvalSpec(spec);
+    const { queryTurn90 } = lazy.turn90();
+    const where = [];
+    const params = [];
+    if (ids && ids.length) {
+        params.push(ids);
+        where.push(`id = ANY($${params.length}::bigint[])`);
+    }
+    if (location) {
+        params.push(location);
+        where.push(`lower(location) = lower($${params.length})`);
+    }
+    if (program && spec.columns.includes('program')) {
+        params.push(`%${program}%`);
+        where.push(`coalesce(program, '') ILIKE $${params.length}`);
+    }
+    if (since) {
+        params.push(since);
+        where.push(`created_at >= $${params.length}`);
+    }
+    params.push(limit);
+    return queryTurn90(
+        `SELECT ${spec.columns.join(', ')} FROM first_shift.${spec.table}${where.length ? ` WHERE ${where.join(' AND ')}` : ''} ` +
+            `ORDER BY ${ids && ids.length ? 'id' : 'created_at DESC'} LIMIT $${params.length}`,
+        params
+    );
+}
+
+/** Postgres (TURN90_DATABASE_URL) first; on missing config or error, fall back to the local SQLite DB. */
+async function queryEvalRows(spec, opts) {
+    const { isPostgresEnabled } = lazy.turn90();
+    if (isPostgresEnabled()) {
+        try {
+            return await queryEvalRowsPostgres(spec, opts);
+        } catch (e) {
+            console.warn('[Slack HQ] Turn90 Postgres read failed; falling back to SQLite:', String(e.message || e).split('\n')[0]);
+        }
+    }
+    return queryEvalRowsSqlite(spec, opts);
+}
+
 async function loadEvaluationRows(selected) {
-    const { queryTurn90, isPostgresEnabled } = lazy.turn90();
-    if (!isPostgresEnabled()) throw new Error('TURN90_DATABASE_URL is not set — transcripts are unavailable.');
     const idsByList = { classroomHitlItems: new Set(), cmHitlItems: new Set() };
     for (const { listKey, item } of selected) for (const id of evalIdsFor(item)) idsByList[listKey].add(id);
 
@@ -1628,11 +1768,27 @@ async function loadEvaluationRows(selected) {
         if (idSet.size === 0) continue;
         const spec = QA_COLUMNS[listKey];
         const ids = [...idSet].slice(0, MAX_QA_ROWS);
-        const result = await queryTurn90(
-            `SELECT ${spec.columns.join(', ')} FROM first_shift.${spec.table} WHERE id = ANY($1::bigint[]) ORDER BY id`,
-            [ids]
-        );
+        const result = await queryEvalRows(spec, { ids, limit: ids.length });
         for (const r of result) rows.push({ listKey, row: r });
+    }
+    return rows.slice(0, MAX_QA_ROWS);
+}
+
+/** Recent eval rows scoped to one center (location for classroom centers, program for RN / Prison). */
+async function loadRecentCenterEvaluationRows(center, { days = 14, limit = 4 } = {}) {
+    const since = new Date(Date.now() - days * 86400000).toISOString().slice(0, 10);
+    const rows = [];
+    if (center.evalLocation) {
+        for (const r of await queryEvalRows(QA_COLUMNS.classroomHitlItems, { location: center.evalLocation, since, limit })) {
+            rows.push({ listKey: 'classroomHitlItems', row: r });
+        }
+        for (const r of await queryEvalRows(QA_COLUMNS.cmHitlItems, { location: center.evalLocation, since, limit: 2 })) {
+            rows.push({ listKey: 'cmHitlItems', row: r });
+        }
+    } else if (center.evalProgram) {
+        for (const r of await queryEvalRows(QA_COLUMNS.cmHitlItems, { program: center.evalProgram, since, limit })) {
+            rows.push({ listKey: 'cmHitlItems', row: r });
+        }
     }
     return rows.slice(0, MAX_QA_ROWS);
 }
@@ -1855,6 +2011,321 @@ async function handleThreadReply(event, text) {
             .catch(() => {});
     }
     return true;
+}
+
+// ---------------------------------------------------------------------------
+// C2. Turn90 Center Ops — #t90-*-ops channels, flag buttons, Director Q&A + 2-tier AI training
+// ---------------------------------------------------------------------------
+let centerChannelCache = { at: 0, index: new Map() };
+
+/** channelId → center config for the 5 provisioned #t90-*-ops channels (cached 60s). */
+function getCenterForChannel(channelId) {
+    if (!channelId) return null;
+    if (Date.now() - centerChannelCache.at > 60_000) {
+        try {
+            centerChannelCache = { at: Date.now(), index: lazy.centerOps().getCenterChannelIndex() };
+        } catch (e) {
+            console.warn('[Slack HQ] Could not read center-ops-channels.json:', e.message || e);
+            centerChannelCache = { at: Date.now(), index: new Map() };
+        }
+    }
+    return centerChannelCache.index.get(channelId) || null;
+}
+
+function isExcludedUser(userId) {
+    try {
+        return lazy.centerOps().isExcludedUser(userId);
+    } catch {
+        return userId === 'U02AGAUDSFL';
+    }
+}
+
+function canActInCenter(center, userId) {
+    return Boolean(center) && !isExcludedUser(userId) && (isJustin(userId) || center.members.includes(userId));
+}
+
+async function fetchThreadContextNamed(channel, threadTs, currentTs) {
+    try {
+        const res = await web.conversations.replies({ channel, ts: threadTs, limit: 30 });
+        return (res.messages || [])
+            .filter((m) => m.ts !== threadTs && m.ts !== currentTs && m.text && !isExcludedUser(m.user))
+            .slice(-6)
+            .map((m) => `${m.bot_id ? 'Assistant' : m.user === JUSTIN_USER_ID ? 'Justin' : `Director <@${m.user}>`}: ${clip(m.text, 1500)}`)
+            .join('\n\n');
+    } catch {
+        return '';
+    }
+}
+
+/**
+ * Answer a question scoped to one center (or all centers from the #justin-hq Roll-Up): supervision report data +
+ * center-scoped Classroom/CM evaluation transcripts. Zero numeric scores; [MM:SS] verbatim quotes only.
+ */
+async function answerCenterQuestion({ center, reportDate, question, threadContext, evalJob = null, askerLabel = 'a Center Director' }) {
+    const co = lazy.centerOps();
+    const { stripScores } = lazy.trainingBrief();
+    const centers = center ? [center] : co.CENTERS;
+
+    const reportBlocks = centers.map((c) => {
+        const data = co.loadCenterFlags(c.key, reportDate);
+        const flags = data.open.map((f) => `- ${f.title}: ${f.people.map((p) => p.name).join(', ')}`).join('\n') || '- (no open flags)';
+        const report = co.getCenterReportContext(c.key, reportDate, center ? 30000 : 9000);
+        return `### ${c.label} — open flags (${reportDate})\n${flags}\n\n#### ${c.label} supervision report (PII removed)\n${report || '(report not found)'}`;
+    });
+
+    let rows = [];
+    let loadError = '';
+    try {
+        if (evalJob) {
+            const payload = evalJob.output_payload || {};
+            const items = [
+                ...(Array.isArray(payload.classroomHitlItems) ? payload.classroomHitlItems : []).map((item) => ({ listKey: 'classroomHitlItems', item })),
+                ...(Array.isArray(payload.cmHitlItems) ? payload.cmHitlItems : []).map((item) => ({ listKey: 'cmHitlItems', item })),
+            ].filter(({ item }) => evalIdsFor(item).length > 0);
+            if (items.length) rows = await loadEvaluationRows(pickRelevantItems(items, question));
+        } else if (center) {
+            rows = await loadRecentCenterEvaluationRows(center);
+        }
+    } catch (e) {
+        loadError = String(e.message || e).split('\n')[0];
+        console.error('[Slack HQ] Center eval read failed:', loadError);
+    }
+
+    const budget = rows.length ? Math.floor(MAX_QA_TRANSCRIPT_CHARS / 2 / rows.length) : 0;
+    const sessionBlocks = rows.map(({ listKey, row }) => {
+        const spec = QA_COLUMNS[listKey];
+        const { text: transcript, truncated } = clipTranscriptAtLine(row.transcript_text, budget);
+        return [
+            `=== ${spec.kind} — ${row.session_title || 'Untitled session'} (eval #${row.id}) ===`,
+            `${listKey === 'classroomHitlItems' ? 'Facilitator' : 'Case manager'}: ${spec.person(row) || 'Unknown'} · Location: ${row.location || 'Unknown'} · Date: ${spec.date(row) || 'Unknown'}`,
+            `Stored feedback:\n${clip(co.scrubClassroomScores(stripScores(spec.feedback(row))), 3000) || '(none)'}`,
+            `Transcript${truncated ? ' (clipped)' : ''}:\n${transcript || '(transcript unavailable)'}`,
+        ].join('\n');
+    });
+
+    let coachingBlock = '';
+    try {
+        coachingBlock = lazy.coachingRules().coachingRulesPromptBlock() || '';
+    } catch {
+        /* optional */
+    }
+
+    const prompt = `You are the Turn90 Center Ops assistant answering ${askerLabel}'s question in the ${center ? `${center.label} ops channel` : 'combined all-centers roll-up'}.
+
+RULES:
+1. Answer ONLY from the supervision report data and session transcripts/feedback below${center ? ` — and ONLY about ${center.label}. Never discuss other centers' participants or staff` : ''}. No outside knowledge.
+2. ZERO numeric scores for classes or case management: never mention scores, ratings, "/5", "/10", "/100", or rubric numbers. Describe performance qualitatively.
+3. When discussing a class or session, use exactly two headings: *What Went Well* and *How to Improve (Do's & Don'ts)*, and support points with verbatim transcript quotes of 6–35 words copied character-for-character, prefixed with the [MM:SS] timestamp, e.g. [12:04] (Matt): "…". Never paraphrase inside quotes and never invent timestamps.
+4. ${co.MODULE_RULE_TEXT}
+5. Never output SSNs, dates of birth, or home addresses.
+6. If the data doesn't contain the answer, say so plainly.${rows.length === 0 ? ' No transcripts were loaded — do not fabricate quotes or timestamps.' : ''}
+7. Slack format: concise, "• " bullets, *single asterisks* for bold, no preamble.
+${coachingBlock}
+
+## Supervision report data
+${reportBlocks.join('\n\n')}
+
+${evalJob ? `## Classroom feedback card\n${clip(co.scrubClassroomScores(stripScores(evalJob.output_markdown || '')), 6000)}\n` : ''}
+## Sessions
+${sessionBlocks.join('\n\n') || '(no session data available)'}
+
+${threadContext ? `## Earlier in this thread\n${threadContext}\n` : ''}
+## Question
+${question}
+
+Answer:`;
+    const { callGeminiWithRetry } = lazy.gemini();
+    const res = await callGeminiWithRetry({ model: GEMINI_MODEL, contents: prompt, config: { temperature: 0.2 } }, 2);
+    let answer = co.scrubClassroomScores(stripScores(String(res?.text || '').trim()));
+    if (!answer) throw new Error('Gemini returned an empty answer.');
+    if (loadError) answer = `_⚠️ Transcripts unavailable (${loadError}); answering from the supervision report only._\n\n${answer}`;
+    return answer;
+}
+
+async function refreshCenterViews(reportDate, centerKey) {
+    const co = lazy.centerOps();
+    if (centerKey) await co.refreshCenterFlagCard({ slackClient: web, reportDate, centerKey }).catch(() => {});
+    await co.updateCombinedRollupInJustinHq({ slackClient: web, reportDate }).catch(() => {});
+}
+
+/**
+ * Thread reply on a center flag card / center eval card / the #justin-hq Roll-Up. Classifies the reply
+ * (qa / resolve / tier1_override / tier2_rule_proposal) and acts. Returns true if handled.
+ */
+async function handleCenterThreadReply(event, text, channelCenter, thread = null) {
+    const co = lazy.centerOps();
+    const ct = thread || co.findCenterThread(event.channel, event.thread_ts);
+    const botMentioned = String(event.text || '').includes(`<@${co.BOT_USER_ID}>`);
+    if (!ct && !botMentioned) return false; // staff side-conversations stay untouched
+    const center = ct?.centerKey ? co.getCenter(ct.centerKey) : channelCenter || null;
+    const reportDate = ct?.reportDate || co.findLatestReportDate();
+    if (!reportDate) {
+        await reply(event.channel, event.thread_ts, 'ℹ️ No supervision report found yet.');
+        return true;
+    }
+    const askerLabel = isJustin(event.user) ? 'Justin (supervisor)' : 'a Center Director';
+
+    const flags = center ? co.loadCenterFlags(center.key, reportDate).flags : [];
+    const intent =
+        center && ct?.type !== 'rollup'
+            ? await co.classifyDirectorReply({ text, center, flags, threadType: ct?.type || 'flags' })
+            : { intent: 'qa' };
+
+    if (intent.intent === 'resolve' && ct?.type === 'flags') {
+        const open = flags.filter((f) => !f.resolved);
+        const flag = flags.find((f) => f.id === intent.flagId) || (open.length === 1 ? open[0] : null);
+        if (!flag) {
+            await reply(event.channel, event.thread_ts, 'Which flag is handled? Tap *✓ Handled* on it, or name it in your reply.');
+            return true;
+        }
+        co.resolveFlag({ reportDate, flagId: flag.id, centerKey: center.key, userId: event.user, note: text, via: 'thread' });
+        await reply(event.channel, event.thread_ts, `✅ *${escapeMrkdwn(flag.title)}* marked handled by <@${event.user}>.`);
+        await refreshCenterViews(reportDate, center.key);
+        return true;
+    }
+
+    if (intent.intent === 'tier1_override') {
+        const flag = flags.find((f) => f.id === intent.flagId) || null;
+        const res = co.applyTier1Override({
+            centerKey: center.key,
+            participantName: intent.participantName,
+            categories: intent.categories && intent.categories.length ? intent.categories : flag ? [flag.category] : ['*'],
+            scope: intent.scope,
+            reportDate,
+            note: text,
+            userId: event.user,
+        });
+        if (!intent.participantName && flag) {
+            co.resolveFlag({ reportDate, flagId: flag.id, centerKey: center.key, userId: event.user, note: text, via: 'tier1_override' });
+        }
+        co.appendCenterHitlLog({
+            centerLabel: center.label,
+            kind: 'Tier 1 Correction (applied)',
+            text,
+            userId: event.user,
+            reportDate,
+            flagTitle: flag?.title,
+        });
+        const what =
+            res.kind === 'participant_override'
+                ? `*${escapeMrkdwn(res.entry.participantName)}* — ${res.entry.categories.includes('*') ? 'removed from all flags' : `cleared from: ${res.entry.categories.map((c) => co.FLAG_CATEGORY_LABELS[c] || c).join(', ')}`}${res.entry.scope === 'permanent' ? ' (permanent)' : ` (report ${reportDate})`}`
+                : `roster note saved${flag ? ` and *${escapeMrkdwn(flag.title)}* marked handled` : ''}`;
+        await reply(event.channel, event.thread_ts, `📝 Correction applied by <@${event.user}>: ${what}. Logged to the HITL feedback log.`);
+        await refreshCenterViews(reportDate, center.key);
+        return true;
+    }
+
+    if (intent.intent === 'tier2_rule_proposal') {
+        try {
+            await co.createDirectorRuleProposal({
+                center,
+                ruleText: intent.ruleText || text,
+                originalText: text,
+                ruleScope: intent.ruleScope,
+                suppressCategories: intent.suppressCategories || [],
+                userId: event.user,
+                channel: event.channel,
+                threadTs: event.thread_ts,
+                messageTs: event.ts,
+                reportDate,
+                flagId: intent.flagId || null,
+            });
+            scheduleTrelloApprovalSync(500);
+            await reply(
+                event.channel,
+                event.thread_ts,
+                `📨 That's a rule/standard change, so it was sent to Justin for 1-tap approval. Nothing changes until he approves — I'll confirm here when he does.`
+            );
+        } catch (e) {
+            console.error('[Slack HQ] Tier 2 proposal insert failed:', e.message || e);
+            await reply(event.channel, event.thread_ts, `⚠️ Couldn't send that proposal to Justin: ${clip(e.message || String(e), 300)}`);
+        }
+        return true;
+    }
+
+    // qa (default)
+    const placeholder = await reply(event.channel, event.thread_ts, '🔎 Checking the report and transcripts…');
+    try {
+        let evalJob = null;
+        if (ct?.type === 'eval' && ct.jobId) {
+            const { data } = await supabase
+                .from('agent_jobs')
+                .select('id, job_type, title, output_markdown, output_payload')
+                .eq('id', ct.jobId)
+                .maybeSingle();
+            evalJob = data || null;
+        }
+        const threadContext = await fetchThreadContextNamed(event.channel, event.thread_ts, event.ts);
+        const answer = await answerCenterQuestion({ center, reportDate, question: text, threadContext, evalJob, askerLabel });
+        await web.chat.update({ channel: event.channel, ts: placeholder.ts, text: clip(markdownToMrkdwn(answer), 12000) });
+    } catch (e) {
+        console.error('[Slack HQ] Center Q&A failed:', e.message || e);
+        await web.chat
+            .update({ channel: event.channel, ts: placeholder.ts, text: `⚠️ Couldn't answer that: ${clip(e.message || String(e), 300)}` })
+            .catch(() => {});
+    }
+    return true;
+}
+
+async function handleDispatchCenterFlags(body, action) {
+    if (!isJustin(body.user?.id)) return;
+    const co = lazy.centerOps();
+    const reportDate = action.value || co.findLatestReportDate();
+    if (!reportDate) return;
+    const res = await co.dispatchCenterFlags({
+        slackClient: web,
+        reportDate,
+        userId: body.user.id,
+        stripScoresFn: lazy.trainingBrief().stripScores,
+    });
+    const channel = body.channel?.id || body.container?.channel_id;
+    const ts = body.message?.ts || body.container?.message_ts;
+    const lines = [
+        res.posted.length ? `📨 Dispatched to: ${res.posted.join(', ')}` : '',
+        res.skipped.length ? `↩️ Already dispatched: ${res.skipped.join(', ')}` : '',
+        res.errors.length ? `⚠️ ${res.errors.map(escapeMrkdwn).join(' · ')}` : '',
+    ].filter(Boolean);
+    if (channel && ts) await reply(channel, ts, lines.join('\n') || 'Nothing to dispatch.');
+}
+
+async function handleCenterFlagAction(body, action) {
+    const co = lazy.centerOps();
+    const channel = body.channel?.id || body.container?.channel_id;
+    const messageTs = body.message?.ts || body.container?.message_ts;
+    const center = getCenterForChannel(channel);
+    const userId = body.user?.id;
+    if (!center || !canActInCenter(center, userId)) return;
+    const parsed = co.parseFlagActionValue(action.value);
+    if (!parsed) return;
+    const flag = co.loadCenterFlags(center.key, parsed.reportDate).flags.find((f) => f.id === parsed.flagId);
+    const title = flag ? flag.title : parsed.flagId;
+
+    if (action.action_id === 'center_flag_correct') {
+        await reply(
+            channel,
+            messageTs,
+            `<@${userId}> What needs correcting on *${escapeMrkdwn(title)}*? Reply in this thread.\n` +
+                '• *Factual fix* (e.g. "John Doe was discharged", "Points were entered under X", "We held CM on Tuesday") → applied right away.\n' +
+                '• *Rule/standard change* (e.g. "Stop flagging Y for this center") → sent to Justin for 1-tap approval.'
+        );
+        return;
+    }
+
+    co.resolveFlag({ reportDate: parsed.reportDate, flagId: parsed.flagId, centerKey: center.key, userId, via: 'button' });
+    await reply(channel, messageTs, `✅ *${escapeMrkdwn(title)}* marked handled by <@${userId}>.`);
+    await refreshCenterViews(parsed.reportDate, center.key);
+}
+
+/** Exported for sync.js: post (or refresh) today's Combined Roll-Up in #justin-hq. */
+async function postCenterOpsRollup({ reportDate = null, onlyIfToday = true } = {}) {
+    if (!web) return { skipped: true, reason: 'slack_hq_not_started' };
+    const co = lazy.centerOps();
+    const date = reportDate || co.findLatestReportDate();
+    if (!date) return { skipped: true, reason: 'no_report' };
+    const today = new Intl.DateTimeFormat('en-CA', { timeZone: TZ, year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date());
+    if (onlyIfToday && date !== today) return { skipped: true, reason: 'no_report_today', latest: date };
+    if (co.getDayState(date).rollup?.ts) return { skipped: true, reason: 'already_posted', reportDate: date };
+    return co.postCombinedRollup({ slackClient: web, reportDate: date });
 }
 
 // ---------------------------------------------------------------------------
@@ -2178,6 +2649,19 @@ async function onMessage({ event, ack }) {
     try {
         if (!event || event.bot_id || event.subtype === 'bot_message') return;
         if (event.subtype && !['thread_broadcast', 'file_share'].includes(event.subtype)) return;
+        if (isExcludedUser(event.user)) return; // Amy is never served, anywhere
+        const isThreadReply = Boolean(event.thread_ts && event.thread_ts !== event.ts);
+
+        // #t90-*-ops: Directors' thread replies on flag / eval cards (Q&A + 2-tier corrections).
+        const center = getCenterForChannel(event.channel);
+        if (center) {
+            if (!isThreadReply || !canActInCenter(center, event.user)) return;
+            if (alreadySeen(`msg:${event.channel}:${event.ts}`)) return;
+            const text = String(event.text || '').replace(/<@[A-Z0-9]+>/g, '').trim();
+            if (text) await handleCenterThreadReply(event, text, center);
+            return;
+        }
+
         if (!isJustin(event.user)) return;
         if (alreadySeen(`msg:${event.channel}:${event.ts}`)) return;
 
@@ -2188,7 +2672,10 @@ async function onMessage({ event, ack }) {
         const text = String(event.text || '').replace(/<@[A-Z0-9]+>/g, '').trim();
         if (!text) return;
 
-        if (event.thread_ts && event.thread_ts !== event.ts) {
+        if (isThreadReply) {
+            // Combined Roll-Up thread → all-centers Q&A.
+            const ct = lazy.centerOps().findCenterThread(event.channel, event.thread_ts);
+            if (ct && (await handleCenterThreadReply(event, text, null, ct))) return;
             const handled = await handleThreadReply(event, text);
             if (handled) return;
         }
@@ -2205,8 +2692,27 @@ async function onAppHomeOpened({ event, ack }) {
 }
 
 async function onInteractive({ body, ack }) {
-    if (!body || !isJustin(body.user?.id)) {
+    if (!body || isExcludedUser(body.user?.id)) {
         await ack();
+        return;
+    }
+    if (!isJustin(body.user?.id)) {
+        // Center Directors may only use ✓ Handled / ✏️ Correct Report on flag cards in their own #t90-*-ops channel.
+        await ack();
+        if (body.type !== 'block_actions') return;
+        for (const action of body.actions || []) {
+            if (action.action_id !== 'center_flag_handled' && action.action_id !== 'center_flag_correct') continue;
+            const lockKey = `${action.action_id}:${action.value}:${body.message?.ts || ''}`;
+            if (inFlightActions.has(lockKey)) continue;
+            inFlightActions.add(lockKey);
+            try {
+                await handleCenterFlagAction(body, action);
+            } catch (e) {
+                console.error(`[Slack HQ] Action ${action.action_id} failed:`, e.data?.error || e.message || e);
+            } finally {
+                inFlightActions.delete(lockKey);
+            }
+        }
         return;
     }
 
@@ -2313,6 +2819,13 @@ async function onInteractive({ body, ack }) {
                 case 'hq_confirm_meeting_no_invite':
                     await handleMeetingConfirm(body, action, false);
                     break;
+                case 'dispatch_center_flags':
+                    await handleDispatchCenterFlags(body, action);
+                    break;
+                case 'center_flag_handled':
+                case 'center_flag_correct':
+                    await handleCenterFlagAction(body, action);
+                    break;
                 case 'hq_cancel_meeting':
                     await updateMessageStatus(body, { removeBlockIds: ['hq_meeting_actions'], statusText: '❌ Cancelled — nothing created.' });
                     break;
@@ -2333,7 +2846,10 @@ function startRealtimeListeners() {
         supabase
             .channel('slack-hq-agent-jobs')
             .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'agent_jobs' }, (payload) => {
-                if (payload?.new?.status === 'needs_approval') setTimeout(() => syncNeedsYouToSlackHq(), 500);
+                if (payload?.new?.status === 'needs_approval') {
+                    setTimeout(() => syncNeedsYouToSlackHq(), 500);
+                    if (!BRIEF_JOB_TYPES.includes(payload.new.job_type)) scheduleTrelloApprovalSync();
+                }
             })
             .on('postgres_changes', { event: 'UPDATE', schema: 'public', table: 'agent_jobs' }, (payload) => {
                 const row = payload?.new;
@@ -2395,4 +2911,13 @@ async function startSlackHq() {
     if (sweepTimer.unref) sweepTimer.unref();
 }
 
-module.exports = { startSlackHq, publishHomeTab, syncPinnedTodoBoard, syncNeedsYouToSlackHq, getHqChannelId, postGapNudgeCard };
+module.exports = {
+    startSlackHq,
+    publishHomeTab,
+    syncPinnedTodoBoard,
+    syncNeedsYouToSlackHq,
+    getHqChannelId,
+    postGapNudgeCard,
+    postCenterOpsRollup,
+    loadEvaluationRows,
+};

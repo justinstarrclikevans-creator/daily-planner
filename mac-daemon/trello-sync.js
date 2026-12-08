@@ -16,6 +16,13 @@
  *
  * trello-map.json ids may be Atlassian ARIs ("ari:cloud:trello::card/workspace/<ws>/<id>") or plain
  * Trello ids; the REST id is always the trailing segment.
+ *
+ * 1-Tap Approvals (syncNeedsApprovalToTrello):
+ *  - Every agent_jobs row in status 'needs_approval' (except the brief types that stay in #justin-hq) gets a card
+ *    in "Needs Approval (1-Tap)" with the full draft/preview and a "jobId: <uuid>" marker.
+ *  - Justin moves the card to "Approved / Send" (or Done) → job approved and executed.
+ *  - Justin archives the card while the job still needs approval → job rejected.
+ *  - Justin comments on the card → Gemini revises the draft (or records feedback) and the card is refreshed.
  */
 
 const fs = require('fs');
@@ -29,9 +36,22 @@ const TRELLO_MAP_PATH = path.join(__dirname, 'trello-map.json');
 const TRELLO_API = 'https://api.trello.com/1';
 const NEW_CARD_LIST_KEYS = ['inbox', 'calls', 'today'];
 const TASK_ID_RE = /taskId:\s*([0-9a-f-]{36})/i;
+const JOB_ID_RE = /jobId:\s*([0-9a-f-]{36})/i;
 const FETCH_TIMEOUT_MS = 20_000;
 
+// Briefs stay in #justin-hq (Morning Liturgy, Classroom/Program Evals, L10, Friday Admin) — never Trello cards.
+const BRIEF_JOB_TYPES = ['training_brief', 'l10_brief', 'friday_admin_brief', 'liturgy_brief'];
+const APPROVAL_LISTS = {
+    needsApproval: 'Needs Approval (1-Tap)',
+    approved: 'Approved / Send',
+};
+const APPROVAL_CARD_DESC_LIMIT = 12_000; // Trello hard limit is 16,384
+const BOT_COMMENT_PREFIX = '🤖';
+const GEMINI_MODEL = 'gemini-3.8-flash';
+const MAX_APPROVAL_JOBS = 100;
+
 let trelloSyncRunning = false;
+let approvalSyncRunning = false;
 
 function restId(idOrAri) {
     const s = String(idOrAri || '').trim();
@@ -54,6 +74,29 @@ function recordCardMappings(newEntries) {
     if (!newEntries || Object.keys(newEntries).length === 0) return;
     const onDisk = readTrelloMap() || {};
     onDisk.cardsByTaskId = { ...(onDisk.cardsByTaskId || {}), ...newEntries };
+    fs.writeFileSync(TRELLO_MAP_PATH, JSON.stringify(onDisk, null, 2) + '\n');
+}
+
+/** Re-read the file and shallow-merge a patch (lists/cardsByJobId/etc. merged one level deep). */
+function patchTrelloMap(patch) {
+    const onDisk = readTrelloMap() || {};
+    for (const [k, v] of Object.entries(patch || {})) {
+        if (v && typeof v === 'object' && !Array.isArray(v) && onDisk[k] && typeof onDisk[k] === 'object' && !Array.isArray(onDisk[k])) {
+            onDisk[k] = { ...onDisk[k], ...v };
+        } else {
+            onDisk[k] = v;
+        }
+    }
+    fs.writeFileSync(TRELLO_MAP_PATH, JSON.stringify(onDisk, null, 2) + '\n');
+    return onDisk;
+}
+
+function forgetJobCards(jobIds) {
+    if (!jobIds.length) return;
+    const onDisk = readTrelloMap() || {};
+    const next = { ...(onDisk.cardsByJobId || {}) };
+    for (const id of jobIds) delete next[id];
+    onDisk.cardsByJobId = next;
     fs.writeFileSync(TRELLO_MAP_PATH, JSON.stringify(onDisk, null, 2) + '\n');
 }
 
@@ -117,7 +160,7 @@ async function fetchTaskStatuses(taskIds) {
     return out;
 }
 
-async function syncTrelloBoard() {
+async function syncTrelloBoard({ includeApprovals = true } = {}) {
     const map = readTrelloMap();
     const creds = resolveCredentials(map);
     if (!map || !creds) return { skipped: true, reason: 'missing_trello_rest_credentials' };
@@ -199,6 +242,7 @@ async function syncTrelloBoard() {
             if (!listKey || card.closed) continue;
             if (taskIdByCardId.has(card.id)) continue;
             if (TASK_ID_RE.test(card.desc || '')) continue;
+            if (JOB_ID_RE.test(card.desc || '')) continue; // 1-tap approval card, never a task
             const title = String(card.name || '').trim();
             if (!title) continue;
 
@@ -289,6 +333,9 @@ async function syncTrelloBoard() {
             );
         }
         if (result.errors.length) console.warn('[Trello Sync] Errors:', result.errors.join(' | '));
+        if (includeApprovals) {
+            result.approvals = await syncNeedsApprovalToTrello({ creds }).catch((e) => ({ error: e.message || String(e) }));
+        }
         return result;
     } catch (e) {
         console.error('[Trello Sync] Error:', e.message || e);
@@ -298,4 +345,481 @@ async function syncTrelloBoard() {
     }
 }
 
-module.exports = { syncTrelloBoard };
+// ===========================================================================
+// 1-Tap Approvals: agent_jobs (needs_approval) ⇄ "Needs Approval (1-Tap)" / "Approved / Send"
+// ===========================================================================
+
+function isTrelloApprovalSyncConfigured() {
+    const map = readTrelloMap();
+    return Boolean(map && resolveCredentials(map) && (map.board?.objectId || map.board?.id || map.board?.shortLink));
+}
+
+/** Ensure both approval lists exist on the board (create/unarchive as needed) and persist their ids. */
+async function ensureApprovalLists(creds, map, boardId) {
+    const known = Object.fromEntries(Object.entries(map.lists || {}).map(([k, v]) => [k, restId(v)]));
+    const boardLists = await trelloRequest(creds, 'GET', `/boards/${boardId}/lists`, { filter: 'all', fields: 'id,name,closed,pos' });
+    const out = {};
+    const patch = {};
+    for (const [key, name] of Object.entries(APPROVAL_LISTS)) {
+        let list = known[key] ? boardLists.find((l) => l.id === known[key]) : null;
+        if (!list) list = boardLists.find((l) => String(l.name).trim() === name);
+        if (!list) {
+            list = await trelloRequest(creds, 'POST', '/lists', { name, idBoard: boardId, pos: key === 'needsApproval' ? 'top' : 'bottom' });
+            console.log(`[Trello Approvals] Created list "${name}".`);
+        } else if (list.closed) {
+            await trelloRequest(creds, 'PUT', `/lists/${list.id}/closed`, { value: false });
+        }
+        out[key] = list.id;
+        if (known[key] !== list.id) patch[key] = cardRefFor(map, list.id).replace('::card/', '::list/');
+    }
+    if (Object.keys(patch).length) patchTrelloMap({ lists: patch });
+    return out;
+}
+
+function isEmailJob(job) {
+    const p = job.output_payload || {};
+    if (['email_draft', 'email_outreach'].includes(job.job_type) || p.isEmail) return true;
+    if (job.job_type === 'rerun_coworker') {
+        try {
+            return Boolean(require('./rerun').parseRerunEmailDraft(job).isEmail);
+        } catch {
+            return false;
+        }
+    }
+    return false;
+}
+
+function emailParts(job) {
+    const p = job.output_payload || {};
+    if (job.job_type === 'rerun_coworker') {
+        try {
+            const r = require('./rerun').parseRerunEmailDraft(job);
+            if (r.isEmail) return { to: r.to, subject: r.subject, body: r.body };
+        } catch {
+            /* fall through */
+        }
+    }
+    return {
+        to: String(p.to || p.recipientEmail || p.recipientName || '').trim(),
+        subject: String(p.subject || job.title || '').trim(),
+        body: String(p.body || job.output_markdown || '').trim(),
+    };
+}
+
+function approvalTarget(job) {
+    const p = job.output_payload || {};
+    if (isEmailJob(job)) return emailParts(job).to;
+    if (job.job_type === 'slack_message') return String(p.recipientName || p.slackHandle || p.recipientQuery || '').trim();
+    if (job.job_type === 'blog_post') return `843fc.org/blog/${p.slug || ''}`;
+    if (job.job_type === 'social_schedule') return 'RobinReach';
+    if (job.job_type === 'director_rule_proposal') return p.centerLabel || '';
+    return '';
+}
+
+function approvalCardName(job) {
+    const target = approvalTarget(job);
+    const title = String(job.title || job.output_payload?.title || 'Untitled').replace(/\s+/g, ' ').trim();
+    return `[${job.job_type}] ${title}${target ? ` → ${target}` : ''}`.slice(0, 250);
+}
+
+function approvalCardDesc(job) {
+    const p = job.output_payload || {};
+    const parts = [];
+    if (isEmailJob(job)) {
+        const e = emailParts(job);
+        parts.push(`**To:** ${e.to || '(no recipient yet)'}`, `**Subject:** ${e.subject || '(none)'}`, '', '---', '', e.body || '(empty draft)');
+    } else if (job.job_type === 'slack_message') {
+        parts.push(`**Slack DM to:** ${p.recipientName || '(no recipient yet)'}`);
+        if (p.resolveError) parts.push(`⚠️ Recipient not resolved (${p.resolveError}) — edit in the webapp before approving.`);
+        parts.push('', '---', '', String(p.messageText || job.prompt || '(empty draft)'));
+    } else if (job.job_type === 'blog_post' || job.job_type === 'social_schedule') {
+        parts.push(`**Title:** ${p.title || job.title || '(untitled)'}`);
+        if (p.slug) parts.push(`**Path:** /blog/${p.slug}`);
+        if (p.excerpt) parts.push(`**Excerpt:** ${p.excerpt}`);
+        const body = String(p.contentMarkdown || '').trim();
+        if (body) parts.push('', '---', '', body.slice(0, 5000));
+        const posts = (Array.isArray(p.robinReachPosts) ? p.robinReachPosts : []).filter((x) => x && x.content);
+        if (posts.length) {
+            parts.push('', `**RobinReach (${posts.length} posts):**`);
+            posts.slice(0, 10).forEach((x, i) => parts.push(`${i + 1}. ${x.slotLabel ? `*${x.slotLabel}* — ` : ''}${String(x.content).replace(/\s+/g, ' ').slice(0, 300)}`));
+        }
+    } else if (job.job_type === 'letterly_todo_proposals') {
+        parts.push(`**Letterly:** ${p.recordingTitle || job.title || ''}`, '', 'Approving adds every pending item below as a task:');
+        for (const t of (Array.isArray(p.proposedTasks) ? p.proposedTasks : []).filter((x) => x && x.status === 'pending')) {
+            parts.push(`- **${t.title}** — "${String(t.verbatimQuote || '').slice(0, 300)}"`);
+        }
+    } else if (job.job_type === 'director_rule_proposal') {
+        parts.push(
+            `**Center:** ${p.centerLabel || '?'}`,
+            `**Proposed by:** Slack user ${p.directorUserId || '?'}`,
+            `**Scope:** ${p.ruleScope || 'both'}`,
+            ...(Array.isArray(p.suppressCategories) && p.suppressCategories.length ? [`**Stops flagging:** ${p.suppressCategories.join(', ')}`] : []),
+            '',
+            '---',
+            '',
+            '**Proposed rule:**',
+            String(p.ruleText || ''),
+            '',
+            "**Director's original message (verbatim):**",
+            `> ${String(p.originalText || job.prompt || '').replace(/\n/g, '\n> ')}`
+        );
+        if (p.mentionsModule7) parts.push('', '⚠️ Turn90 has Modules 1–6, 8, and 9 only — there is no Module 7.');
+    } else {
+        parts.push(String(job.output_markdown || job.prompt || '(no preview)'));
+    }
+    if (Array.isArray(p.trelloFeedback) && p.trelloFeedback.length) {
+        parts.push('', '**Your Trello feedback so far:**', ...p.trelloFeedback.slice(-5).map((f) => `- ${f.at?.slice(0, 16) || ''} ${f.text}`));
+    }
+    const footer = [
+        '',
+        '---',
+        'Move to **Approved / Send** to approve · Archive to reject · Comment to revise the draft.',
+        `jobId: ${job.id}`,
+    ].join('\n');
+    let body = parts.join('\n');
+    if (body.length + footer.length > APPROVAL_CARD_DESC_LIMIT) body = `${body.slice(0, APPROVAL_CARD_DESC_LIMIT - footer.length - 40)}\n\n…(truncated — full draft in the webapp)`;
+    return `${body}\n${footer}`;
+}
+
+async function fetchJobsByIds(sb, ids) {
+    const out = new Map();
+    for (let i = 0; i < ids.length; i += 100) {
+        const { data, error } = await sb
+            .from('agent_jobs')
+            .select('id, job_type, title, prompt, status, output_markdown, output_payload, revision_feedback, execution_error, updated_at')
+            .in('id', ids.slice(i, i + 100));
+        if (error) throw new Error(error.message);
+        for (const row of data || []) out.set(String(row.id), row);
+    }
+    return out;
+}
+
+/** Approve a needs_approval job (atomic) and hand it to agent-worker. Returns the approved row or null. */
+async function approveAndExecuteJob(jobId, { sb = supabase, executeInline = true } = {}) {
+    const { data, error } = await sb
+        .from('agent_jobs')
+        .update({ status: 'approved', updated_at: new Date().toISOString() })
+        .eq('id', jobId)
+        .eq('status', 'needs_approval')
+        .select('*');
+    if (error) throw new Error(error.message);
+    const row = data && data[0];
+    if (!row) return null;
+    if (executeInline) {
+        // agent-worker's realtime listener also picks this up; executeApprovedJob is idempotent (inFlightIds + status re-check).
+        setImmediate(() => {
+            try {
+                const worker = require('./agent-worker');
+                const run = worker.executeApprovedJob || worker.drainAgentJobs;
+                Promise.resolve(run(row)).catch((e) => console.error('[Trello Approvals] Execute failed:', e.message || e));
+            } catch (e) {
+                console.error('[Trello Approvals] Could not load agent-worker:', e.message || e);
+            }
+        });
+    }
+    return row;
+}
+
+function editableFields(job) {
+    const p = job.output_payload || {};
+    if (isEmailJob(job)) {
+        const e = emailParts(job);
+        return { subject: e.subject, body: e.body };
+    }
+    if (job.job_type === 'slack_message') return { messageText: String(p.messageText || job.prompt || '') };
+    if (job.job_type === 'director_rule_proposal') return { ruleText: String(p.ruleText || '') };
+    if (job.job_type === 'blog_post' || job.job_type === 'social_schedule') return { title: String(p.title || job.title || ''), excerpt: String(p.excerpt || '') };
+    return null;
+}
+
+/** Apply one Trello comment from Justin to a needs_approval job. Returns { updatedJob, revised, error }. */
+async function applyCommentToJob(sb, job, commentText) {
+    const p = { ...(job.output_payload || {}) };
+    const nowIso = new Date().toISOString();
+    const fields = editableFields(job);
+    let revised = null;
+    let reviseError = '';
+    if (fields) {
+        try {
+            const { callGeminiWithRetry } = require('./gemini-helper');
+            const prompt = `Revise this draft according to Justin's feedback. Change only what the feedback asks for; keep everything else verbatim (same voice, names, facts). Never invent facts. For Turn90 content: zero numeric classroom scores, and Turn90 has Modules 1–6, 8, and 9 only (no Module 7).
+
+Current draft fields (JSON):
+${JSON.stringify(fields, null, 2)}
+
+Justin's feedback:
+"""${String(commentText).slice(0, 4000)}"""
+
+Return ONLY JSON with exactly the same keys: ${Object.keys(fields).join(', ')}.`;
+            const res = await callGeminiWithRetry({ model: GEMINI_MODEL, contents: prompt, config: { temperature: 0.2 } }, 2);
+            const s = String(res?.text || '').trim().replace(/^```(?:json)?\s*/i, '').replace(/```\s*$/, '');
+            const a = s.indexOf('{');
+            const b = s.lastIndexOf('}');
+            const parsed = a >= 0 && b > a ? JSON.parse(s.slice(a, b + 1)) : null;
+            if (parsed && typeof parsed === 'object') {
+                revised = {};
+                for (const k of Object.keys(fields)) if (typeof parsed[k] === 'string' && parsed[k].trim()) revised[k] = parsed[k].trim();
+                if (!Object.keys(revised).length) revised = null;
+            }
+        } catch (e) {
+            reviseError = e.message || String(e);
+        }
+    }
+
+    const patch = { updated_at: nowIso };
+    if (revised) {
+        if (isEmailJob(job)) {
+            if (revised.subject) p.subject = revised.subject;
+            if (revised.body) p.body = revised.body;
+            if (job.job_type === 'rerun_coworker') {
+                const to = emailParts(job).to;
+                p.to = to;
+                patch.output_markdown = `**To:** ${to}\n**Subject:** ${p.subject}\n\n---\n\n${p.body}`;
+            }
+        } else if (job.job_type === 'slack_message') {
+            p.messageText = revised.messageText || p.messageText;
+            patch.output_markdown = `**Slack DM to:** ${p.recipientName || '_(no recipient yet)_'}${
+                p.resolveError ? ' _(recipient not resolved — edit before approving)_' : ''
+            }\n\n---\n\n${p.messageText}`;
+        } else {
+            Object.assign(p, revised);
+        }
+    }
+    p.trelloFeedback = [...(Array.isArray(p.trelloFeedback) ? p.trelloFeedback : []), { at: nowIso, text: String(commentText).slice(0, 2000), revised: Boolean(revised) }].slice(-20);
+    patch.output_payload = p;
+    patch.revision_feedback = `${String(job.revision_feedback || '').trim()}\n[Trello ${nowIso.slice(0, 16)}] ${String(commentText).trim()}`.trim().slice(-8000);
+
+    const { data, error } = await sb.from('agent_jobs').update(patch).eq('id', job.id).eq('status', 'needs_approval').select('*');
+    if (error) return { error: error.message };
+    return { updatedJob: data && data[0], revised: Boolean(revised), reviseError };
+}
+
+/**
+ * Sync Justin's personal approvals to Trello and detect 1-tap decisions made there.
+ * Safe to call every minute. Returns counters; never throws for per-card errors.
+ */
+async function syncNeedsApprovalToTrello({ supabase: sb = supabase, creds = null, executeInline = true } = {}) {
+    const map = readTrelloMap();
+    creds = creds || resolveCredentials(map);
+    if (!map || !creds) return { skipped: true, reason: 'missing_trello_rest_credentials' };
+    if (!sb) return { skipped: true, reason: 'no_supabase' };
+    if (approvalSyncRunning) return { skipped: true, reason: 'already_running' };
+    approvalSyncRunning = true;
+
+    const result = { created: 0, updated: 0, approved: 0, rejected: 0, movedToDone: 0, archived: 0, comments: 0, errors: [] };
+    try {
+        const boardId = restId(map.board?.objectId || map.board?.id || map.board?.shortLink);
+        const doneListId = restId(map.lists?.done);
+        if (!boardId) return { skipped: true, reason: 'trello_map_incomplete' };
+        const lists = await ensureApprovalLists(creds, map, boardId);
+
+        const cards = await trelloRequest(creds, 'GET', `/boards/${boardId}/cards`, { filter: 'all', fields: 'id,name,desc,idList,closed,dueComplete' });
+        const cardsById = new Map(cards.map((c) => [c.id, c]));
+
+        // ---- Map cards ⇄ jobs (map first, then "jobId:" markers as backfill) ------------------
+        const jobIdByCardId = new Map();
+        const cardIdByJobId = new Map();
+        for (const [jobId, ref] of Object.entries((readTrelloMap() || {}).cardsByJobId || {})) {
+            const cardId = restId(ref);
+            if (cardId && cardsById.has(cardId)) {
+                jobIdByCardId.set(cardId, jobId);
+                cardIdByJobId.set(jobId, cardId);
+            }
+        }
+        const backfill = {};
+        for (const card of cards) {
+            const m = JOB_ID_RE.exec(card.desc || '');
+            if (!m || jobIdByCardId.has(card.id) || cardIdByJobId.has(m[1])) continue;
+            jobIdByCardId.set(card.id, m[1]);
+            cardIdByJobId.set(m[1], card.id);
+            backfill[m[1]] = cardRefFor(map, card.id);
+        }
+        if (Object.keys(backfill).length) patchTrelloMap({ cardsByJobId: backfill });
+
+        // ---- Detect Justin's decisions on existing cards --------------------------------------
+        const jobs = cardIdByJobId.size ? await fetchJobsByIds(sb, Array.from(cardIdByJobId.keys())) : new Map();
+        const forget = [];
+        const failedNotified = new Set((readTrelloMap() || {}).failedApprovalJobIds || []);
+        const newlyFailedNotified = [];
+        for (const [cardId, jobId] of jobIdByCardId) {
+            const card = cardsById.get(cardId);
+            const job = jobs.get(jobId);
+            try {
+                if (!job) {
+                    if (!card.closed) {
+                        await trelloRequest(creds, 'PUT', `/cards/${cardId}`, { closed: true });
+                        result.archived++;
+                    }
+                    forget.push(jobId);
+                    continue;
+                }
+                const inApproved = card.idList === lists.approved || (doneListId && card.idList === doneListId);
+                if (job.status === 'needs_approval') {
+                    if (card.closed) {
+                        const { error } = await sb
+                            .from('agent_jobs')
+                            .update({ status: 'rejected', updated_at: new Date().toISOString() })
+                            .eq('id', jobId)
+                            .eq('status', 'needs_approval');
+                        if (error) throw new Error(error.message);
+                        result.rejected++;
+                        job.status = 'rejected';
+                    } else if (inApproved) {
+                        const row = await approveAndExecuteJob(jobId, { sb, executeInline });
+                        if (row) {
+                            result.approved++;
+                            job.status = 'approved';
+                            console.log(`[Trello Approvals] Justin approved "${job.title}" (${job.job_type}) via Trello.`);
+                        }
+                    }
+                    continue;
+                }
+                if (job.status === 'approved' || job.status === 'running' || job.status === 'queued') {
+                    if (!card.closed && card.idList === lists.needsApproval) {
+                        await trelloRequest(creds, 'PUT', `/cards/${cardId}`, { idList: lists.approved, pos: 'top' });
+                    }
+                    continue;
+                }
+                if (job.status === 'executed') {
+                    if (!card.closed && doneListId && (card.idList !== doneListId || !card.dueComplete)) {
+                        await trelloRequest(creds, 'PUT', `/cards/${cardId}`, { idList: doneListId, dueComplete: true, pos: 'top' });
+                        result.movedToDone++;
+                    }
+                    continue;
+                }
+                if (job.status === 'failed') {
+                    if (!failedNotified.has(jobId)) {
+                        await trelloRequest(creds, 'POST', `/cards/${cardId}/actions/comments`, {
+                            text: `${BOT_COMMENT_PREFIX} Execution failed: ${String(job.execution_error || 'unknown error').slice(0, 800)} — retry from the webapp (AI CEO → Needs You).`,
+                        });
+                        newlyFailedNotified.push(jobId);
+                    }
+                    continue;
+                }
+                // rejected / cancelled / skipped / archived / anything else → archive the card.
+                if (!card.closed) {
+                    await trelloRequest(creds, 'PUT', `/cards/${cardId}`, { closed: true });
+                    result.archived++;
+                }
+            } catch (e) {
+                result.errors.push(`decision ${jobId}: ${e.message}`);
+            }
+        }
+        if (forget.length) forgetJobCards(forget);
+        if (newlyFailedNotified.length) {
+            patchTrelloMap({ failedApprovalJobIds: [...failedNotified, ...newlyFailedNotified].slice(-300) });
+        }
+
+        // ---- Comments on Needs Approval cards → revise draft / record feedback ----------------
+        try {
+            const fresh = readTrelloMap() || {};
+            const since = fresh.approvalCommentsSince;
+            if (!since) {
+                // First run: start the comment cursor now so old comments are never replayed.
+                patchTrelloMap({ approvalCommentsSince: new Date().toISOString() });
+            } else {
+                const actions = await trelloRequest(creds, 'GET', `/boards/${boardId}/actions`, { filter: 'commentCard', since, limit: 50 });
+                const processed = new Set(fresh.processedApprovalCommentIds || []);
+                const newlyProcessed = [];
+                let latest = since;
+                for (const action of (actions || []).slice().reverse()) {
+                    if (action.date > latest) latest = action.date;
+                    if (processed.has(action.id)) continue;
+                    newlyProcessed.push(action.id);
+                    const text = String(action.data?.text || '').trim();
+                    const cardId = action.data?.card?.id;
+                    if (!text || text.startsWith(BOT_COMMENT_PREFIX) || !cardId) continue;
+                    const jobId = jobIdByCardId.get(cardId);
+                    const card = cardsById.get(cardId);
+                    if (!jobId || !card || card.closed || card.idList !== lists.needsApproval) continue;
+                    const [job] = (await fetchJobsByIds(sb, [jobId])).values();
+                    if (!job || job.status !== 'needs_approval') continue;
+                    try {
+                        const r = await applyCommentToJob(sb, job, text);
+                        if (r.error) throw new Error(r.error);
+                        if (r.updatedJob) {
+                            await trelloRequest(creds, 'PUT', `/cards/${cardId}`, { name: approvalCardName(r.updatedJob), desc: approvalCardDesc(r.updatedJob) });
+                            card.desc = approvalCardDesc(r.updatedJob);
+                            card.name = approvalCardName(r.updatedJob);
+                        }
+                        await trelloRequest(creds, 'POST', `/cards/${cardId}/actions/comments`, {
+                            text: r.revised
+                                ? `${BOT_COMMENT_PREFIX} Draft revised per your comment — review the description, then move to Approved / Send.`
+                                : `${BOT_COMMENT_PREFIX} Feedback recorded on the job${r.reviseError ? ` (auto-revise unavailable: ${String(r.reviseError).slice(0, 200)})` : ''}. Card stays here until you move it to Approved / Send.`,
+                        });
+                        result.comments++;
+                    } catch (e) {
+                        result.errors.push(`comment ${jobId}: ${e.message}`);
+                    }
+                }
+                patchTrelloMap({
+                    approvalCommentsSince: latest,
+                    processedApprovalCommentIds: [...processed, ...newlyProcessed].slice(-500),
+                });
+            }
+        } catch (e) {
+            result.errors.push(`comments: ${e.message}`);
+        }
+
+        // ---- Pending approvals → create / refresh cards ---------------------------------------
+        const { data: pending, error: pendingErr } = await sb
+            .from('agent_jobs')
+            .select('id, job_type, title, prompt, status, output_markdown, output_payload, revision_feedback, created_at')
+            .eq('status', 'needs_approval')
+            .not('job_type', 'in', `(${BRIEF_JOB_TYPES.join(',')})`)
+            .order('created_at', { ascending: true })
+            .limit(MAX_APPROVAL_JOBS);
+        if (pendingErr) throw new Error(pendingErr.message);
+
+        const newMappings = {};
+        for (const job of pending || []) {
+            const name = approvalCardName(job);
+            const desc = approvalCardDesc(job);
+            const cardId = cardIdByJobId.get(String(job.id));
+            const card = cardId ? cardsById.get(cardId) : null;
+            try {
+                if (card && !card.closed) {
+                    if (card.idList === lists.needsApproval && (card.name !== name || String(card.desc || '').trim() !== desc.trim())) {
+                        await trelloRequest(creds, 'PUT', `/cards/${card.id}`, { name, desc });
+                        result.updated++;
+                    }
+                    continue;
+                }
+                if (card && card.closed) continue; // rejected above this pass
+                const created = await trelloRequest(creds, 'POST', '/cards', { idList: lists.needsApproval, name, desc, pos: 'bottom' });
+                if (!created || !created.id) throw new Error('create returned no id');
+                newMappings[job.id] = cardRefFor(map, created.id);
+                cardIdByJobId.set(String(job.id), created.id);
+                result.created++;
+            } catch (e) {
+                result.errors.push(`card for ${job.id}: ${e.message}`);
+            }
+        }
+        if (Object.keys(newMappings).length) patchTrelloMap({ cardsByJobId: newMappings });
+
+        const changed = result.created + result.updated + result.approved + result.rejected + result.movedToDone + result.archived + result.comments;
+        if (changed) {
+            console.log(
+                `[Trello Approvals] +${result.created} new · ${result.updated} refreshed · ${result.approved} approved · ${result.rejected} rejected · ` +
+                    `${result.movedToDone} done · ${result.archived} archived · ${result.comments} comments`
+            );
+        }
+        if (result.errors.length) console.warn('[Trello Approvals] Errors:', result.errors.join(' | '));
+        return result;
+    } catch (e) {
+        console.error('[Trello Approvals] Error:', e.message || e);
+        return { ...result, error: e.message || String(e) };
+    } finally {
+        approvalSyncRunning = false;
+    }
+}
+
+module.exports = {
+    syncTrelloBoard,
+    syncNeedsApprovalToTrello,
+    approveAndExecuteJob,
+    isTrelloApprovalSyncConfigured,
+    BRIEF_JOB_TYPES,
+    APPROVAL_LISTS,
+    JOB_ID_RE,
+};

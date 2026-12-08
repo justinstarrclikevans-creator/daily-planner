@@ -14,3 +14,9 @@ mac-daemon/gemini-budget.json
 mac-daemon/slack-hq-board.json
 mac-daemon/trello-map.json
 mac-daemon/exported-supabase-notes-backup.json
+
+# mac-daemon runtime state (Center Ops + Trello 1-tap approvals)
+mac-daemon/state.json
+mac-daemon/center-ops-channels.json
+mac-daemon/center-overrides.json
+mac-daemon/fallback-*.json

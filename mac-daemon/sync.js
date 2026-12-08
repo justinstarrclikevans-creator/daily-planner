@@ -15,7 +15,7 @@ const { CLASSROOM_CENTERS, previousClassDateEastern } = require('./training-brie
 const { runTodoNudge } = require('./todo-nudger');
 const { processTurn90CalendarFollowups } = require('./calendar-followups');
 const { runCalendarGapNudge } = require('./gap-nudger');
-const { syncTrelloBoard } = require('./trello-sync');
+const { syncTrelloBoard, syncNeedsApprovalToTrello } = require('./trello-sync');
 
 const STATE_FILE = path.join(__dirname, 'state.json');
 
@@ -62,6 +62,10 @@ function saveState(state) {
             // gap-nudger.js / slack-hq.js own `gapNudges` (rate limits + snoozes) and write it straight to disk.
             if (onDisk.gapNudges) {
                 state.gapNudges = onDisk.gapNudges;
+            }
+            // center-ops.js owns `centerOps` (Roll-Up ts, dispatch status, dispatched center messages).
+            if (onDisk.centerOps) {
+                state.centerOps = onDisk.centerOps;
             }
         }
     } catch (e) {}
@@ -122,7 +126,7 @@ async function hasJobToday(jobType, matchPayload = null) {
     });
 }
 
-const SUPERSEDABLE_BRIEF_JOB_TYPES = new Set(['training_brief', 'l10_brief', 'liturgy_brief']);
+const SUPERSEDABLE_BRIEF_JOB_TYPES = new Set(['training_brief', 'l10_brief', 'liturgy_brief', 'friday_admin_brief']);
 
 /**
  * Auto-archive older unreviewed brief drafts (needs_approval) of the same jobType (and same l10Type for
@@ -249,6 +253,17 @@ function queueDailyLiturgyBrief() {
         jobType: 'liturgy_brief',
         title: `Daily Liturgy & Meditation — ${todayEastern()}`,
         prompt: 'Generate today\'s Daily Liturgy & Meditation brief.',
+        outputPayload: { briefDate: todayEastern() },
+        dedupeKey: null
+    });
+}
+
+/** Friday Admin Inbox Sweep — local Gmail scan across Justin's connected accounts. */
+function queueFridayAdminBrief() {
+    return queueScheduledJob({
+        jobType: 'friday_admin_brief',
+        title: `Friday Admin Inbox Sweep — ${todayEastern()}`,
+        prompt: 'Generate the Friday Admin Inbox Sweep across connected Gmail accounts.',
         outputPayload: { briefDate: todayEastern() },
         dedupeKey: null
     });
@@ -675,9 +690,34 @@ async function runFastReminderSync() {
         console.error("[Fast Sync] Error:", e.message);
     }
     try {
-        await syncTrelloBoard();
+        await syncTrelloBoard({ includeApprovals: false });
     } catch (e) {
         console.error("[Trello Sync] Error:", e.message || e);
+    }
+    // Justin's 1-tap approvals: needs_approval jobs → Trello "Needs Approval (1-Tap)"; cards moved to
+    // "Approved / Send" (or Done) are approved + executed, archived cards are rejected, comments revise drafts.
+    try {
+        await syncNeedsApprovalToTrello({ executeInline: true });
+    } catch (e) {
+        console.error("[Trello Approvals] Error:", e.message || e);
+    }
+}
+
+/**
+ * Turn90 Combined Issues Roll-Up → #justin-hq ONLY (never straight to staff channels). Posts once per report date
+ * as soon as today's supervision report exists; center channels get their flags + center-scoped classroom evals
+ * only when Justin taps "🚀 Dispatch Today's Flags to 5 Center Channels". Classroom/Program Eval briefs themselves
+ * keep flowing to #justin-hq through slack-hq.js (brief job types).
+ */
+async function runCenterOpsRollup() {
+    try {
+        const { postCenterOpsRollup } = require('./slack-hq');
+        const res = await postCenterOpsRollup({ onlyIfToday: true });
+        if (res && res.posted) console.log(`[Center Ops] Posted Combined Roll-Up for ${res.reportDate} to #justin-hq.`);
+        return res;
+    } catch (e) {
+        console.error("[Center Ops] Roll-Up error:", e.data?.error || e.message || e);
+        return { skipped: true, reason: 'error', error: e.message || String(e) };
     }
 }
 
@@ -822,6 +862,13 @@ cron.schedule('30 7 * * 1-5', () => queueDailyTrainingBrief(), { timezone: 'Amer
 // Daily Liturgy & Meditation — every morning 7:00 AM Eastern
 cron.schedule('0 7 * * *', () => queueDailyLiturgyBrief(), { timezone: 'America/New_York' });
 
+// Friday Admin Inbox Sweep — Fridays 1:00 PM Eastern
+cron.schedule('0 13 * * 5', () => queueFridayAdminBrief(), { timezone: 'America/New_York' });
+
+// Turn90 Combined Issues Roll-Up — weekdays every 30 min 7:15–11:45 AM Eastern until today's supervision
+// report exists (posts once per report date; #justin-hq only — staff channels only on Justin's Dispatch tap).
+cron.schedule('15,45 7-11 * * 1-5', () => runCenterOpsRollup(), { timezone: 'America/New_York' });
+
 // Program L10 Brief — Tuesdays 12:15 PM Eastern
 cron.schedule('15 12 * * 2', () => queueL10Brief('program'), { timezone: 'America/New_York' });
 
@@ -891,7 +938,9 @@ module.exports = {
     queueDailyTrainingBrief,
     queueL10Brief,
     queueDailyLiturgyBrief,
+    queueFridayAdminBrief,
     runFastReminderSync,
+    runCenterOpsRollup,
     syncWebCompletionsToAppleReminders,
     syncAppleCompletionsToSupabase
 };

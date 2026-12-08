@@ -1684,6 +1684,78 @@ async function executeSocialScheduleJob(currentJob, payload) {
   await markJobExecuted(currentJob.id, { action: 'social_scheduled', robinReach: rrRes });
 }
 
+let centerOpsSlackClient = null;
+function getCenterOpsSlackClient() {
+  if (!process.env.SLACK_BOT_TOKEN) return null;
+  if (!centerOpsSlackClient) {
+    const { WebClient } = require('@slack/web-api');
+    centerOpsSlackClient = new WebClient(process.env.SLACK_BOT_TOKEN);
+  }
+  return centerOpsSlackClient;
+}
+
+async function executeDirectorRuleProposal(currentJob, payload) {
+  const centerOps = require('./center-ops');
+  const center = centerOps.getCenter(payload.centerKey);
+  const ruleText = fixSttSpellings(String(payload.ruleText || '').trim()).trim();
+  if (!center || !ruleText) {
+    await markJobFailed(currentJob.id, 'Director rule proposal is missing its center or rule text.');
+    return;
+  }
+  const scope = normalizeRuleScope(payload.ruleScope);
+  const moduleNote = /\bmodule\s*7\b/i.test(ruleText) ? ` (${centerOps.MODULE_RULE_TEXT})` : '';
+  const { files, errors } = appendCoachingRule({
+    ruleText: `[${center.label} — proposed by Center Director <@${payload.directorUserId || 'unknown'}>, approved by Justin] ${ruleText}${moduleNote}`,
+    scope,
+    jobId: currentJob.id,
+  });
+  const suppressCategories = Array.isArray(payload.suppressCategories) ? payload.suppressCategories : [];
+  try {
+    centerOps.markTier2ProposalApproved({ jobId: currentJob.id, centerKey: center.key, suppressCategories });
+  } catch (e) {
+    errors.push(`center-overrides.json: ${e.message}`);
+  }
+  if (files.length === 0 && !suppressCategories.length) {
+    await markJobFailed(currentJob.id, `Could not save director rule: ${errors.join('; ')}`);
+    return;
+  }
+
+  let slackConfirmed = false;
+  const slack = getCenterOpsSlackClient();
+  if (slack && payload.slackChannelId && payload.slackThreadTs) {
+    try {
+      const stopped = suppressCategories.length
+        ? `\n• No longer flagging for ${center.label}: ${suppressCategories.map((c) => centerOps.FLAG_CATEGORY_LABELS[c] || c).join(', ')}`
+        : '';
+      await slack.chat.postMessage({
+        channel: payload.slackChannelId,
+        thread_ts: payload.slackThreadTs,
+        text: `✅ Justin approved this rule change for ${center.label}. It's now part of the AI coaching/flagging rules.\n> ${ruleText.replace(/\n/g, '\n> ')}${stopped}`,
+        unfurl_links: false,
+        unfurl_media: false,
+      });
+      slackConfirmed = true;
+    } catch (e) {
+      errors.push(`slack confirm: ${e.data?.error || e.message}`);
+    }
+    if (payload.reportDate) {
+      await centerOps.refreshCenterFlagCard({ slackClient: slack, reportDate: payload.reportDate, centerKey: center.key }).catch(() => {});
+      await centerOps.updateCombinedRollupInJustinHq({ slackClient: slack, reportDate: payload.reportDate }).catch(() => {});
+    }
+  }
+
+  await markJobExecuted(currentJob.id, {
+    action: 'director_rule_applied',
+    center: center.key,
+    scope,
+    files,
+    suppressCategories,
+    slackConfirmed,
+    ...(errors.length ? { errors } : {}),
+  });
+  console.log(`[Agent Worker] Applied ${center.label} director rule proposal (${scope}) → ${files.length} file(s).`);
+}
+
 async function executeApprovedJob(job) {
   if (!supabase || !job?.id || inFlightIds.has(job.id)) return;
   inFlightIds.add(job.id);
@@ -1864,6 +1936,13 @@ async function executeApprovedJob(job) {
     // 0c0b. Friday Admin Inbox Sweep — read-only acknowledgement. No emails sent.
     if (currentJob.job_type === 'friday_admin_brief') {
       await markJobExecuted(currentJob.id, { action: 'friday_admin_brief_reviewed', acknowledgedAt: new Date().toISOString() });
+      return;
+    }
+
+    // 0c0c. Center Director Tier 2 rule proposal — approved by Justin (Trello 1-tap). Append the rule to the coaching
+    // rule files, apply any approved "stop flagging" suppression to center-overrides.json, confirm in the Slack thread.
+    if (currentJob.job_type === 'director_rule_proposal') {
+      await executeDirectorRuleProposal(currentJob, payload);
       return;
     }
 
@@ -2435,6 +2514,7 @@ if (require.main === module) {
 module.exports = {
   startAgentWorker,
   drainAgentJobs,
+  executeApprovedJob,
   updateDaemonHeartbeat,
   getAgentSettings,
   is843fcColdEmailBlocked,
