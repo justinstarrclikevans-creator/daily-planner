@@ -20,3 +20,6 @@ mac-daemon/state.json
 mac-daemon/center-ops-channels.json
 mac-daemon/center-overrides.json
 mac-daemon/fallback-*.json
+
+# 843 FC social responder runtime state (processed IDs, per-sender caps, refreshed IG token)
+mac-daemon/social-responder-state.json

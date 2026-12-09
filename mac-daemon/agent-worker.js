@@ -21,6 +21,7 @@ const { drainPendingHitlQuestions } = require('./hitl-qa');
 const { generateL10Brief, buildL10HitlItems, L10_SCOPES } = require('./l10-brief');
 const { generateLiturgyBrief } = require('./liturgy-brief');
 const { generateFridayAdminBrief } = require('./friday-admin-brief');
+const { sendApprovedSocialReply, BANNED_TERMS_RE: SOCIAL_BANNED_TERMS_RE } = require('./social-responder');
 const { handleKnowledgePromoteDraft, executeKnowledgePromote, fixSttSpellings } = require('./knowledge-promote');
 const { runCodeChangeJob, approveCodeChangeJob, estimateCodeChangeCredits } = require('./code-runner');
 const { execFileSync } = require('child_process');
@@ -317,6 +318,9 @@ function is843fcSponsorProposalBlocked(job, venture, project = null) {
   // Blog posts / social schedules are drafted under the no-sponsor-language rule (see publishing.js)
   // and their conversion footer mentions player scholarships, so they are never sponsor proposals.
   if (job?.job_type === 'blog_post' || job?.job_type === 'social_schedule') return false;
+  // Social replies quote the inbound message verbatim (which may say "sponsor"); the outbound replyText
+  // itself is validated against BANNED_TERMS_RE before sending.
+  if (job?.job_type === 'social_reply') return false;
   if (!job || !is843fcJob(job, venture, project)) return false;
   return SPONSOR_PROPOSAL_RE.test(`${job?.title || ''} ${job?.prompt || ''} ${JSON.stringify(job?.output_payload || {})}`);
 }
@@ -827,6 +831,18 @@ async function handleSlackMessagePrep(job) {
       messageText,
     },
   };
+}
+
+/** Job types that send something external and therefore must NEVER run without Justin's explicit approval. */
+const EXTERNAL_SEND_JOB_TYPES = new Set(['social_reply', 'slack_message', 'email_outreach', 'email_draft', 'blog_post', 'social_schedule']);
+
+/** False for any job that would send externally (e.g. social_reply) — those only run after 1-tap approval. */
+function isAutoExecutableWithoutExternalSend(job) {
+  if (!job || !job.job_type) return false;
+  if (EXTERNAL_SEND_JOB_TYPES.has(job.job_type)) return false;
+  const payload = job.output_payload || {};
+  if (payload.isEmail || payload.isSlack || payload.isSocialReply) return false;
+  return true;
 }
 
 async function markJobExecuted(jobId, execution_result) {
@@ -2004,6 +2020,35 @@ async function executeApprovedJob(job) {
       return;
     }
 
+    // 0g. 843 FC social reply (Bluesky / Instagram DM, comment or mention). Runs ONLY after 1-tap approval.
+    if (currentJob.job_type === 'social_reply') {
+      const replyText = String(payload.replyText || '').trim();
+      if (!replyText) {
+        await markJobFailed(currentJob.id, 'Social reply text is empty. Comment on the Trello card (or edit in the webapp) to draft one.');
+        return;
+      }
+      if (SOCIAL_BANNED_TERMS_RE.test(replyText)) {
+        await markJobFailed(currentJob.id, 'Social reply contains a banned 843 FC term (sponsor*/backline). Revise the draft and re-approve.');
+        return;
+      }
+      try {
+        const res = await sendApprovedSocialReply({ ...payload, replyText });
+        await markJobExecuted(currentJob.id, {
+          action: 'social_reply_sent',
+          platform: res.platform,
+          channelType: res.channelType,
+          recipient: res.recipient,
+          sentResult: res.sentResult,
+        });
+        console.log(`[Agent Worker] Sent approved ${res.platform} ${res.channelType} reply to ${res.recipient}.`);
+      } catch (err) {
+        const errMsg = err?.message || String(err);
+        console.error('[Agent Worker] Social reply send failed:', errMsg);
+        await markJobFailed(currentJob.id, errMsg);
+      }
+      return;
+    }
+
     // 1a. 843FC policy: never send cold outreach emails, even if a legacy draft was approved.
     if (currentJob.job_type === 'email_outreach' && is843fcColdEmailBlocked(currentJob, venture, project)) {
       await markJobSkippedByPolicy(currentJob, { to: payload.to || '' });
@@ -2439,6 +2484,15 @@ async function drainAgentJobs() {
     }
 
     for (const job of queuedJobs || []) {
+      // External-send jobs that somehow landed in 'queued' (e.g. a webapp re-run) go back to approval, never auto-run.
+      if (job.job_type === 'social_reply' && !isAutoExecutableWithoutExternalSend(job)) {
+        await supabase
+          .from('agent_jobs')
+          .update({ status: 'needs_approval', updated_at: new Date().toISOString() })
+          .eq('id', job.id)
+          .eq('status', 'queued');
+        continue;
+      }
       if (job.job_type === 'code_change') {
         // Claude Code runs can take up to 8 minutes — run in the background (one at a time)
         // so approvals (Slack/email) keep executing promptly. Atomic claim prevents duplicates.
@@ -2519,5 +2573,6 @@ module.exports = {
   getAgentSettings,
   is843fcColdEmailBlocked,
   is843fcSponsorProposalBlocked,
+  isAutoExecutableWithoutExternalSend,
   stageSlackApprovalCard,
 };

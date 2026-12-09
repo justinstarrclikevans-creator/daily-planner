@@ -413,7 +413,28 @@ function approvalTarget(job) {
     if (job.job_type === 'blog_post') return `843fc.org/blog/${p.slug || ''}`;
     if (job.job_type === 'social_schedule') return 'RobinReach';
     if (job.job_type === 'director_rule_proposal') return p.centerLabel || '';
+    if (job.job_type === 'social_reply') {
+        const who = p.senderHandle ? `@${p.senderHandle}` : p.senderName || 'unknown';
+        return `${who} (${socialChannelLabel(p)})`;
+    }
     return '';
+}
+
+/** e.g. "Bluesky DM", "IG Comment", "Bluesky Mention". */
+function socialChannelLabel(p) {
+    const platform = p.platform === 'instagram' ? 'IG' : 'Bluesky';
+    const kind = p.channelType === 'dm' ? 'DM' : p.channelType === 'comment' ? 'Comment' : 'Mention';
+    return `${platform} ${kind}`;
+}
+
+function igWindowCountdown(p) {
+    const expires = Date.parse(p.windowExpiresAt || p.target?.windowExpiresAt || '');
+    if (!Number.isFinite(expires)) return '⛔ IG 24h messaging window unknown — reply manually if sending fails.';
+    const ms = expires - Date.now();
+    if (ms <= 0) return '⛔ IG 24h messaging window has closed — approving will fail; reply manually in Instagram.';
+    const h = Math.floor(ms / 3_600_000);
+    const m = Math.floor((ms % 3_600_000) / 60_000);
+    return `⏳ IG 24h messaging window: ${h}h ${m}m left (closes ${new Date(expires).toISOString().slice(0, 16).replace('T', ' ')} UTC)`;
 }
 
 function approvalCardName(job) {
@@ -464,6 +485,36 @@ function approvalCardDesc(job) {
             `> ${String(p.originalText || job.prompt || '').replace(/\n/g, '\n> ')}`
         );
         if (p.mentionsModule7) parts.push('', '⚠️ Turn90 has Modules 1–6, 8, and 9 only — there is no Module 7.');
+    } else if (job.job_type === 'social_reply') {
+        const type = p.channelType === 'dm' ? 'DM' : p.channelType === 'comment' ? 'Comment' : 'Mention';
+        const from = [p.senderName, p.senderHandle ? `@${p.senderHandle}` : ''].filter(Boolean).join(' / ') || '(unknown)';
+        const ctx = p.context || {};
+        parts.push(
+            `**Platform:** ${p.platform === 'instagram' ? 'Instagram' : 'Bluesky'}`,
+            `**Type:** ${type}${['reply', 'quote'].includes(p.channelType) ? ` (${p.channelType})` : ''}`,
+            `**From:** ${from}`
+        );
+        if (ctx.postUrl || ctx.permalink) parts.push(`**Post:** ${ctx.postUrl || ctx.permalink}`);
+        if (ctx.thread) parts.push(`**Thread:** ${ctx.thread}`);
+        if (ctx.inReplyToText) parts.push(`**Replying to our post:** ${String(ctx.inReplyToText).replace(/\s+/g, ' ').slice(0, 300)}`);
+        if (ctx.postCaption) parts.push(`**On our post:** ${String(ctx.postCaption).replace(/\s+/g, ' ').slice(0, 300)}`);
+        if (p.platform === 'instagram' && p.channelType === 'dm') parts.push(igWindowCountdown(p));
+        if (p.classification) {
+            parts.push(`**Triage:** ${p.classification.category || '?'} — ${p.classification.reason || ''}${p.escalationReason ? ` (${p.escalationReason})` : ''}`);
+        }
+        parts.push(
+            '',
+            '**Inbound message (verbatim):**',
+            `> ${String(p.inboundText || job.prompt || '').replace(/\n/g, '\n> ')}`,
+            '',
+            '---',
+            '',
+            '**Drafted reply:**',
+            String(p.replyText || '(empty — comment on this card to draft one)')
+        );
+        if (require('./social-responder').hasBannedTerms(p.replyText)) {
+            parts.push('', '⚠️ Draft contains a banned 843 FC term (sponsor*/backline) — sending will be blocked.');
+        }
     } else {
         parts.push(String(job.output_markdown || job.prompt || '(no preview)'));
     }
@@ -528,6 +579,7 @@ function editableFields(job) {
     }
     if (job.job_type === 'slack_message') return { messageText: String(p.messageText || job.prompt || '') };
     if (job.job_type === 'director_rule_proposal') return { ruleText: String(p.ruleText || '') };
+    if (job.job_type === 'social_reply') return { replyText: String(p.replyText || '') };
     if (job.job_type === 'blog_post' || job.job_type === 'social_schedule') return { title: String(p.title || job.title || ''), excerpt: String(p.excerpt || '') };
     return null;
 }
@@ -542,7 +594,11 @@ async function applyCommentToJob(sb, job, commentText) {
     if (fields) {
         try {
             const { callGeminiWithRetry } = require('./gemini-helper');
-            const prompt = `Revise this draft according to Justin's feedback. Change only what the feedback asks for; keep everything else verbatim (same voice, names, facts). Never invent facts. For Turn90 content: zero numeric classroom scores, and Turn90 has Modules 1–6, 8, and 9 only (no Module 7).
+            const prompt = `Revise this draft according to Justin's feedback. Change only what the feedback asks for; keep everything else verbatim (same voice, names, facts). Never invent facts. For Turn90 content: zero numeric classroom scores, and Turn90 has Modules 1–6, 8, and 9 only (no Module 7).${
+                job.job_type === 'social_reply'
+                    ? `\nThis is an 843 FC social media reply to this inbound message: """${String(p.inboundText || job.prompt || '').slice(0, 1500)}"""\nKeep it 1–3 short, warm, plain sentences with no hashtags. Never use sponsor, sponsors, sponsored, sponsorship, sponsorships, or backline (say "community support" or "player scholarships"). Never invent times, addresses, or dates. If replyText is empty, write it from Justin's feedback.`
+                    : ''
+            }
 
 Current draft fields (JSON):
 ${JSON.stringify(fields, null, 2)}
@@ -581,6 +637,12 @@ Return ONLY JSON with exactly the same keys: ${Object.keys(fields).join(', ')}.`
             patch.output_markdown = `**Slack DM to:** ${p.recipientName || '_(no recipient yet)_'}${
                 p.resolveError ? ' _(recipient not resolved — edit before approving)_' : ''
             }\n\n---\n\n${p.messageText}`;
+        } else if (job.job_type === 'social_reply') {
+            const sr = require('./social-responder');
+            let text = revised.replyText || p.replyText || '';
+            if (sr.hasBannedTerms(text)) text = sr.sanitizeBannedTerms(text);
+            p.replyText = text;
+            patch.output_markdown = sr.buildSocialReplyMarkdown(p);
         } else {
             Object.assign(p, revised);
         }

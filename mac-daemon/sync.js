@@ -16,6 +16,7 @@ const { runTodoNudge } = require('./todo-nudger');
 const { processTurn90CalendarFollowups } = require('./calendar-followups');
 const { runCalendarGapNudge } = require('./gap-nudger');
 const { syncTrelloBoard, syncNeedsApprovalToTrello } = require('./trello-sync');
+const { pollSocialResponder } = require('./social-responder');
 
 const STATE_FILE = path.join(__dirname, 'state.json');
 
@@ -889,12 +890,27 @@ cron.schedule('*/20 8-17 * * 1-5', async () => {
     }
 }, { timezone: 'America/New_York' });
 
+// 843 FC social responder (Bluesky + Instagram) — every 4 minutes. Single-flight guard lives in social-responder.js;
+// the first poll of each source seeds history without replying.
+async function runSocialResponderPoll() {
+    try {
+        await pollSocialResponder();
+    } catch (e) {
+        console.error("[Social Responder] Poll error:", e.message || e);
+    }
+}
+cron.schedule('*/4 * * * *', () => runSocialResponderPoll());
+setTimeout(() => {
+    runSocialResponderPoll();
+}, 20_000);
+
 console.log("Sync daemon started (v2 1-Minute Live Reminder Sync + Hourly Slack/Email AI Extraction).");
 console.log("- Syncing active Apple Reminders and web completions every 1 minute");
 console.log("- Checking Emails and Slack & Huddle Summaries once an hour");
 console.log("- Routing Letterly voice notes (verbatim 5-lane router) every 15 minutes");
 console.log("- Daily Liturgy 7:00 ET · Training Brief weekdays 7:30 ET · Program L10 brief Tue 12:15 ET · Leadership L10 brief Wed 11:00 ET");
 console.log("- Important To-Do SMS nudges every 30 min, 8:30 AM–8:00 PM ET (toggle in AI CEO → More → Settings)");
+console.log("- 843 FC social responder (Bluesky + Instagram) every 4 minutes (first poll 20s after startup)");
 
 try {
     const { startAgentWorker } = require('./agent-worker');
