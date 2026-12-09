@@ -7,6 +7,7 @@
  */
 const fs = require('fs');
 const path = require('path');
+const { readFileSafe, appendFileSafe } = require('./icloud-fs');
 
 const TRAINER_COACHING_RULES_PATH =
     '/Users/justinevans/Desktop/Training-Agent/.agents/skills/turn90-synapse-trainer/references/coaching-feedback-rules.md';
@@ -29,7 +30,7 @@ function normalizeRuleScope(scope) {
 function readCoachingFeedbackRules(maxChars = MAX_RULES_CHARS) {
     try {
         if (!fs.existsSync(TRAINER_COACHING_RULES_PATH)) return '';
-        const text = fs.readFileSync(TRAINER_COACHING_RULES_PATH, 'utf8').trim();
+        const text = String(readFileSafe(TRAINER_COACHING_RULES_PATH, 'utf8') || '').trim();
         if (!text) return '';
         // Keep the NEWEST rules when the file exceeds the cap (entries are appended chronologically).
         return text.length > maxChars ? `… [older rules omitted]\n${text.slice(-maxChars)}` : text;
@@ -82,7 +83,7 @@ function appendCoachingRule({ ruleText, scope, sourceJobId = null, jobId = null,
         try {
             fs.mkdirSync(path.dirname(filePath), { recursive: true });
             const exists = fs.existsSync(filePath) && fs.statSync(filePath).size > 0;
-            fs.appendFileSync(filePath, `${exists ? '' : fileHeader(filePath)}${entry}`);
+            appendFileSafe(filePath, `${exists ? '' : fileHeader(filePath)}${entry}`);
             files.push(filePath);
         } catch (e) {
             errors.push(`${filePath}: ${e.message}`);

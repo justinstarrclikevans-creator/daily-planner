@@ -14,6 +14,7 @@ const {
   maybeMirrorSynapseSprintToRerun,
 } = require('./rerun');
 const fs = require('fs');
+const { readFileSafe } = require('./icloud-fs');
 const { resolveSlackRecipient, sendSlackMessageToRecipient } = require('./slack');
 const { addReminder } = require('./reminders');
 const { generateDailyTrainingBrief } = require('./training-brief');
@@ -1861,7 +1862,7 @@ async function executeApprovedJob(job) {
         console.log(`[Agent Worker] Uploading approved Slack attachment ${path.basename(filePath)} to ${recipientName || targetChannel}...`);
         await uploadClient.filesUploadV2({
           channel_id: targetChannel,
-          file: fs.readFileSync(filePath),
+          file: readFileSafe(filePath),
           filename: path.basename(filePath),
           title: path.basename(filePath, path.extname(filePath)),
           ...(messageText ? { initial_comment: messageText } : {}),

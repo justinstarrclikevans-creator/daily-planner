@@ -17,6 +17,7 @@
 
 const fs = require('fs');
 const path = require('path');
+const { appendFileSafe } = require('./icloud-fs');
 const crypto = require('crypto');
 require('dotenv').config({ path: path.join(__dirname, '.env') });
 
@@ -338,7 +339,7 @@ function appendCenterHitlLog({ centerLabel, kind, text, userId, reportDate, flag
             `- **Director:** <@${userId || 'unknown'}> | **Report date:** ${reportDate || 'n/a'}${flagTitle ? ` | **Flag:** ${flagTitle}` : ''}`,
             `- **Correction (verbatim):** ${String(text || '').replace(/\s+/g, ' ').trim().slice(0, 2000)}`,
         ];
-        fs.appendFileSync(HITL_FEEDBACK_LOG_PATH, `\n${lines.join('\n')}\n`);
+        appendFileSafe(HITL_FEEDBACK_LOG_PATH, `\n${lines.join('\n')}\n`);
         return true;
     } catch (e) {
         console.warn('[Center Ops] Could not append HITL feedback log:', e.message);

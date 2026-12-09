@@ -546,7 +546,7 @@ async function fetchJobsByIds(sb, ids) {
     return out;
 }
 
-/** Approve a needs_approval job (atomic) and hand it to agent-worker. Returns the approved row or null. */
+/** Approve a needs_approval job (atomic), execute it inline (up to 45s) and return the fresh row. */
 async function approveAndExecuteJob(jobId, { sb = supabase, executeInline = true } = {}) {
     const { data, error } = await sb
         .from('agent_jobs')
@@ -558,18 +558,38 @@ async function approveAndExecuteJob(jobId, { sb = supabase, executeInline = true
     const row = data && data[0];
     if (!row) return null;
     if (executeInline) {
-        // agent-worker's realtime listener also picks this up; executeApprovedJob is idempotent (inFlightIds + status re-check).
-        setImmediate(() => {
-            try {
-                const worker = require('./agent-worker');
-                const run = worker.executeApprovedJob || worker.drainAgentJobs;
-                Promise.resolve(run(row)).catch((e) => console.error('[Trello Approvals] Execute failed:', e.message || e));
-            } catch (e) {
-                console.error('[Trello Approvals] Could not load agent-worker:', e.message || e);
-            }
-        });
+        try {
+            const worker = require('./agent-worker');
+            const run = worker.executeApprovedJob || worker.drainAgentJobs;
+            const timeout = new Promise((resolve) => setTimeout(resolve, 45_000));
+            await Promise.race([
+                Promise.resolve(run(row)).catch((e) => console.error('[Trello Approvals] Execute failed:', e.message || e)),
+                timeout,
+            ]);
+            const { data: fresh } = await sb
+                .from('agent_jobs')
+                .select('id, job_type, title, status, execution_result, execution_error')
+                .eq('id', jobId)
+                .limit(1);
+            if (fresh && fresh[0]) return fresh[0];
+        } catch (e) {
+            console.error('[Trello Approvals] Could not load agent-worker:', e.message || e);
+        }
     }
     return row;
+}
+
+function summarizeExecutedAction(job) {
+    const res = job?.execution_result || {};
+    const p = job?.output_payload || {};
+    if (res.action === 'slack_file_sent') return `${BOT_COMMENT_PREFIX} Uploaded ${res.filename || 'attachment'} to ${res.recipientName || res.channel || 'Slack'}.`;
+    if (res.action === 'slack_sent') return `${BOT_COMMENT_PREFIX} Sent Slack message to ${res.recipientName || res.channel || 'recipient'}.`;
+    if (res.action === 'email_sent') return `${BOT_COMMENT_PREFIX} Sent email to ${res.to || 'recipient'}.`;
+    if (res.action === 'saved_to_notes') return `${BOT_COMMENT_PREFIX} Saved digest to Apple Notes.`;
+    if (res.action === 'social_reply_sent') return `${BOT_COMMENT_PREFIX} Sent ${res.platform || 'social'} reply to ${res.recipient || 'sender'}.`;
+    if (res.action === 'director_rule_approved') return `${BOT_COMMENT_PREFIX} Applied Center Ops coaching rule.`;
+    if (res.action === 'blog_published') return `${BOT_COMMENT_PREFIX} Published post${p.slug ? ` (/blog/${p.slug})` : ''}.`;
+    return `${BOT_COMMENT_PREFIX} Executed (${res.action || 'done'}).`;
 }
 
 function editableFields(job) {
@@ -731,8 +751,22 @@ async function syncNeedsApprovalToTrello({ supabase: sb = supabase, creds = null
                         const row = await approveAndExecuteJob(jobId, { sb, executeInline });
                         if (row) {
                             result.approved++;
-                            job.status = 'approved';
-                            console.log(`[Trello Approvals] Justin approved "${job.title}" (${job.job_type}) via Trello.`);
+                            job.status = row.status || 'approved';
+                            console.log(`[Trello Approvals] Justin approved "${job.title}" (${job.job_type}) via Trello → ${job.status}.`);
+                            if (job.status === 'executed') {
+                                await trelloRequest(creds, 'POST', `/cards/${cardId}/actions/comments`, {
+                                    text: summarizeExecutedAction({ ...job, ...row }),
+                                }).catch(() => {});
+                                if (!card.closed && doneListId) {
+                                    await trelloRequest(creds, 'PUT', `/cards/${cardId}`, { idList: doneListId, dueComplete: true, pos: 'top' });
+                                    result.movedToDone++;
+                                }
+                            } else if (job.status === 'failed' && !failedNotified.has(jobId)) {
+                                await trelloRequest(creds, 'POST', `/cards/${cardId}/actions/comments`, {
+                                    text: `${BOT_COMMENT_PREFIX} Execution failed: ${String(row.execution_error || 'unknown error').slice(0, 800)} — drag back to Needs Approval (1-Tap) or retry in Needs You.`,
+                                }).catch(() => {});
+                                newlyFailedNotified.push(jobId);
+                            }
                         }
                     }
                     continue;
@@ -751,9 +785,23 @@ async function syncNeedsApprovalToTrello({ supabase: sb = supabase, creds = null
                     continue;
                 }
                 if (job.status === 'failed') {
+                    if (!card.closed && card.idList === lists.needsApproval) {
+                        const { error: resetErr } = await sb
+                            .from('agent_jobs')
+                            .update({ status: 'needs_approval', execution_error: '', updated_at: new Date().toISOString() })
+                            .eq('id', jobId)
+                            .eq('status', 'failed');
+                        if (!resetErr) {
+                            job.status = 'needs_approval';
+                            failedNotified.delete(jobId);
+                            patchTrelloMap({ failedApprovalJobIds: Array.from(failedNotified) });
+                            console.log(`[Trello Approvals] Reset failed job "${job.title}" back to needs_approval for retry.`);
+                        }
+                        continue;
+                    }
                     if (!failedNotified.has(jobId)) {
                         await trelloRequest(creds, 'POST', `/cards/${cardId}/actions/comments`, {
-                            text: `${BOT_COMMENT_PREFIX} Execution failed: ${String(job.execution_error || 'unknown error').slice(0, 800)} — retry from the webapp (AI CEO → Needs You).`,
+                            text: `${BOT_COMMENT_PREFIX} Execution failed: ${String(job.execution_error || 'unknown error').slice(0, 800)} — drag back to Needs Approval (1-Tap) or retry in Needs You.`,
                         });
                         newlyFailedNotified.push(jobId);
                     }

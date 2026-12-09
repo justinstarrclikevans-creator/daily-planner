@@ -907,6 +907,14 @@ setTimeout(() => {
     runSocialResponderPoll();
 }, 20_000);
 
+// Fast 20s poll for Trello 1-Tap Approvals ("Approved / Send" drags → instant execution & move to Done).
+const trelloApprovalPoll = setInterval(() => {
+    syncNeedsApprovalToTrello({ executeInline: true }).catch((e) => {
+        console.error("[Trello Approvals] Poll error:", e.message || e);
+    });
+}, 20_000);
+if (trelloApprovalPoll.unref) trelloApprovalPoll.unref();
+
 console.log("Sync daemon started (v2 1-Minute Live Reminder Sync + Hourly Slack/Email AI Extraction).");
 console.log("- Syncing active Apple Reminders and web completions every 1 minute");
 console.log("- Checking Emails and Slack & Huddle Summaries once an hour");
