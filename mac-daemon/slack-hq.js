@@ -2316,16 +2316,29 @@ async function handleCenterFlagAction(body, action) {
     await refreshCenterViews(parsed.reportDate, center.key);
 }
 
-/** Exported for sync.js: post (or refresh) today's Combined Roll-Up in #justin-hq. */
-async function postCenterOpsRollup({ reportDate = null, onlyIfToday = true } = {}) {
+/** Exported for sync.js: post/refresh the Combined Roll-Up in #justin-hq and optionally auto-dispatch all 5 center channels. */
+async function postCenterOpsRollup({ reportDate = null, onlyIfRecent = true, autoDispatch = true } = {}) {
     if (!web) return { skipped: true, reason: 'slack_hq_not_started' };
     const co = lazy.centerOps();
     const date = reportDate || co.findLatestReportDate();
     if (!date) return { skipped: true, reason: 'no_report' };
-    const today = new Intl.DateTimeFormat('en-CA', { timeZone: TZ, year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date());
-    if (onlyIfToday && date !== today) return { skipped: true, reason: 'no_report_today', latest: date };
-    if (co.getDayState(date).rollup?.ts) return { skipped: true, reason: 'already_posted', reportDate: date };
-    return co.postCombinedRollup({ slackClient: web, reportDate: date });
+    if (!reportDate && onlyIfRecent && !co.isRecentReportDate(date)) {
+        return { skipped: true, reason: 'no_recent_report', latest: date };
+    }
+    let rollupRes = null;
+    if (!co.getDayState(date).rollup?.ts) {
+        rollupRes = await co.postCombinedRollup({ slackClient: web, reportDate: date });
+    }
+    let dispatchResult = null;
+    if (autoDispatch && !co.getDayState(date).dispatched) {
+        dispatchResult = await co.dispatchCenterFlags({
+            slackClient: web,
+            reportDate: date,
+            stripScoresFn: lazy.trainingBrief().stripScores,
+            auto: true,
+        });
+    }
+    return { reportDate: date, rollupPosted: Boolean(rollupRes?.posted), dispatchResult };
 }
 
 // ---------------------------------------------------------------------------

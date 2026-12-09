@@ -23,6 +23,7 @@ const args = new Set(process.argv.slice(2));
 const VERIFY_ONLY = args.has('--verify-only');
 const SKIP_TRELLO = args.has('--skip-trello') || VERIFY_ONLY;
 const SKIP_ROLLUP = args.has('--skip-rollup') || VERIFY_ONLY;
+const DISPATCH = args.has('--dispatch') && !VERIFY_ONLY;
 
 function log(...a) {
     console.log('[Provision]', ...a);
@@ -235,6 +236,12 @@ async function main() {
             } else {
                 const res = await centerOps.postCombinedRollup({ slackClient: web, reportDate });
                 log(`Combined Roll-Up ${res.updated ? 'refreshed' : 'posted'} in #justin-hq for ${reportDate} (ts ${res.ts})`);
+                if (DISPATCH) {
+                    const { stripScores } = require('./training-brief');
+                    const d = await centerOps.dispatchCenterFlags({ slackClient: web, reportDate, stripScoresFn: stripScores, auto: true });
+                    log(`Dispatched ${reportDate} to center channels: posted=${d.posted.length} (${d.posted.join(', ') || 'none'}), skipped=${d.skipped.length}, errors=${d.errors.length}`);
+                    for (const err of d.errors) failures.push(`Dispatch: ${err}`);
+                }
             }
         } catch (e) {
             failures.push(`Roll-Up: ${e.data?.error || e.message}`);

@@ -713,8 +713,11 @@ async function runFastReminderSync() {
 async function runCenterOpsRollup() {
     try {
         const { postCenterOpsRollup } = require('./slack-hq');
-        const res = await postCenterOpsRollup({ onlyIfToday: true });
-        if (res && res.posted) console.log(`[Center Ops] Posted Combined Roll-Up for ${res.reportDate} to #justin-hq.`);
+        const res = await postCenterOpsRollup({ onlyIfRecent: true, autoDispatch: true });
+        if (res && res.rollupPosted) console.log(`[Center Ops] Posted Combined Roll-Up for ${res.reportDate} to #justin-hq.`);
+        if (res?.dispatchResult?.posted?.length) {
+            console.log(`[Center Ops] Auto-dispatched ${res.reportDate} flags to ${res.dispatchResult.posted.join(', ')}.`);
+        }
         return res;
     } catch (e) {
         console.error("[Center Ops] Roll-Up error:", e.data?.error || e.message || e);

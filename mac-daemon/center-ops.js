@@ -389,6 +389,16 @@ function findCenterThread(channel, threadTs) {
     return null;
 }
 
+/** True when reportDate (YYYY-MM-DD) is within [0, maxAgeDays] calendar days of America/New_York today. */
+function isRecentReportDate(reportDate, maxAgeDays = 3) {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(String(reportDate || ''))) return false;
+    const todayStr = new Intl.DateTimeFormat('en-CA', { timeZone: TZ, year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date());
+    const [ry, rm, rd] = reportDate.split('-').map(Number);
+    const [ty, tm, td] = todayStr.split('-').map(Number);
+    const diffDays = (Date.UTC(ty, tm - 1, td) - Date.UTC(ry, rm - 1, rd)) / 86_400_000;
+    return diffDays >= 0 && diffDays <= maxAgeDays;
+}
+
 // ---------------------------------------------------------------------------
 // Supervision report parser
 // ---------------------------------------------------------------------------
@@ -749,6 +759,16 @@ function findLatestReportDate({ onOrBefore = null } = {}) {
     return null;
 }
 
+/** True when reportDate (YYYY-MM-DD) is within [0, maxAgeDays] calendar days of America/New_York today. */
+function isRecentReportDate(reportDate, maxAgeDays = 3) {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(String(reportDate || ''))) return false;
+    const todayStr = new Intl.DateTimeFormat('en-CA', { timeZone: TZ, year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date());
+    const [ry, rm, rd] = reportDate.split('-').map(Number);
+    const [ty, tm, td] = todayStr.split('-').map(Number);
+    const diffDays = (Date.UTC(ty, tm - 1, td) - Date.UTC(ry, rm - 1, rd)) / 86_400_000;
+    return diffDays >= 0 && diffDays <= maxAgeDays;
+}
+
 function readCenterReportMarkdown(center, reportDate) {
     const p = reportPathFor(center, reportDate);
     try {
@@ -943,7 +963,10 @@ function buildCombinedRollupBlocks({ reportDate, centersData = loadAllCenterFlag
         blocks.push(section(`*${escapeMrkdwn(c.center.label)}* · ${chLabel} — ${status}${top ? `\n${top}` : ''}${resolvedLines ? `\n${resolvedLines}` : ''}`));
     }
     if (dayState.dispatched) {
-        blocks.push(context(`📨 Dispatched to center channels by <@${dayState.dispatched.by || JUSTIN_USER_ID}> · this Roll-Up updates live as Directors resolve flags.`, 'cops_dispatch_status'));
+        const who = dayState.dispatched.by === 'auto'
+            ? 'auto-scheduled morning run'
+            : `<@${dayState.dispatched.by || JUSTIN_USER_ID}>`;
+        blocks.push(context(`📨 Dispatched to 5 center channels (${who}) · this Roll-Up updates live as Directors resolve flags.`, 'cops_dispatch_status'));
     } else {
         blocks.push({
             type: 'actions',
@@ -1059,12 +1082,12 @@ function buildCenterEvalBlocks(job, stripScoresFn) {
 }
 
 /**
- * Justin's 1-tap dispatch: post each center's open flag card (+ center-scoped classroom eval) to its #t90-*-ops
- * channel. Idempotent per center per reportDate. Returns { posted, skipped, errors }.
+ * Post each center's open flag card (+ center-scoped classroom eval) to its #t90-*-ops channel.
+ * Idempotent per center per reportDate. Accepts auto=true for scheduled morning runs. Returns { posted, skipped, errors }.
  */
-async function dispatchCenterFlags({ slackClient, reportDate, userId = JUSTIN_USER_ID, stripScoresFn = null }) {
+async function dispatchCenterFlags({ slackClient, reportDate, userId = JUSTIN_USER_ID, stripScoresFn = null, auto = false }) {
     if (!slackClient) throw new Error('dispatchCenterFlags requires slackClient');
-    if (userId !== JUSTIN_USER_ID) throw new Error('Only Justin can dispatch center flags.');
+    if (!auto && userId !== JUSTIN_USER_ID) throw new Error('Only Justin can dispatch center flags.');
     const channels = readCenterChannels();
     const result = { posted: [], skipped: [], errors: [] };
     for (const center of CENTERS) {
@@ -1118,7 +1141,7 @@ async function dispatchCenterFlags({ slackClient, reportDate, userId = JUSTIN_US
     if (result.posted.length || result.skipped.length) {
         mutateCenterOpsState((ops) => {
             const d = (ops[reportDate] = { centerMessages: {}, evalMessages: {}, rollup: null, ...(ops[reportDate] || {}) });
-            if (!d.dispatched) d.dispatched = { by: userId, at: new Date().toISOString() };
+            if (!d.dispatched) d.dispatched = { by: auto ? 'auto' : userId, at: new Date().toISOString() };
         });
     }
     await updateCombinedRollupInJustinHq({ slackClient, reportDate });
@@ -1288,6 +1311,7 @@ module.exports = {
     findCenterThread,
     // reports
     findLatestReportDate,
+    isRecentReportDate,
     parseCenterReport,
     loadCenterFlags,
     loadAllCenterFlags,
