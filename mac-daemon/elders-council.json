@@ -1,0 +1,32 @@
+[
+  {
+    "id": "elders_integrity",
+    "name": "Elders",
+    "lens": "Quiet Integrity & Character Over Volume",
+    "prompt": "What does quiet honor, steadiness, and keeping your word look like in your hardest moment today?"
+  },
+  {
+    "id": "elders_wonder",
+    "name": "Elders",
+    "lens": "Sacred Wonder & Listening Beyond Logic",
+    "prompt": "Where are you trying to force control instead of listening for the quiet spiritual truth underneath?"
+  },
+  {
+    "id": "elders_courage",
+    "name": "Elders",
+    "lens": "Fierce Courage & Standing Up for People on the Margins",
+    "prompt": "Where do you need to stand up for what is right without flinching today?"
+  },
+  {
+    "id": "elders_river",
+    "name": "Elders",
+    "lens": "Wide River vs. Small Cup of Salt Water",
+    "prompt": "Are you meeting today's frustrations as a narrow cup or a wide river? Drop your shoulders and take three conscious breaths."
+  },
+  {
+    "id": "elders_presence",
+    "name": "Elders",
+    "lens": "Unclenched Presence in Ordinary Work",
+    "prompt": "Take the handbrake off — stop trying to force perfection, rest in open awareness, and do the work in front of you in peace."
+  }
+]

@@ -964,6 +964,9 @@ function buildBriefCardBlocks(job) {
     const isLiturgy = job.job_type === 'liturgy_brief';
     const isFridayAdmin = job.job_type === 'friday_admin_brief';
     let markdown = String(job.output_markdown || p.briefMarkdown || '').trim();
+    if (isLiturgy) {
+        markdown = normalizeCouncilMarkdown(markdown);
+    }
     if (isTraining) {
         try {
             markdown = lazy.trainingBrief().stripScores(markdown);
@@ -1913,15 +1916,30 @@ const FULL_READING_SECTIONS = [
     { key: 'cac', label: 'Richard Rohr (CAC)', re: /\brohr\b|\bcac\b|\brichard\b/i },
 ];
 
+function normalizeCouncilMarkdown(md) {
+    const text = String(md || '');
+    const marker = /\*\*🪑 Confer with Your Council of Elders:\*\*/;
+    const idx = text.search(marker);
+    if (idx === -1) return text;
+    const head = text.slice(0, idx);
+    const tail = text.slice(idx).replace(/^•\s+\*\*[^*]+\*\*\s+—\s+/gm, '• **Elders** — ');
+    return head + tail;
+}
+
 function loadEldersCouncil(job) {
-    const fromPayload = job.output_payload?.eldersCouncil;
-    if (Array.isArray(fromPayload) && fromPayload.length) return fromPayload;
     try {
         const parsed = JSON.parse(fs.readFileSync(ELDERS_COUNCIL_PATH, 'utf8'));
-        return Array.isArray(parsed) ? parsed : [];
+        if (Array.isArray(parsed) && parsed.length) {
+            return parsed.map((e) => ({ ...e, name: 'Elders' }));
+        }
     } catch {
-        return [];
+        /* fall back to payload below */
     }
+    const fromPayload = job.output_payload?.eldersCouncil;
+    if (Array.isArray(fromPayload) && fromPayload.length) {
+        return fromPayload.map((e) => ({ ...e, name: 'Elders' }));
+    }
+    return [];
 }
 
 /** If Justin asks for the full reading, return the requested raw section(s) verbatim; otherwise null. */
@@ -1940,23 +1958,23 @@ async function answerLiturgyEldersQuestion(job, question, threadContext) {
 
     const elders = loadEldersCouncil(job);
     const raw = job.output_payload?.rawSections || {};
-    const eldersBlock = elders.map((e) => `- ${e.name} — lens: ${e.lens}. Signature question: ${e.prompt}`).join('\n');
+    const eldersBlock = elders.map((e) => `- Lens: ${e.lens}. Signature question: ${e.prompt}`).join('\n');
     const readingsBlock = FULL_READING_SECTIONS.filter((s) => raw[s.key])
         .map((s) => `### ${s.label}\n${clip(String(raw[s.key]), 3000)}`)
         .join('\n\n');
     const prompt = `You are channeling Justin's personal Council of Elders to help him show up well before a meeting, decision, or hard conversation today.
 
-HIS COUNCIL OF ELDERS:
+HIS COUNCIL OF ELDERS LENSES:
 ${eldersBlock || '(roster unavailable)'}
 
 RULES:
-1. Pick the 2–3 Elders most relevant to Justin's message. For each, write *Elder Name* in bold followed by 1–2 sentences in that Elder's authentic voice and lens. Never invent biographical facts or quotes for Grandpa, Grandma, or Mom — speak only from their stated lens.
+1. Speak strictly in the collective voice of *Elders* (start with *Elders* in bold, followed by 2–4 concise sentences drawing from the 2–3 most relevant lenses above). NEVER use "Mom", "Mother", "Grandpa", "Grandfather", "Grandma", "Grandmother", or individual persona names as speaker labels — always say *Elders*. Never invent biographical facts or quotes.
 2. You may draw lightly on today's liturgy below where it genuinely fits; never fabricate quotes from it.
 3. End with exactly one line: *30-second grounding:* a concrete breath or body move he can do right now before walking in.
 4. Format for Slack mrkdwn: concise (under ~900 characters), *single asterisks* for bold, no preamble, no sign-off.
 
 ## Today's brief
-${clip(job.output_markdown || '', 3000)}
+${clip(normalizeCouncilMarkdown(job.output_markdown || ''), 3000)}
 
 ## Today's readings
 ${readingsBlock || '(not available)'}
@@ -1968,8 +1986,9 @@ ${question}
 Answer:`;
     const { callGeminiWithRetry } = lazy.gemini();
     const res = await callGeminiWithRetry({ model: GEMINI_MODEL, contents: prompt, config: { temperature: 0.5 } }, 2);
-    const answer = String(res?.text || '').trim();
+    let answer = String(res?.text || '').trim();
     if (!answer) throw new Error('Gemini returned an empty answer.');
+    answer = answer.replace(/^\*(?:Mom|Mother|Grandpa|Grandfather|Grandma|Grandmother)[^*]*\*/gim, '*Elders*');
     return answer;
 }
 
