@@ -1806,10 +1806,11 @@ async function executeApprovedJob(job) {
 
     const nowIso = new Date().toISOString();
 
-    // 0a. Slack message — sent ONLY now that Justin tapped Approve (status === 'approved').
+    // 0a. Slack message (text or file attachment) — sent ONLY now that Justin tapped Approve (status === 'approved').
     if (currentJob.job_type === 'slack_message') {
       if (currentJob.status !== 'approved') return;
       const messageText = String(payload.messageText || '').trim();
+      const filePath = String(payload.filePath || '').trim();
       let userId = payload.slackUserId || null;
       let channelId = payload.slackChannelId || null;
       let handle = payload.slackHandle || '';
@@ -1827,12 +1828,54 @@ async function executeApprovedJob(job) {
         handle = resolved.handle || handle;
       }
 
-      if (!messageText) {
-        await markJobFailed(currentJob.id, 'Slack message text is empty. Edit the message and retry.');
+      if (!messageText && !filePath) {
+        await markJobFailed(currentJob.id, 'Slack message text and file attachment are both empty.');
         return;
       }
       if (!userId && !channelId && !recipientName) {
         await markJobFailed(currentJob.id, 'Slack recipient is missing. Edit the recipient and retry.');
+        return;
+      }
+
+      if (filePath) {
+        if (!fs.existsSync(filePath)) {
+          await markJobFailed(currentJob.id, `Slack attachment file not found: ${filePath}`);
+          return;
+        }
+        const uploadToken = process.env.SLACK_ADMIN_USER_TOKEN || process.env.SLACK_USER_TOKEN;
+        if (!uploadToken) {
+          await markJobFailed(currentJob.id, 'Missing SLACK_ADMIN_USER_TOKEN / SLACK_USER_TOKEN for Slack file upload.');
+          return;
+        }
+        const { WebClient } = require('@slack/web-api');
+        const uploadClient = new WebClient(uploadToken);
+        let targetChannel = channelId;
+        if (!targetChannel && userId) {
+          const opened = await uploadClient.conversations.open({ users: userId });
+          targetChannel = opened.channel?.id || null;
+        }
+        if (!targetChannel) {
+          await markJobFailed(currentJob.id, 'Could not resolve target Slack channel ID for file upload.');
+          return;
+        }
+        console.log(`[Agent Worker] Uploading approved Slack attachment ${path.basename(filePath)} to ${recipientName || targetChannel}...`);
+        await uploadClient.filesUploadV2({
+          channel_id: targetChannel,
+          file: fs.readFileSync(filePath),
+          filename: path.basename(filePath),
+          title: path.basename(filePath, path.extname(filePath)),
+          ...(messageText ? { initial_comment: messageText } : {}),
+        });
+        await markJobExecuted(currentJob.id, {
+          action: 'slack_file_sent',
+          recipientName,
+          slackUserId: userId || undefined,
+          slackHandle: handle || undefined,
+          channel: targetChannel,
+          filePath,
+          filename: path.basename(filePath),
+        });
+        console.log(`[Agent Worker] Uploaded approved Slack attachment ${path.basename(filePath)} to ${recipientName || targetChannel}.`);
         return;
       }
 

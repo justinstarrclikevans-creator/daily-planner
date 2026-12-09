@@ -450,7 +450,8 @@ function approvalCardDesc(job) {
         const e = emailParts(job);
         parts.push(`**To:** ${e.to || '(no recipient yet)'}`, `**Subject:** ${e.subject || '(none)'}`, '', '---', '', e.body || '(empty draft)');
     } else if (job.job_type === 'slack_message') {
-        parts.push(`**Slack DM to:** ${p.recipientName || '(no recipient yet)'}`);
+        parts.push(`**Slack to:** ${p.recipientName || '(no recipient yet)'}`);
+        if (p.filePath) parts.push(`**Attachment:** ${path.basename(String(p.filePath))}`);
         if (p.resolveError) parts.push(`⚠️ Recipient not resolved (${p.resolveError}) — edit in the webapp before approving.`);
         parts.push('', '---', '', String(p.messageText || job.prompt || '(empty draft)'));
     } else if (job.job_type === 'blog_post' || job.job_type === 'social_schedule') {
