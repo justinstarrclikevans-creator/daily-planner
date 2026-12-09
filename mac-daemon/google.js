@@ -20,13 +20,17 @@ async function getAllGoogleAuths() {
             const auths = [];
             const files = fs.readdirSync(__dirname);
             // Exclude send-only token_gmail_send.json so read/list calls don't hit HTTP 400 Precondition errors
-            const tokenFiles = files.filter(
-                f => f.startsWith('token') && f.endsWith('.json') && f !== 'token_gmail_send.json'
-            );
+            // Only Google read tokens: token.json, token_2.json, token_3.json, ...
+            // (excludes token_gmail_send.json and token_letterly.json, which is a Letterly MCP OAuth store)
+            const tokenFiles = files.filter(f => /^token(_\d+)?\.json$/.test(f));
             
             for (const tFile of tokenFiles) {
                 try {
                     const token = JSON.parse(fs.readFileSync(path.join(__dirname, tFile), 'utf8'));
+                    if (!Boolean(token && (token.refresh_token || token.access_token))) {
+                        console.error("Skipping token file without Google credentials", tFile);
+                        continue;
+                    }
                     const oAuth2Client = new OAuth2Client(client_id, client_secret, redirect_uris[0]);
                     oAuth2Client.setCredentials(token);
                     auths.push({ client: oAuth2Client, account: tFile });
@@ -503,7 +507,7 @@ function sanitizeHeaderValue(val) {
     return String(val || '').replace(/[\r\n]+/g, ' ').trim();
 }
 
-function buildRawEmailMessage({ to, subject, body, cc, bcc, replyTo }) {
+function buildRawEmailMessage({ to, subject, body, cc, bcc, replyTo, inReplyTo, references }) {
     const cleanTo = sanitizeHeaderValue(to);
     const cleanSubject = sanitizeHeaderValue(subject);
     if (!cleanTo) throw new Error('Recipient email ("to") is required.');
@@ -516,6 +520,8 @@ function buildRawEmailMessage({ to, subject, body, cc, bcc, replyTo }) {
     if (cc && sanitizeHeaderValue(cc)) headers.push(`Cc: ${sanitizeHeaderValue(cc)}`);
     if (bcc && sanitizeHeaderValue(bcc)) headers.push(`Bcc: ${sanitizeHeaderValue(bcc)}`);
     if (replyTo && sanitizeHeaderValue(replyTo)) headers.push(`Reply-To: ${sanitizeHeaderValue(replyTo)}`);
+    if (inReplyTo && sanitizeHeaderValue(inReplyTo)) headers.push(`In-Reply-To: ${sanitizeHeaderValue(inReplyTo)}`);
+    if (references && sanitizeHeaderValue(references)) headers.push(`References: ${sanitizeHeaderValue(references)}`);
     headers.push('MIME-Version: 1.0');
     headers.push('Content-Type: text/plain; charset="UTF-8"');
 
@@ -529,17 +535,18 @@ function buildRawEmailMessage({ to, subject, body, cc, bcc, replyTo }) {
         .replace(/=+$/, '');
 }
 
-async function sendGmailEmail({ to, subject, body, cc, bcc, replyTo }) {
+async function sendGmailEmail({ to, subject, body, cc, bcc, replyTo, inReplyTo, references, threadId }) {
     try {
         const { client: gmail, tokenFile, needsReauth, error } = getGmailSendClient();
         if (!gmail) {
             return { ok: false, needsReauth: Boolean(needsReauth), error };
         }
 
-        const raw = buildRawEmailMessage({ to, subject, body, cc, bcc, replyTo });
+        const raw = buildRawEmailMessage({ to, subject, body, cc, bcc, replyTo, inReplyTo, references });
+        const cleanThreadId = threadId ? String(threadId).trim() : '';
         const res = await gmail.users.messages.send({
             userId: 'me',
-            requestBody: { raw }
+            requestBody: { raw, ...(cleanThreadId ? { threadId: cleanThreadId } : {}) }
         });
 
         return {
@@ -557,6 +564,39 @@ async function sendGmailEmail({ to, subject, body, cc, bcc, replyTo }) {
             error: msg
         };
     }
+}
+
+// ---------------------------------------------------------------------------
+// Turn90 Gmail client (justin@turnninety.com ONLY — never personal Gmail)
+// ---------------------------------------------------------------------------
+let turn90GmailClientCache = null;
+
+async function getTurn90GmailClient() {
+    if (turn90GmailClientCache) return turn90GmailClientCache;
+    const targetEmail = 'justin@turnninety.com';
+
+    const candidates = [];
+    const send = getGmailSendClient();
+    if (send.client) candidates.push({ gmail: send.client, tokenFile: send.tokenFile });
+    const auths = await getAllGoogleAuths();
+    for (const { client, account } of auths) {
+        if (candidates.some((c) => c.tokenFile === account)) continue;
+        candidates.push({ gmail: getGmailClient({ version: 'v1', auth: client }), tokenFile: account });
+    }
+
+    for (const cand of candidates) {
+        try {
+            const profile = await cand.gmail.users.getProfile({ userId: 'me' });
+            const email = String(profile.data?.emailAddress || '').toLowerCase();
+            if (email === targetEmail) {
+                turn90GmailClientCache = { gmail: cand.gmail, tokenFile: cand.tokenFile, email: targetEmail };
+                return turn90GmailClientCache;
+            }
+        } catch (e) {
+            // token may lack profile scope or be expired — try the next one
+        }
+    }
+    return null;
 }
 
 // ---------------------------------------------------------------------------
@@ -758,6 +798,7 @@ async function createTurn90CalendarEvent({
 }
 
 module.exports = {
+    getAllGoogleAuths,
     getRecentEmails,
     shouldSkipEmail,
     getTodaysCalendarEvents,
@@ -770,5 +811,6 @@ module.exports = {
     deleteTaskCalendarEvent,
     hasGmailSendScope,
     buildRawEmailMessage,
-    sendGmailEmail
+    sendGmailEmail,
+    getTurn90GmailClient
 };

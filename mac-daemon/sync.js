@@ -17,6 +17,7 @@ const { processTurn90CalendarFollowups } = require('./calendar-followups');
 const { runCalendarGapNudge } = require('./gap-nudger');
 const { syncTrelloBoard, syncNeedsApprovalToTrello } = require('./trello-sync');
 const { pollSocialResponder } = require('./social-responder');
+const { pollTurn90InboxForApprovals } = require('./turn90-email-triage');
 
 const STATE_FILE = path.join(__dirname, 'state.json');
 
@@ -907,6 +908,21 @@ setTimeout(() => {
     runSocialResponderPoll();
 }, 20_000);
 
+// Turn90 inbox (justin@turnninety.com ONLY) → Gemini triage → Reply-All draft staged on Trello "Needs Approval (1-Tap)".
+// Never auto-sends; single-flight guard lives in turn90-email-triage.js.
+async function runTurn90EmailTriage() {
+    try {
+        const res = await pollTurn90InboxForApprovals();
+        if (res && (res.staged || res.updated)) {
+            console.log(`[Turn90 Email Triage] Staged ${res.staged || 0} new / updated ${res.updated || 0} Reply-All draft(s) for 1-Tap approval.`);
+        }
+    } catch (e) {
+        console.error("[Turn90 Email Triage] Poll error:", e.message || e);
+    }
+}
+cron.schedule('*/5 * * * *', () => runTurn90EmailTriage());
+setTimeout(() => runTurn90EmailTriage(), 15_000);
+
 // Fast 20s poll for Trello 1-Tap Approvals ("Approved / Send" drags → instant execution & move to Done).
 const trelloApprovalPoll = setInterval(() => {
     syncNeedsApprovalToTrello({ executeInline: true }).catch((e) => {
@@ -922,6 +938,7 @@ console.log("- Routing Letterly voice notes (verbatim 5-lane router) every 15 mi
 console.log("- Daily Liturgy 7:00 ET · Training Brief weekdays 7:30 ET · Program L10 brief Tue 12:15 ET · Leadership L10 brief Wed 11:00 ET");
 console.log("- Important To-Do SMS nudges every 30 min, 8:30 AM–8:00 PM ET (toggle in AI CEO → More → Settings)");
 console.log("- 843 FC social responder (Bluesky + Instagram) every 4 minutes (first poll 20s after startup)");
+console.log("- Turn90 inbox -> Trello 1-Tap Reply-All triage every 5 minutes (justin@turnninety.com only)");
 
 try {
     const { startAgentWorker } = require('./agent-worker');
@@ -968,6 +985,7 @@ module.exports = {
     queueFridayAdminBrief,
     runFastReminderSync,
     runCenterOpsRollup,
+    runTurn90EmailTriage,
     syncWebCompletionsToAppleReminders,
     syncAppleCompletionsToSupabase
 };

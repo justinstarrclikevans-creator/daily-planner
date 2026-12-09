@@ -2102,6 +2102,7 @@ async function executeApprovedJob(job) {
     // 1. Auto-send email immediately upon approval
     if (
       currentJob.job_type === 'email_outreach' ||
+      currentJob.job_type === 'email_draft' ||
       (currentJob.job_type === 'task_assist' && payload.isEmail && payload.to)
     ) {
       const to = String(payload.to || '').trim();
@@ -2121,7 +2122,18 @@ async function executeApprovedJob(job) {
       }
 
       console.log(`[Agent Worker] Auto-sending approved Gmail to ${to}...`);
-      const sendRes = await sendGmailEmail({ to, subject, body });
+      const cc = String(payload.cc || '').trim();
+      const sendRes = await sendGmailEmail({
+        to,
+        subject,
+        body,
+        cc,
+        bcc: payload.bcc || '',
+        replyTo: payload.replyTo || '',
+        inReplyTo: payload.inReplyTo || '',
+        references: payload.references || '',
+        threadId: payload.threadId || '',
+      });
 
       if (!sendRes.ok) {
         const friendlyErr = sendRes.needsReauth
@@ -2151,13 +2163,14 @@ async function executeApprovedJob(job) {
             threadId: sendRes.threadId,
             tokenFile: sendRes.tokenFile,
             to,
+            ...(cc ? { cc } : {}),
             subject,
           },
           updated_at: nowIso,
         })
         .eq('id', currentJob.id);
 
-      console.log(`[Agent Worker] Sent Gmail (${sendRes.messageId}) to ${to}!`);
+      console.log(`[Agent Worker] Sent Gmail (${sendRes.messageId}) to ${to}${cc ? ` (CC: ${cc})` : ''}!`);
       return;
     }
 

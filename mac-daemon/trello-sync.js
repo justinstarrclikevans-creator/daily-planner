@@ -394,13 +394,14 @@ function emailParts(job) {
     if (job.job_type === 'rerun_coworker') {
         try {
             const r = require('./rerun').parseRerunEmailDraft(job);
-            if (r.isEmail) return { to: r.to, subject: r.subject, body: r.body };
+            if (r.isEmail) return { to: r.to, cc: String(r.cc || p.cc || '').trim(), subject: r.subject, body: r.body };
         } catch {
             /* fall through */
         }
     }
     return {
         to: String(p.to || p.recipientEmail || p.recipientName || '').trim(),
+        cc: String(p.cc || '').trim(),
         subject: String(p.subject || job.title || '').trim(),
         body: String(p.body || job.output_markdown || '').trim(),
     };
@@ -448,7 +449,16 @@ function approvalCardDesc(job) {
     const parts = [];
     if (isEmailJob(job)) {
         const e = emailParts(job);
-        parts.push(`**To:** ${e.to || '(no recipient yet)'}`, `**Subject:** ${e.subject || '(none)'}`, '', '---', '', e.body || '(empty draft)');
+        if (p.inboundFrom) parts.push(`**From:** ${p.inboundFrom}`);
+        if (p.inboundDate) parts.push(`**Received:** ${p.inboundDate}`);
+        parts.push(`**To:** ${e.to || '(no recipient yet)'}`);
+        if (e.cc) parts.push(`**CC (Reply All):** ${e.cc}`);
+        parts.push(`**Subject:** ${e.subject || '(none)'}`);
+        if (p.inboundSummary) parts.push(`**Summary:** ${p.inboundSummary}`);
+        if (p.inboundExcerpt) {
+            parts.push('', '**Inbound message:**', `> ${String(p.inboundExcerpt).slice(0, 2000).replace(/\n/g, '\n> ')}`);
+        }
+        parts.push('', '---', '', '**Drafted Reply:**', '', e.body || '(empty draft)');
     } else if (job.job_type === 'slack_message') {
         parts.push(`**Slack to:** ${p.recipientName || '(no recipient yet)'}`);
         if (p.filePath) parts.push(`**Attachment:** ${path.basename(String(p.filePath))}`);
@@ -584,7 +594,9 @@ function summarizeExecutedAction(job) {
     const p = job?.output_payload || {};
     if (res.action === 'slack_file_sent') return `${BOT_COMMENT_PREFIX} Uploaded ${res.filename || 'attachment'} to ${res.recipientName || res.channel || 'Slack'}.`;
     if (res.action === 'slack_sent') return `${BOT_COMMENT_PREFIX} Sent Slack message to ${res.recipientName || res.channel || 'recipient'}.`;
-    if (res.action === 'email_sent') return `${BOT_COMMENT_PREFIX} Sent email to ${res.to || 'recipient'}.`;
+    if (res.action === 'email_sent' || res.action === 'gmail_sent') {
+        return `${BOT_COMMENT_PREFIX} Sent email to ${res.to || 'recipient'}${res.cc ? ` (CC: ${res.cc})` : ''}.`;
+    }
     if (res.action === 'saved_to_notes') return `${BOT_COMMENT_PREFIX} Saved digest to Apple Notes.`;
     if (res.action === 'social_reply_sent') return `${BOT_COMMENT_PREFIX} Sent ${res.platform || 'social'} reply to ${res.recipient || 'sender'}.`;
     if (res.action === 'director_rule_approved') return `${BOT_COMMENT_PREFIX} Applied Center Ops coaching rule.`;
@@ -596,7 +608,7 @@ function editableFields(job) {
     const p = job.output_payload || {};
     if (isEmailJob(job)) {
         const e = emailParts(job);
-        return { subject: e.subject, body: e.body };
+        return { to: e.to, cc: e.cc, subject: e.subject, body: e.body };
     }
     if (job.job_type === 'slack_message') return { messageText: String(p.messageText || job.prompt || '') };
     if (job.job_type === 'director_rule_proposal') return { ruleText: String(p.ruleText || '') };
@@ -619,6 +631,10 @@ async function applyCommentToJob(sb, job, commentText) {
                 job.job_type === 'social_reply'
                     ? `\nThis is an 843 FC social media reply to this inbound message: """${String(p.inboundText || job.prompt || '').slice(0, 1500)}"""\nKeep it 1–3 short, warm, plain sentences with no hashtags. Never use sponsor, sponsors, sponsored, sponsorship, sponsorships, or backline (say "community support" or "player scholarships"). Never invent times, addresses, or dates. If replyText is empty, write it from Justin's feedback.`
                     : ''
+            }${
+                isEmailJob(job) && p.inboundExcerpt
+                    ? `\nThis is an email reply. The inbound email it replies to (read-only context, do not edit): """${String(p.inboundExcerpt).slice(0, 2000)}"""\n"to" and "cc" are comma-separated email address lists. If Justin asks to remove CC recipients, return "cc" as an empty string "" (or with only the remaining addresses).`
+                    : ''
             }
 
 Current draft fields (JSON):
@@ -636,6 +652,8 @@ Return ONLY JSON with exactly the same keys: ${Object.keys(fields).join(', ')}.`
             if (parsed && typeof parsed === 'object') {
                 revised = {};
                 for (const k of Object.keys(fields)) if (typeof parsed[k] === 'string' && parsed[k].trim()) revised[k] = parsed[k].trim();
+                // CC may be intentionally cleared to "" when Justin asks to drop CC recipients.
+                if (isEmailJob(job) && typeof parsed.cc === 'string' && !parsed.cc.trim() && fields.cc) revised.cc = '';
                 if (!Object.keys(revised).length) revised = null;
             }
         } catch (e) {
@@ -646,13 +664,14 @@ Return ONLY JSON with exactly the same keys: ${Object.keys(fields).join(', ')}.`
     const patch = { updated_at: nowIso };
     if (revised) {
         if (isEmailJob(job)) {
-            if (revised.subject) p.subject = revised.subject;
-            if (revised.body) p.body = revised.body;
-            if (job.job_type === 'rerun_coworker') {
-                const to = emailParts(job).to;
-                p.to = to;
-                patch.output_markdown = `**To:** ${to}\n**Subject:** ${p.subject}\n\n---\n\n${p.body}`;
-            }
+            const current = emailParts(job);
+            if (revised.to) p.to = revised.to;
+            else if (job.job_type === 'rerun_coworker' || p.to) p.to = current.to;
+            if (typeof revised.cc === 'string') p.cc = revised.cc;
+            else if (current.cc) p.cc = current.cc;
+            p.subject = revised.subject || current.subject;
+            p.body = revised.body || current.body;
+            patch.output_markdown = `**To:** ${p.to || current.to}${p.cc ? `\n**CC:** ${p.cc}` : ''}\n**Subject:** ${p.subject}\n\n---\n\n${p.body}`;
         } else if (job.job_type === 'slack_message') {
             p.messageText = revised.messageText || p.messageText;
             patch.output_markdown = `**Slack DM to:** ${p.recipientName || '_(no recipient yet)_'}${

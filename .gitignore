@@ -23,3 +23,6 @@ mac-daemon/fallback-*.json
 
 # 843 FC social responder runtime state (processed IDs, per-sender caps, refreshed IG token)
 mac-daemon/social-responder-state.json
+
+# Turn90 inbox → Trello 1-Tap triage runtime state (processed Gmail message IDs)
+mac-daemon/turn90-email-triage-state.json
