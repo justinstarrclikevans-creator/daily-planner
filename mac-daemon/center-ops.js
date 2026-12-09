@@ -722,19 +722,52 @@ function dedupeFlagIds(flags) {
     return flags;
 }
 
+/** Collect normalized names of actively enrolled participants (no Program Exit Date) from dashboard tables. */
+function collectActiveRosterNames(sections) {
+    const names = new Set();
+    for (const s of sections) {
+        if (!/First Shift Active Dashboard|Reentry Navigation Active Dashboard|Active RN Caseload Dashboard|Active Pre-Release Roster|Part 2 — Kat's Community Caseload/i.test(s.title)) {
+            continue;
+        }
+        for (const r of parseTable(s.lines)) {
+            const raw = String(r.Name || '').trim();
+            if (!raw || /^(?:—|-|none)$/i.test(raw)) continue;
+            names.add(normName(raw));
+        }
+    }
+    return names;
+}
+
 /** Parse one center's Markdown report into structured exception flags (before overrides). */
 function parseCenterReport(center, md, reportDate) {
-    if (center.key === 'prison') {
-        return { flags: dedupeFlagIds(parsePrisonReport(center, md)), briefcaseSummary: [] };
-    }
     const sections = splitSections(md);
-    const flags = [];
-    const { flags: dashFlags, activeNames } = parseDashboardFlags(center, sections, reportDate);
-    flags.push(...dashFlags);
-    flags.push(...parseOperationalFlagSections(center, sections, reportDate));
-    flags.push(...parseRnFlagBullets(center, sections));
-    flags.push(...parseSkillCatStalls(center, sections, activeNames));
-    return { flags: dedupeFlagIds(flags), briefcaseSummary: parseBriefcaseSummary(sections) };
+    const activeNameSet = collectActiveRosterNames(sections);
+    let flags;
+    if (center.key === 'prison') {
+        flags = parsePrisonReport(center, md);
+    } else {
+        flags = [];
+        const { flags: dashFlags, activeNames } = parseDashboardFlags(center, sections, reportDate);
+        flags.push(...dashFlags);
+        flags.push(...parseOperationalFlagSections(center, sections, reportDate));
+        flags.push(...parseRnFlagBullets(center, sections));
+        flags.push(...parseSkillCatStalls(center, sections, activeNames));
+    }
+    if (activeNameSet.size > 0) {
+        flags = flags
+            .map((f) => {
+                if (f.category === 'zero_points') return f;
+                const people = f.people.filter(
+                    (p) => /\bactive pre-release participant/i.test(p.name) || activeNameSet.has(normName(p.name))
+                );
+                return { ...f, people };
+            })
+            .filter((f) => f.people.length > 0);
+    }
+    return {
+        flags: dedupeFlagIds(flags),
+        briefcaseSummary: center.key === 'prison' ? [] : parseBriefcaseSummary(sections),
+    };
 }
 
 function reportPathFor(center, reportDate) {
@@ -831,11 +864,15 @@ function loadAllCenterFlags(reportDate) {
     return CENTERS.map((c) => loadCenterFlags(c.key, reportDate));
 }
 
-/** Redacted report text for Q&A grounding (no SSN rows). */
+/** Redacted report text for Q&A grounding (no SSN rows, no exited-participant tables). */
 function getCenterReportContext(centerKey, reportDate, maxChars = 30000) {
     const center = getCenter(centerKey);
     if (!center || !reportDate) return '';
-    return clip(redactReportPii(readCenterReportMarkdown(center, reportDate)), maxChars);
+    const cleaned = redactReportPii(readCenterReportMarkdown(center, reportDate))
+        .replace(/### Previous Week Exits[\s\S]*?(?=\n## |\n---|\n### |$)/gi, '')
+        .replace(/## 1d\. Pre-Release Exit Outcomes[\s\S]*?(?=\n---|\n# |$)/gi, '');
+    const directive = '[Active-Only Rule: Only give feedback on actively enrolled participants listed in the Active Dashboards below (those with no Program Exit Date).]\n\n';
+    return clip(`${directive}${cleaned}`, maxChars);
 }
 
 // ---------------------------------------------------------------------------

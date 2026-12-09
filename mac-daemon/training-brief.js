@@ -336,11 +336,32 @@ function fetchDropboxClassroomFeedback(limit = 4) {
     }
 }
 
+function fetchActiveRecordIdsFromBriefcaseReport() {
+    try {
+        if (!fs.existsSync(ACTIVE_BRIEFCASE_REPORT_PATH)) return null;
+        const md = fs.readFileSync(ACTIVE_BRIEFCASE_REPORT_PATH, 'utf8');
+        const ids = new Set();
+        const re = /^\|\s*(\d{4,7})\s*\|/gm;
+        let m;
+        while ((m = re.exec(md)) !== null) ids.add(m[1]);
+        return ids.size > 0 ? ids : null;
+    } catch {
+        return null;
+    }
+}
+
 function fetchCaseFeedbackCache(limit = 15) {
     try {
         if (!fs.existsSync(CASE_FEEDBACK_CACHE)) return [];
         const data = JSON.parse(fs.readFileSync(CASE_FEEDBACK_CACHE, 'utf8'));
-        const entries = Array.isArray(data) ? data.map((v, i) => [String(i), v]) : Object.entries(data || {});
+        const activeIds = fetchActiveRecordIdsFromBriefcaseReport();
+        let entries = Array.isArray(data) ? data.map((v, i) => [String(i), v]) : Object.entries(data || {});
+        if (activeIds) {
+            entries = entries.filter(([k]) => {
+                const rid = String(k || '').split(':')[0];
+                return !/^\d{4,7}$/.test(rid) || activeIds.has(rid);
+            });
+        }
         // Prefer entries mentioning the most recent note dates
         const dated = entries.map(([k, v]) => {
             const text = typeof v === 'string' ? v : JSON.stringify(v);
