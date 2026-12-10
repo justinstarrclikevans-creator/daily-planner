@@ -571,4 +571,16 @@ async function pollTurn90InboxForApprovals() {
     }
 }
 
-module.exports = { pollTurn90InboxForApprovals, shouldSkipTurn90AutoReply, computeReplyAllHeaders };
+module.exports = {
+    pollTurn90InboxForApprovals,
+    shouldSkipTurn90AutoReply,
+    computeReplyAllHeaders,
+    // Shared MIME/header helpers (reused by turn90-followup-nudger.js)
+    getHeader,
+    parseAddressList,
+    formatAddress,
+    senderEmail,
+    isExcludedAddress,
+    extractPlainText,
+    parseJsonLoose,
+};

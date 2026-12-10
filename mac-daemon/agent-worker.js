@@ -25,6 +25,7 @@ const { generateFridayAdminBrief } = require('./friday-admin-brief');
 const { sendApprovedSocialReply, BANNED_TERMS_RE: SOCIAL_BANNED_TERMS_RE } = require('./social-responder');
 const { handleKnowledgePromoteDraft, executeKnowledgePromote, fixSttSpellings } = require('./knowledge-promote');
 const { runCodeChangeJob, approveCodeChangeJob, estimateCodeChangeCredits } = require('./code-runner');
+const { isAppSumoScoutJob } = require('./trello-sync');
 const { execFileSync } = require('child_process');
 const {
   todayEastern,
@@ -844,6 +845,152 @@ function isAutoExecutableWithoutExternalSend(job) {
   const payload = job.output_payload || {};
   if (payload.isEmail || payload.isSlack || payload.isSocialReply) return false;
   return true;
+}
+
+// ---------------------------------------------------------------------------
+// AppSumo Build-vs-Buy Scout → queued Claude Code builds
+// ---------------------------------------------------------------------------
+const APPSUMO_TARGET_REPOS = new Set(['todo', 'turn90', 'synapse', 'liturgy']);
+
+/** Deterministic fallback: `- **<Name>** ...` bullets under the **Build Free With Claude Code** heading. */
+function parseAppSumoBuildsFromMarkdown(markdown) {
+  const text = String(markdown || '');
+  const start = text.search(/\*\*Build Free With Claude Code\*\*/i);
+  if (start === -1) return [];
+  const headingLine = text.slice(start).split('\n')[0];
+  // Same-line "None" / "None today" after the heading → nothing to build.
+  if (/\*\*Build Free With Claude Code\*\*\s*[:—–-]?\s*_?none(\s+today)?\.?_?\s*$/i.test(headingLine)) return [];
+  const lines = text.slice(start).split('\n').slice(1);
+  const builds = [];
+  let current = null;
+  for (const line of lines) {
+    // Stop at the next markdown heading / standalone bold section heading / horizontal rule.
+    if (/^\s*(#{1,6}\s|\*\*[^*]+\*\*\s*:?\s*$|-{3,}\s*$)/.test(line)) break;
+    if (!current && /^\s*([-*]\s+)?_?none(\s+today)?\.?_?\s*$/i.test(line)) return [];
+    const bullet = line.match(/^\s*[-*]\s+\*\*(.+?)\*\*\s*[:—–-]?\s*(.*)$/);
+    if (bullet) {
+      const name = bullet[1].trim();
+      if (/^none(\s+today)?\.?$/i.test(name)) return [];
+      current = { name, title: name, targetRepo: 'todo', spec: [name, bullet[2].trim()].filter(Boolean).join(': ') };
+      builds.push(current);
+    } else if (current && line.trim()) {
+      current.spec += `\n${line.trim()}`;
+    }
+  }
+  return builds;
+}
+
+async function extractAppSumoBuilds(job) {
+  const markdown = String(job.output_markdown || '');
+  const feedback = String(job.revision_feedback || '').trim();
+  const prompt = `You read an AppSumo Build-vs-Buy Scout report and extract ONLY the items listed under "Build Free With Claude Code" that Justin wants built.
+${feedback ? `Justin's feedback on this card (apply it — drop, add, or modify items accordingly):\n"""${feedback.slice(-4000)}"""\n` : ''}
+For each item return:
+- "name": the item name as written.
+- "title": a short build title (under 80 characters).
+- "targetRepo": one of "todo", "turn90", "synapse", "liturgy":
+  - "todo" for mac-daemon, render-webapp, Gmail, Trello, Slack HQ, or 843 FC tools/scripts.
+  - "turn90" for Turn90 First Shift / Apricot / supervision reports / classroom evals.
+  - "synapse" for the SYNAPSE mobile/Expo app.
+  - "liturgy" for LiturgyApp.
+- "spec": a complete, self-contained build spec for Claude Code (what to build, where, acceptance criteria), using only facts from the report.
+If the section says "None" / "None today" or has no items, return {"builds": []}.
+
+Return ONLY JSON: { "builds": [{ "name": "...", "title": "...", "targetRepo": "todo|turn90|synapse|liturgy", "spec": "..." }] }
+
+REPORT:
+"""${markdown.slice(0, 20000)}"""`;
+
+  try {
+    const res = await callGeminiWithRetry(
+      { model: 'gemini-3.8-flash', contents: prompt, config: { temperature: 0.1, responseMimeType: 'application/json' } },
+      2
+    );
+    const parsed = parseJsonFromGemini(res?.text || '');
+    if (parsed && Array.isArray(parsed.builds)) {
+      return parsed.builds
+        .filter((b) => b && String(b.spec || '').trim() && String(b.title || b.name || '').trim())
+        .map((b) => {
+          const name = String(b.name || b.title).trim();
+          return {
+            name,
+            title: String(b.title || name).trim(),
+            targetRepo: APPSUMO_TARGET_REPOS.has(b.targetRepo) ? b.targetRepo : 'todo',
+            spec: String(b.spec).trim(),
+          };
+        });
+    }
+    console.warn('[Agent Worker] AppSumo build extraction returned unusable JSON — using markdown fallback.');
+  } catch (err) {
+    console.warn('[Agent Worker] AppSumo build extraction failed — using markdown fallback:', err?.message || err);
+  }
+  return parseAppSumoBuildsFromMarkdown(markdown);
+}
+
+async function queueAppSumoScoutBuilds(currentJob) {
+  const builds = await extractAppSumoBuilds(currentJob);
+  if (builds.length === 0) {
+    await markJobExecuted(currentJob.id, { action: 'appsumo_acknowledged', queuedCount: 0 });
+    return;
+  }
+
+  // Idempotency: if this scout card already spawned code_change jobs, report those instead of re-inserting.
+  const { data: existing, error: existingErr } = await supabase
+    .from('agent_jobs')
+    .select('id, title')
+    .eq('job_type', 'code_change')
+    .eq('output_payload->>sourceJobId', String(currentJob.id));
+  if (existingErr) throw new Error(existingErr.message);
+
+  let queuedTitles;
+  let spawnedJobIds;
+  if (existing && existing.length) {
+    queuedTitles = existing.map((j) => j.title);
+    spawnedJobIds = existing.map((j) => j.id);
+  } else {
+    const nowIso = new Date().toISOString();
+    const rows = builds.map((b) => {
+      const targetRepo = b.targetRepo || 'todo';
+      return {
+        id: crypto.randomUUID(),
+        venture_id: currentJob.venture_id || null,
+        project_id: currentJob.project_id || null,
+        agent_role: 'builder',
+        job_type: 'code_change',
+        title: `AppSumo Build: ${b.title}`.slice(0, 180),
+        prompt: b.spec,
+        status: 'queued',
+        output_payload: {
+          targetRepo,
+          verbatimSpec: b.spec,
+          pushOnApprove: true,
+          source: 'appsumo_scout',
+          sourceJobId: currentJob.id,
+          buildName: b.name,
+          creditEstimate: estimateCodeChangeCredits({
+            title: b.title,
+            prompt: b.spec,
+            output_payload: { targetRepo, verbatimSpec: b.spec },
+          }),
+        },
+        created_at: nowIso,
+        updated_at: nowIso,
+      };
+    });
+    const { error: insErr } = await supabase.from('agent_jobs').insert(rows);
+    if (insErr) throw new Error(insErr.message);
+    queuedTitles = rows.map((r) => r.title);
+    spawnedJobIds = rows.map((r) => r.id);
+  }
+
+  await markJobExecuted(currentJob.id, {
+    action: 'appsumo_builds_queued',
+    queuedCount: queuedTitles.length,
+    queuedTitles,
+    spawnedJobIds,
+  });
+  console.log(`[Agent Worker] AppSumo Scout: queued ${queuedTitles.length} Claude Code build(s) from job ${currentJob.id}.`);
+  setImmediate(() => drainAgentJobs().catch(() => {}));
 }
 
 async function markJobExecuted(jobId, execution_result) {
@@ -2358,10 +2505,22 @@ async function executeApprovedJob(job) {
         return;
       }
 
+      // 4a. AppSumo Build-vs-Buy Scout: queue a Claude Code build per selected item (never Apple Notes).
+      if (isAppSumoScoutJob(currentJob)) {
+        await queueAppSumoScoutBuilds(currentJob);
+        return;
+      }
+
+      // Other non-email rerun deliverables: Apple Notes only for SYNAPSE/book content or an explicit opt-in.
+      const isBookDeliverable = /\b(synapse|book|chapter)\b/i.test(currentJob.title || '');
+      if (!isBookDeliverable && payload.saveToAppleNotes !== true) {
+        await markJobExecuted(currentJob.id, { action: 'acknowledged', source: 'rerun_coworker' });
+        return;
+      }
       const savedNote = await saveDeliverableNote({
         title: currentJob.title,
         content: currentJob.output_markdown,
-        folder: /\b(synapse|book|chapter)\b/i.test(currentJob.title || '') ? 'SYNAPSE Book' : 'AI CEO / Rerun',
+        folder: isBookDeliverable ? 'SYNAPSE Book' : 'AI CEO / Rerun',
         source: 'rerun',
       });
       await markJobExecuted(currentJob.id, {

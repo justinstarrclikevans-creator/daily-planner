@@ -12,12 +12,12 @@ const { getRecentLetterlyNotes } = require('./letterly');
 const { processLetterlyNotes, getProcessedIds } = require('./letterly-router');
 const { todayEastern } = require('./vault-notes');
 const { CLASSROOM_CENTERS, previousClassDateEastern } = require('./training-brief');
-const { runTodoNudge } = require('./todo-nudger');
 const { processTurn90CalendarFollowups } = require('./calendar-followups');
 const { runCalendarGapNudge } = require('./gap-nudger');
 const { syncTrelloBoard, syncNeedsApprovalToTrello } = require('./trello-sync');
 const { pollSocialResponder } = require('./social-responder');
 const { pollTurn90InboxForApprovals } = require('./turn90-email-triage');
+const { pollTurn90FollowupNudges } = require('./turn90-followup-nudger');
 
 const STATE_FILE = path.join(__dirname, 'state.json');
 
@@ -880,10 +880,6 @@ cron.schedule('15 12 * * 2', () => queueL10Brief('program'), { timezone: 'Americ
 // Leadership L10 Brief — Wednesdays 11:00 AM Eastern (1 hr before 12:00–13:30 Leadership L10)
 cron.schedule('0 11 * * 3', () => queueL10Brief('leadership'), { timezone: 'America/New_York' });
 
-// Important To-Do SMS nudges — every 30 min, 8:30 AM–8:00 PM Eastern (window enforced in todo-nudger.js;
-// toggle via agent_settings.sms_nudges_enabled; max 1 nudge/task/day + 2h minimum gap between texts)
-cron.schedule('*/30 8-20 * * *', () => runTodoNudge(), { timezone: 'America/New_York' });
-
 // Calendar gap nudges — every 20 min, Mon–Fri 8:30 AM–5:30 PM Eastern (window, 2/day cap and 2.5h spacing
 // enforced in gap-nudger.js). Posts ONE calm card to #justin-hq when there's a >= 20 min free pocket.
 cron.schedule('*/20 8-17 * * 1-5', async () => {
@@ -923,6 +919,20 @@ async function runTurn90EmailTriage() {
 cron.schedule('*/5 * * * *', () => runTurn90EmailTriage());
 setTimeout(() => runTurn90EmailTriage(), 15_000);
 
+// NudgeForMe — Turn90 sent mail (justin@turnninety.com ONLY) with no reply after 3–14 days → follow-up draft
+// staged on Trello "Needs Approval (1-Tap)". Never auto-sends; single-flight guard lives in turn90-followup-nudger.js.
+async function runTurn90FollowupNudger() {
+    try {
+        const res = await pollTurn90FollowupNudges();
+        if (res && res.staged) {
+            console.log(`[Turn90 NudgeForMe] Staged ${res.staged} follow-up draft(s) for 1-Tap approval.`);
+        }
+    } catch (e) {
+        console.error("[Turn90 NudgeForMe] Poll error:", e.message || e);
+    }
+}
+cron.schedule('40 8,13 * * 1-5', () => runTurn90FollowupNudger(), { timezone: 'America/New_York' });
+
 // Fast 20s poll for Trello 1-Tap Approvals ("Approved / Send" drags → instant execution & move to Done).
 const trelloApprovalPoll = setInterval(() => {
     syncNeedsApprovalToTrello({ executeInline: true }).catch((e) => {
@@ -936,9 +946,9 @@ console.log("- Syncing active Apple Reminders and web completions every 1 minute
 console.log("- Checking Emails and Slack & Huddle Summaries once an hour");
 console.log("- Routing Letterly voice notes (verbatim 5-lane router) every 15 minutes");
 console.log("- Daily Liturgy 7:00 ET · Training Brief weekdays 7:30 ET · Program L10 brief Tue 12:15 ET · Leadership L10 brief Wed 11:00 ET");
-console.log("- Important To-Do SMS nudges every 30 min, 8:30 AM–8:00 PM ET (toggle in AI CEO → More → Settings)");
 console.log("- 843 FC social responder (Bluesky + Instagram) every 4 minutes (first poll 20s after startup)");
 console.log("- Turn90 inbox -> Trello 1-Tap Reply-All triage every 5 minutes (justin@turnninety.com only)");
+console.log("- Turn90 NudgeForMe unanswered sent-email follow-ups weekdays 8:40 & 13:40 ET");
 
 try {
     const { startAgentWorker } = require('./agent-worker');
@@ -986,6 +996,7 @@ module.exports = {
     runFastReminderSync,
     runCenterOpsRollup,
     runTurn90EmailTriage,
+    runTurn90FollowupNudger,
     syncWebCompletionsToAppleReminders,
     syncAppleCompletionsToSupabase
 };

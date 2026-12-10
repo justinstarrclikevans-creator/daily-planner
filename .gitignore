@@ -26,3 +26,6 @@ mac-daemon/social-responder-state.json
 
 # Turn90 inbox → Trello 1-Tap triage runtime state (processed Gmail message IDs)
 mac-daemon/turn90-email-triage-state.json
+
+# Turn90 NudgeForMe runtime state (processed sent-message IDs)
+mac-daemon/turn90-followup-nudger-state.json

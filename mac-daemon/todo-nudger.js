@@ -82,11 +82,12 @@ function getNudgeState(today) {
 }
 
 async function isNudgingEnabled() {
+    // SMS nudges are OFF by default: require BOTH the env opt-in and an explicit agent_settings opt-in.
+    if (process.env.ENABLE_SMS_NUDGES !== 'true') return false;
     if (!supabase) return false;
-    // select('*') so a missing sms_nudges_enabled column (pre-migration) still defaults to enabled.
     const { data, error } = await supabase.from('agent_settings').select('*').eq('id', 'default').maybeSingle();
-    if (error || !data) return true;
-    return data.sms_nudges_enabled !== false;
+    if (error) return false;
+    return data?.sms_nudges_enabled === true;
 }
 
 function derivePriority(row) {

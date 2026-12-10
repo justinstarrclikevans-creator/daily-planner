@@ -376,6 +376,14 @@ async function ensureApprovalLists(creds, map, boardId) {
     return out;
 }
 
+/** AppSumo Build-vs-Buy Scout deliverable (inbound rerun_coworker card with "Build Free With Claude Code" items). */
+function isAppSumoScoutJob(job) {
+    return (
+        job?.job_type === 'rerun_coworker' &&
+        (/appsumo/i.test(job.title || '') || /\*\*Build Free With Claude Code\*\*/i.test(job.output_markdown || ''))
+    );
+}
+
 function isEmailJob(job) {
     const p = job.output_payload || {};
     if (['email_draft', 'email_outreach'].includes(job.job_type) || p.isEmail) return true;
@@ -535,7 +543,9 @@ function approvalCardDesc(job) {
     const footer = [
         '',
         '---',
-        'Move to **Approved / Send** to approve · Archive to reject · Comment to revise the draft.',
+        isAppSumoScoutJob(job)
+            ? 'Move to **Approved / Send** to queue Claude Code build(s) for the "Build Free With Claude Code" item(s) · Comment first to narrow/edit what gets built · Archive to skip.'
+            : 'Move to **Approved / Send** to approve · Archive to reject · Comment to revise the draft.',
         `jobId: ${job.id}`,
     ].join('\n');
     let body = parts.join('\n');
@@ -601,6 +611,10 @@ function summarizeExecutedAction(job) {
     if (res.action === 'social_reply_sent') return `${BOT_COMMENT_PREFIX} Sent ${res.platform || 'social'} reply to ${res.recipient || 'sender'}.`;
     if (res.action === 'director_rule_approved') return `${BOT_COMMENT_PREFIX} Applied Center Ops coaching rule.`;
     if (res.action === 'blog_published') return `${BOT_COMMENT_PREFIX} Published post${p.slug ? ` (/blog/${p.slug})` : ''}.`;
+    if (res.action === 'appsumo_builds_queued') {
+        return `${BOT_COMMENT_PREFIX} Queued ${res.queuedCount || 1} Claude Code build(s): ${(res.queuedTitles || []).join(', ')}. Finished diff(s) will land in Needs Approval (1-Tap) for commit.`;
+    }
+    if (res.action === 'appsumo_acknowledged' || res.action === 'acknowledged') return `${BOT_COMMENT_PREFIX} Marked reviewed.`;
     return `${BOT_COMMENT_PREFIX} Executed (${res.action || 'done'}).`;
 }
 
@@ -614,6 +628,8 @@ function editableFields(job) {
     if (job.job_type === 'director_rule_proposal') return { ruleText: String(p.ruleText || '') };
     if (job.job_type === 'social_reply') return { replyText: String(p.replyText || '') };
     if (job.job_type === 'blog_post' || job.job_type === 'social_schedule') return { title: String(p.title || job.title || ''), excerpt: String(p.excerpt || '') };
+    // Non-email rerun_coworker deliverables (incl. AppSumo Scout): revise the markdown body in place.
+    if (job.job_type === 'rerun_coworker') return { output_markdown: String(job.output_markdown || '') };
     return null;
 }
 
@@ -634,6 +650,10 @@ async function applyCommentToJob(sb, job, commentText) {
             }${
                 isEmailJob(job) && p.inboundExcerpt
                     ? `\nThis is an email reply. The inbound email it replies to (read-only context, do not edit): """${String(p.inboundExcerpt).slice(0, 2000)}"""\n"to" and "cc" are comma-separated email address lists. If Justin asks to remove CC recipients, return "cc" as an empty string "" (or with only the remaining addresses).`
+                    : ''
+            }${
+                isAppSumoScoutJob(job)
+                    ? '\nThis is an AppSumo Build-vs-Buy Scout card. Update the "Build Free With Claude Code" items to keep, remove, or modify the build specs according to Justin\'s comment so only what Justin wants built remains under "Build Free With Claude Code".'
                     : ''
             }
 
@@ -683,6 +703,9 @@ Return ONLY JSON with exactly the same keys: ${Object.keys(fields).join(', ')}.`
             if (sr.hasBannedTerms(text)) text = sr.sanitizeBannedTerms(text);
             p.replyText = text;
             patch.output_markdown = sr.buildSocialReplyMarkdown(p);
+        } else if (job.job_type === 'rerun_coworker' && typeof revised.output_markdown === 'string') {
+            // Non-email rerun deliverable (incl. AppSumo Scout): approvalCardDesc() renders output_markdown.
+            patch.output_markdown = revised.output_markdown;
         } else {
             Object.assign(p, revised);
         }
@@ -949,6 +972,7 @@ module.exports = {
     syncNeedsApprovalToTrello,
     approveAndExecuteJob,
     isTrelloApprovalSyncConfigured,
+    isAppSumoScoutJob,
     BRIEF_JOB_TYPES,
     APPROVAL_LISTS,
     JOB_ID_RE,
