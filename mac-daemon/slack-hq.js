@@ -97,6 +97,7 @@ const lazy = {
     trelloSync: () => require('./trello-sync'),
     rerun: () => require('./rerun'),
     centerOps: () => require('./center-ops'),
+    remio: () => require('./remio-vault'),
 };
 
 // ---------------------------------------------------------------------------
@@ -2409,11 +2410,14 @@ async function getStaffDirectory() {
 }
 
 const INTENT_SCHEMA_HINT = `{
-  "intent": "complete_task" | "add_task" | "schedule_solo" | "schedule_meeting" | "chat",
+  "intent": "complete_task" | "add_task" | "schedule_solo" | "schedule_meeting" | "ask_vault" | "clip_url" | "chat",
   "taskIds": ["<id of open task(s) to complete>"],
   "newTasks": [{ "title": "Imperative action sentence", "areaId": "coding|emails|slack|calls|admin|research|writing|personal|other|null", "dueIso": "ISO-8601 with offset or null" }],
   "schedule": { "taskId": "<existing open task id or null>", "title": "task title if new", "startIso": "ISO-8601 with America/New_York offset", "durationMinutes": 30 },
   "meeting": { "summary": "Meeting title", "startIso": "ISO-8601 with America/New_York offset", "durationMinutes": 30, "attendeeEmails": ["staff@turnninety.com"], "location": "", "description": "" },
+  "vaultQuery": "question to answer from his Remio Vault (ask_vault only)",
+  "url": "https://… (clip_url only)",
+  "note": "optional note to save with the clip",
   "reply": "One short sentence to Justin (always required)"
 }`;
 
@@ -2436,6 +2440,8 @@ Intents:
 - add_task: he wants something added to his to-do list → newTasks (titles as active imperative sentences; no "!" characters).
 - schedule_solo: he wants to block time for himself / put a task on his calendar (no other people invited) → schedule.
 - schedule_meeting: he wants a meeting WITH other people → meeting. attendeeEmails ONLY from the directory below or emails he typed; never invent emails.
+- ask_vault: he asks what his own notes/docs/SOPs/clipped pages/Slack huddles say, or to look something up / recall something ("what did we decide in the huddle about…", "find my SOP on…") → vaultQuery.
+- clip_url: he wants a web page saved/clipped/bookmarked for later → url (exactly as he typed it) and optional note.
 - chat: anything else → just "reply".
 
 Rules: resolve relative dates/times ("tomorrow at 2", "next Tuesday") in America/New_York and output ISO-8601 with the correct offset. Default durationMinutes 30. If no time was given for a schedule intent, pick the next reasonable working-hour slot (9:00–17:00 ET, weekdays) and say so in "reply".
@@ -2616,8 +2622,206 @@ async function runIntent(intent, text, ctx) {
             return;
         }
 
+        case 'ask_vault': {
+            const q = String(intent.vaultQuery || text).trim();
+            await answerFromVault(channel, threadTs, q);
+            return;
+        }
+
+        case 'clip_url': {
+            const url = String(intent.url || '').trim() || (text.match(/https?:\/\/[^>\s|]+/) || [])[0];
+            if (!url) {
+                await reply(channel, threadTs, `🤔 I couldn't find a URL to clip. ${replyText}`.trim());
+                return;
+            }
+            await clipUrlForHq(channel, threadTs, url, String(intent.note || '').trim());
+            return;
+        }
+
         default:
             await reply(channel, threadTs, replyText || "🤔 I'm not sure what to do with that. Try “todos”, “add …”, “done with …”, or “schedule …”.");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Remio Vault (local knowledge base: files, clipped pages, Slack huddles)
+// ---------------------------------------------------------------------------
+const REMIO_DROP_EXTS = new Set(['.pdf', '.docx', '.md', '.txt']);
+const REMIO_MAX_DROP_BYTES = 15 * 1024 * 1024;
+
+function formatBytes(n) {
+    const v = Number(n) || 0;
+    if (v >= 1024 * 1024) return `${(v / (1024 * 1024)).toFixed(1)} MB`;
+    if (v >= 1024) return `${Math.round(v / 1024)} KB`;
+    return `${v} B`;
+}
+
+function formatVaultStats(stats) {
+    const labels = { file: '📄 Files', web: '🌐 Clipped pages', huddle: '🎧 Huddles' };
+    const typeLines = Object.entries(stats.byType || {}).map(
+        ([type, v]) => `• ${labels[type] || type}: ${v.documents.toLocaleString()} (${v.words.toLocaleString()} words)`
+    );
+    const last = stats.lastSync;
+    const lastLine = last?.finishedAt ? `Last full sync: ${formatEt(last.finishedAt)} ET` : stats.lastIndexedAt ? `Last indexed: ${formatEt(stats.lastIndexedAt)} ET` : 'Not indexed yet';
+    return [
+        '*🗄️ Remio Vault*',
+        `${stats.documents.toLocaleString()} documents · ${stats.chunks.toLocaleString()} chunks · ${formatBytes(stats.dbBytes)}`,
+        ...typeLines,
+        `_${lastLine} · drop files in ~/Desktop/Remio or here_`,
+    ].join('\n');
+}
+
+function formatVaultSource(s) {
+    const label = escapeMrkdwn(clip(s.title || 'Untitled', 120));
+    const where = String(s.pathOrUrl || '');
+    if (/^https?:\/\//i.test(where)) return `[${s.n}] <${where}|${label}>`;
+    const shortPath = where.replace(/^\/Users\/justinevans\//, '~/');
+    return `[${s.n}] ${label}${shortPath ? ` — \`${escapeMrkdwn(clip(shortPath, 120))}\`` : ''}`;
+}
+
+async function answerFromVault(channel, threadTs, question) {
+    if (!question) {
+        await reply(channel, threadTs, '🤔 What should I look up in your Remio Vault?');
+        return;
+    }
+    const { answer, sources } = await lazy.remio().askVault(question);
+    const sourceLines = sources.map(formatVaultSource).join('\n');
+    const answerText = clip(answer, SECTION_TEXT_LIMIT);
+    const blocks = [mrkdwnSection(answerText)];
+    if (sourceLines) blocks.push(contextBlock(clip(`*Sources*\n${sourceLines}`, SECTION_TEXT_LIMIT)));
+    await reply(channel, threadTs, `🗄️ ${answer}`, blocks);
+}
+
+async function clipUrlForHq(channel, threadTs, url, note = '') {
+    const cleanUrl = String(url).replace(/&amp;/g, '&');
+    try {
+        const res = await lazy.remio().clipUrlToVault(cleanUrl, { note });
+        await reply(
+            channel,
+            threadTs,
+            `📎 Clipped *${escapeMrkdwn(res.title)}* into your Remio Vault (${res.wordCount.toLocaleString()} words).${note ? `\n📝 ${escapeMrkdwn(clip(note, 300))}` : ''}`
+        );
+    } catch (e) {
+        await reply(channel, threadTs, `⚠️ Couldn't clip ${cleanUrl}: ${clip(e.message || String(e), 300)}`);
+    }
+}
+
+/** Direct (no-LLM) Remio commands. Returns true when handled. */
+async function handleRemioCommand(channel, threadTs, text) {
+    if (/^(?:remio|vault)(?:\s+stats)?$/i.test(text)) {
+        await reply(channel, threadTs, formatVaultStats(lazy.remio().getVaultStats()));
+        return true;
+    }
+    if (/^(?:remio|vault)\s+sync$/i.test(text)) {
+        await reply(channel, threadTs, '🔄 Syncing your Remio Vault…');
+        const res = await lazy.remio().runRemioSync();
+        const f = res.files || {};
+        const h = res.huddles || {};
+        const lines = [
+            `✅ Remio sync done in ${Math.round((res.durationMs || 0) / 1000)}s`,
+            f.error
+                ? `• Files: ⚠️ ${escapeMrkdwn(clip(f.error, 200))}`
+                : `• Files: ${f.indexed || 0} indexed · ${f.unchanged || 0} unchanged · ${f.pruned || 0} pruned${f.failed ? ` · ${f.failed} failed` : ''}`,
+            h.error
+                ? `• Huddles: ⚠️ ${escapeMrkdwn(clip(h.error, 200))}`
+                : h.skipped
+                  ? `• Huddles: skipped (${escapeMrkdwn(h.skipped)})`
+                  : `• Huddles: ${h.indexed || 0} indexed · ${h.unchanged || 0} unchanged${h.failed ? ` · ${h.failed} failed` : ''}`,
+        ];
+        await reply(channel, threadTs, lines.join('\n'));
+        return true;
+    }
+    const clipMatch =
+        text.match(/^(?:save|clip|bookmark)\s+<?(https?:\/\/[^>\s|]+)(?:\|[^>]+)?>?(?:\s+([\s\S]*))?$/i) ||
+        text.match(/^<?(https?:\/\/[^>\s|]+)(?:\|[^>]+)?>?$/);
+    if (clipMatch) {
+        await clipUrlForHq(channel, threadTs, clipMatch[1], String(clipMatch[2] || '').trim());
+        return true;
+    }
+    const askMatch = text.match(/^(?:remio|vault)\s+(.+)$/i);
+    if (askMatch) {
+        await answerFromVault(channel, threadTs, askMatch[1].trim());
+        return true;
+    }
+    return false;
+}
+
+function sanitizeDropFilename(name) {
+    const base = path.basename(String(name || '')).normalize('NFC');
+    const ext = path.extname(base).toLowerCase();
+    const stem = path
+        .basename(base, path.extname(base))
+        .replace(/[^\w.\- ()&,+]+/g, '_')
+        .replace(/^[.\s_]+/, '')
+        .replace(/\s+/g, ' ')
+        .trim()
+        .slice(0, 120);
+    return `${stem || `slack-file-${Date.now()}`}${ext}`;
+}
+
+async function downloadSlackFile(url) {
+    const tokens = [process.env.SLACK_BOT_TOKEN, process.env.SLACK_USER_TOKEN].filter(Boolean);
+    let lastErr = 'no Slack token';
+    for (const token of tokens) {
+        try {
+            const resp = await fetch(url, { headers: { Authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(30000) });
+            if (!resp.ok) {
+                lastErr = `HTTP ${resp.status}`;
+                continue;
+            }
+            // Slack answers unauthorized file downloads with a 200 HTML login page.
+            if (/text\/html/i.test(String(resp.headers.get('content-type') || ''))) {
+                lastErr = 'Slack returned a login page (missing files:read scope?)';
+                continue;
+            }
+            return Buffer.from(await resp.arrayBuffer());
+        } catch (e) {
+            lastErr = e.message || String(e);
+        }
+    }
+    throw new Error(lastErr);
+}
+
+/** Save Justin's dropped .pdf/.docx/.md/.txt files into ~/Desktop/Remio and index them. */
+async function handleRemioFileDrop(event) {
+    const remio = lazy.remio();
+    const channel = event.channel;
+    const threadTs = event.thread_ts && event.thread_ts !== event.ts ? event.thread_ts : undefined;
+    const saved = [];
+    for (const f of event.files || []) {
+        const filename = sanitizeDropFilename(f.name || f.title);
+        const ext = path.extname(filename).toLowerCase();
+        if (!REMIO_DROP_EXTS.has(ext)) continue;
+        if (remio.isBlockedName(filename)) {
+            await reply(channel, threadTs, `🚫 *${escapeMrkdwn(filename)}* matches a payroll/report pattern — not saved to the Remio Vault.`);
+            continue;
+        }
+        if (Number(f.size) > REMIO_MAX_DROP_BYTES) {
+            await reply(channel, threadTs, `⚠️ *${escapeMrkdwn(filename)}* is over 15 MB — not saved to the Remio Vault.`);
+            continue;
+        }
+        const url = f.url_private_download || f.url_private;
+        if (!url) continue;
+        try {
+            const buf = await downloadSlackFile(url);
+            fs.mkdirSync(remio.DROP_DIR, { recursive: true });
+            fs.writeFileSync(path.join(remio.DROP_DIR, filename), buf);
+            saved.push(filename);
+        } catch (e) {
+            console.error(`[Slack HQ] Remio file drop failed for ${filename}:`, e.message || e);
+            await reply(channel, threadTs, `⚠️ Couldn't save *${escapeMrkdwn(filename)}*: ${escapeMrkdwn(clip(e.message || String(e), 200))}`);
+        }
+    }
+    if (!saved.length) return;
+    try {
+        await remio.syncLocalFolders();
+    } catch (e) {
+        console.error('[Slack HQ] Remio index after file drop failed:', e.message || e);
+        await reply(channel, threadTs, `⚠️ Saved to ~/Desktop/Remio but indexing failed: ${escapeMrkdwn(clip(e.message || String(e), 200))}`);
+        return;
+    }
+    for (const filename of saved) {
+        await reply(channel, threadTs, `📥 Saved & indexed *${escapeMrkdwn(filename)}* into your Remio Vault.`);
     }
 }
 
@@ -2628,6 +2832,7 @@ async function handleCommand(event, text) {
         await postTaskList(channel, threadTs);
         return;
     }
+    if (await handleRemioCommand(channel, threadTs, text.trim())) return;
     const [tasks, people] = await Promise.all([fetchPendingTasks(), getStaffDirectory()]);
     let intent;
     try {
@@ -2702,6 +2907,10 @@ async function onMessage({ event, ack }) {
         if (!inScope) return;
 
         const text = String(event.text || '').replace(/<@[A-Z0-9]+>/g, '').trim();
+        if (event.files?.length) {
+            await handleRemioFileDrop(event);
+            if (!text) return;
+        }
         if (!text) return;
 
         if (isThreadReply) {

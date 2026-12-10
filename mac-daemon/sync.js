@@ -1,3 +1,23 @@
+// Ephemeral proxy / CA sanitizer — must run before any other require so TLS clients never load a stale CA bundle
+// or route through a dead local debugging proxy that leaked into the PM2 environment.
+(() => {
+    const fs = require('fs');
+    const CA_ENV_KEYS = [
+        'NODE_EXTRA_CA_CERTS', 'SSL_CERT_FILE', 'REQUESTS_CA_BUNDLE', 'CURL_CA_BUNDLE', 'GIT_SSL_CAINFO',
+        'AWS_CA_BUNDLE', 'GRPC_DEFAULT_SSL_ROOTS_FILE_PATH', 'PIP_CERT', 'npm_config_cafile',
+    ];
+    for (const key of CA_ENV_KEYS) {
+        const val = process.env[key];
+        if (val && !fs.existsSync(val)) delete process.env[key];
+    }
+    if (process.env.pm_id !== undefined || process.env.PM2_HOME) {
+        for (const key of ['HTTP_PROXY', 'HTTPS_PROXY', 'http_proxy', 'https_proxy', 'ALL_PROXY', 'all_proxy']) {
+            const val = process.env[key];
+            if (val && (val.includes('127.0.0.1') || val.includes('localhost'))) delete process.env[key];
+        }
+    }
+})();
+
 const cron = require('node-cron');
 const fs = require('fs');
 const path = require('path');
@@ -18,6 +38,7 @@ const { syncTrelloBoard, syncNeedsApprovalToTrello } = require('./trello-sync');
 const { pollSocialResponder } = require('./social-responder');
 const { pollTurn90InboxForApprovals } = require('./turn90-email-triage');
 const { pollTurn90FollowupNudges } = require('./turn90-followup-nudger');
+const { runRemioSync } = require('./remio-vault');
 
 const STATE_FILE = path.join(__dirname, 'state.json');
 
@@ -933,6 +954,26 @@ async function runTurn90FollowupNudger() {
 }
 cron.schedule('40 8,13 * * 1-5', () => runTurn90FollowupNudger(), { timezone: 'America/New_York' });
 
+// Remio local vault (node:sqlite FTS5) — incremental folder index + Slack huddle canvases/transcripts every 15 min.
+// Single-flight guard lives in remio-vault.js.
+async function runRemioVaultSync() {
+    try {
+        const res = await runRemioSync();
+        const f = res?.files || {};
+        const h = res?.huddles || {};
+        if (f.indexed || f.pruned || h.indexed || f.error || h.error) {
+            console.log(
+                `[Remio Vault] Files: ${f.indexed || 0} indexed / ${f.pruned || 0} pruned${f.error ? ` (error: ${f.error})` : ''} · ` +
+                `Huddles: ${h.indexed || 0} indexed${h.error ? ` (error: ${h.error})` : ''} · ${Math.round((res?.durationMs || 0) / 1000)}s`
+            );
+        }
+    } catch (e) {
+        console.error("[Remio Vault] Sync error:", e.message || e);
+    }
+}
+cron.schedule('7,22,37,52 * * * *', () => runRemioVaultSync());
+setTimeout(() => runRemioVaultSync(), 25_000);
+
 // Fast 20s poll for Trello 1-Tap Approvals ("Approved / Send" drags → instant execution & move to Done).
 const trelloApprovalPoll = setInterval(() => {
     syncNeedsApprovalToTrello({ executeInline: true }).catch((e) => {
@@ -949,6 +990,7 @@ console.log("- Daily Liturgy 7:00 ET · Training Brief weekdays 7:30 ET · Progr
 console.log("- 843 FC social responder (Bluesky + Instagram) every 4 minutes (first poll 20s after startup)");
 console.log("- Turn90 inbox -> Trello 1-Tap Reply-All triage every 5 minutes (justin@turnninety.com only)");
 console.log("- Turn90 NudgeForMe unanswered sent-email follow-ups weekdays 8:40 & 13:40 ET");
+console.log("- Remio local vault & huddle indexer every 15 minutes (~/Desktop/Remio, SOPS, T90 App Skills, SYNAPSE, Huddles)");
 
 try {
     const { startAgentWorker } = require('./agent-worker');
@@ -997,6 +1039,7 @@ module.exports = {
     runCenterOpsRollup,
     runTurn90EmailTriage,
     runTurn90FollowupNudger,
+    runRemioVaultSync,
     syncWebCompletionsToAppleReminders,
     syncAppleCompletionsToSupabase
 };

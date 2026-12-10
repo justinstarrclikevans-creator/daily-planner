@@ -415,15 +415,16 @@ function findPolicyViolations(draft) {
     return [...new Set(hits.map((h) => h.toLowerCase()))];
 }
 
-function buildDraftPrompt({ title, brief, verbatimStory, tag, feedback, violations }) {
+function buildDraftPrompt({ title, brief, verbatimStory, tag, feedback, violations, vaultContext = '' }) {
     const story = String(verbatimStory || '').trim();
+    const reference = String(vaultContext || '').trim();
     return `You are writing a blog post for the 843 FC Journal (843fc.org/blog). 843 FC is a Lowcountry (Charleston, SC) youth soccer club for U12–U15 players. Justin Evans runs it; he also built SYNAPSE (a CBT-based mental training framework).
 
 Working title: ${title || '(propose one)'}
 Tag: ${tag}
 Brief / assignment:
 ${brief || '(none — build from the story below)'}
-${story ? `\nJUSTIN'S VERBATIM STORY (spoken, already spell-checked). Weave his exact words into the post as direct quotes. Do NOT paraphrase, trim, or "clean up" any sentence you quote:\n"""\n${story}\n"""\n` : ''}${feedback ? `\nREVISION FEEDBACK FROM JUSTIN (apply it):\n${feedback}\n` : ''}${violations?.length ? `\nYour previous draft used banned words (${violations.join(', ')}). Remove every one of them.\n` : ''}
+${story ? `\nJUSTIN'S VERBATIM STORY (spoken, already spell-checked). Weave his exact words into the post as direct quotes. Do NOT paraphrase, trim, or "clean up" any sentence you quote:\n"""\n${story}\n"""\n` : ''}${feedback ? `\nREVISION FEEDBACK FROM JUSTIN (apply it):\n${feedback}\n` : ''}${violations?.length ? `\nYour previous draft used banned words (${violations.join(', ')}). Remove every one of them.\n` : ''}${reference ? `\nOPTIONAL REFERENCE NOTES from Justin's private Remio Vault (background only — use a detail ONLY if it directly supports the brief; never quote them as his words, and never reveal names of players/minors, staff, clients, or any private Turn90 details):\n"""\n${reference}\n"""\n` : ''}
 WRITING RULES (ce-noslop — non-negotiable):
 - 800–1100 words. Plain, direct prose. Short paragraphs. Write like a coach talking to parents, not a marketer.
 - Concrete mechanisms: name the drill, the cue, the minute of the match, the number, the habit. Every claim must be something a parent or player could act on this week.
@@ -485,12 +486,24 @@ async function draftBlogPostFromBrief({
     if (typeof generateTextWithGemini !== 'function' || typeof parseJsonFromGemini !== 'function') {
         throw new Error('draftBlogPostFromBrief requires generateTextWithGemini and parseJsonFromGemini.');
     }
+    // Best-effort reference context from the local Remio Vault (never blocks drafting).
+    let vaultContext = '';
+    try {
+        const { searchVault } = require('./remio-vault');
+        const hits = searchVault(String(brief || title || ''), { limit: 4 });
+        vaultContext = hits
+            .slice(0, 4)
+            .map((h, i) => `[${i + 1}] ${h.title}${h.heading ? ` — ${h.heading}` : ''}\n${String(h.content || '').slice(0, 900)}`)
+            .join('\n\n');
+    } catch (e) {
+        vaultContext = '';
+    }
     let violations = [];
     let draft = null;
     // One retry if the draft slips banned terms (sponsor*/Backline) or comes back unparseable.
     for (let attempt = 0; attempt < 2; attempt++) {
         const text = await generateTextWithGemini(
-            buildDraftPrompt({ title, brief, verbatimStory, tag, feedback, violations }),
+            buildDraftPrompt({ title, brief, verbatimStory, tag, feedback, violations, vaultContext }),
             { temperature: 0.35 }
         );
         const parsed = parseJsonFromGemini(text);
