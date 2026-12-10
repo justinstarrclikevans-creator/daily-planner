@@ -2416,6 +2416,7 @@ const INTENT_SCHEMA_HINT = `{
   "schedule": { "taskId": "<existing open task id or null>", "title": "task title if new", "startIso": "ISO-8601 with America/New_York offset", "durationMinutes": 30 },
   "meeting": { "summary": "Meeting title", "startIso": "ISO-8601 with America/New_York offset", "durationMinutes": 30, "attendeeEmails": ["staff@turnninety.com"], "location": "", "description": "" },
   "vaultQuery": "question to answer from his Remio Vault (ask_vault only)",
+  "prefer_email": true | false (ask_vault only — true when the question is about emails / Gmail threads / what someone emailed),
   "url": "https://… (clip_url only)",
   "note": "optional note to save with the clip",
   "reply": "One short sentence to Justin (always required)"
@@ -2440,7 +2441,7 @@ Intents:
 - add_task: he wants something added to his to-do list → newTasks (titles as active imperative sentences; no "!" characters).
 - schedule_solo: he wants to block time for himself / put a task on his calendar (no other people invited) → schedule.
 - schedule_meeting: he wants a meeting WITH other people → meeting. attendeeEmails ONLY from the directory below or emails he typed; never invent emails.
-- ask_vault: he asks what his own notes/docs/SOPs/clipped pages/Slack huddles say, or to look something up / recall something ("what did we decide in the huddle about…", "find my SOP on…") → vaultQuery.
+- ask_vault: he asks what his own notes/docs/SOPs/clipped pages/Slack huddles/EMAILS say, or to look something up / recall something ("what did we decide in the huddle about…", "find my SOP on…", "what did Sarah email me about the grant?", "did the county reply to my email?", "find the Gmail thread with…") → vaultQuery, and set prefer_email true when it's about emails/Gmail threads/what someone emailed. (Asking to SEND or WRITE an email is add_task, not ask_vault.)
 - clip_url: he wants a web page saved/clipped/bookmarked for later → url (exactly as he typed it) and optional note.
 - chat: anything else → just "reply".
 
@@ -2624,7 +2625,8 @@ async function runIntent(intent, text, ctx) {
 
         case 'ask_vault': {
             const q = String(intent.vaultQuery || text).trim();
-            await answerFromVault(channel, threadTs, q);
+            const preferEmail = intent.prefer_email === true || REMIO_EMAIL_INTENT_RE.test(q) || REMIO_EMAIL_INTENT_RE.test(text);
+            await answerFromVault(channel, threadTs, q, { preferEmail });
             return;
         }
 
@@ -2648,6 +2650,7 @@ async function runIntent(intent, text, ctx) {
 // ---------------------------------------------------------------------------
 const REMIO_DROP_EXTS = new Set(['.pdf', '.docx', '.md', '.txt']);
 const REMIO_MAX_DROP_BYTES = 15 * 1024 * 1024;
+const REMIO_EMAIL_INTENT_RE = /\b(email|emails|emailed|gmail|inbox|replied|reply|sent|thread|message from)\b/i;
 
 function formatBytes(n) {
     const v = Number(n) || 0;
@@ -2657,7 +2660,7 @@ function formatBytes(n) {
 }
 
 function formatVaultStats(stats) {
-    const labels = { file: '📄 Files', web: '🌐 Clipped pages', huddle: '🎧 Huddles' };
+    const labels = { file: '📄 Files', web: '🌐 Clipped pages', huddle: '🎧 Huddles', gmail: '📧 Email threads' };
     const typeLines = Object.entries(stats.byType || {}).map(
         ([type, v]) => `• ${labels[type] || type}: ${v.documents.toLocaleString()} (${v.words.toLocaleString()} words)`
     );
@@ -2674,18 +2677,19 @@ function formatVaultStats(stats) {
 function formatVaultSource(s) {
     const label = escapeMrkdwn(clip(s.title || 'Untitled', 120));
     const where = String(s.pathOrUrl || '');
-    if (/^https?:\/\//i.test(where)) return `[${s.n}] <${where}|${label}>`;
+    const meta = s.sourceType === 'gmail' ? [s.account, s.live ? 'live' : ''].filter(Boolean).join(' · ') : '';
+    if (/^https?:\/\//i.test(where)) return `[${s.n}] ${s.sourceType === 'gmail' ? '📧 ' : ''}<${where}|${label}>${meta ? ` _${escapeMrkdwn(meta)}_` : ''}`;
     const shortPath = where.replace(/^\/Users\/justinevans\//, '~/');
     return `[${s.n}] ${label}${shortPath ? ` — \`${escapeMrkdwn(clip(shortPath, 120))}\`` : ''}`;
 }
 
-async function answerFromVault(channel, threadTs, question) {
+async function answerFromVault(channel, threadTs, question, { preferEmail = false } = {}) {
     if (!question) {
-        await reply(channel, threadTs, '🤔 What should I look up in your Remio Vault?');
+        await reply(channel, threadTs, preferEmail ? '🤔 What should I search your email for?' : '🤔 What should I look up in your Remio Vault?');
         return;
     }
-    const { answer, sources } = await lazy.remio().askVault(question);
-    const sourceLines = sources.map(formatVaultSource).join('\n');
+    const { answer, sources } = await lazy.remio().askVault(question, { preferEmail });
+    const sourceLines = sources.slice(0, 8).map(formatVaultSource).join('\n');
     const answerText = clip(answer, SECTION_TEXT_LIMIT);
     const blocks = [mrkdwnSection(answerText)];
     if (sourceLines) blocks.push(contextBlock(clip(`*Sources*\n${sourceLines}`, SECTION_TEXT_LIMIT)));
@@ -2717,6 +2721,7 @@ async function handleRemioCommand(channel, threadTs, text) {
         const res = await lazy.remio().runRemioSync();
         const f = res.files || {};
         const h = res.huddles || {};
+        const g = res.gmail || {};
         const lines = [
             `✅ Remio sync done in ${Math.round((res.durationMs || 0) / 1000)}s`,
             f.error
@@ -2727,6 +2732,9 @@ async function handleRemioCommand(channel, threadTs, text) {
                 : h.skipped
                   ? `• Huddles: skipped (${escapeMrkdwn(h.skipped)})`
                   : `• Huddles: ${h.indexed || 0} indexed · ${h.unchanged || 0} unchanged${h.failed ? ` · ${h.failed} failed` : ''}`,
+            g.error
+                ? `• Email: ⚠️ ${escapeMrkdwn(clip(g.error, 200))}`
+                : `• Email (${g.accounts || 0} accounts): ${g.indexed || 0} indexed · ${g.unchanged || 0} unchanged · ${g.skipped || 0} skipped · ${g.pruned || 0} pruned${g.failed ? ` · ${g.failed} failed` : ''}`,
         ];
         await reply(channel, threadTs, lines.join('\n'));
         return true;
@@ -2736,6 +2744,11 @@ async function handleRemioCommand(channel, threadTs, text) {
         text.match(/^<?(https?:\/\/[^>\s|]+)(?:\|[^>]+)?>?$/);
     if (clipMatch) {
         await clipUrlForHq(channel, threadTs, clipMatch[1], String(clipMatch[2] || '').trim());
+        return true;
+    }
+    const emailMatch = text.match(/^(?:emails?|gmail|inbox)\s+(?:search\s+|find\s+|about\s+)?(.+)$/i);
+    if (emailMatch) {
+        await answerFromVault(channel, threadTs, emailMatch[1].trim(), { preferEmail: true });
         return true;
     }
     const askMatch = text.match(/^(?:remio|vault)\s+(.+)$/i);

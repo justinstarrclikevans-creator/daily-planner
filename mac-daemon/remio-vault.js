@@ -7,6 +7,8 @@
  *    the SYNAPSE trainer references, top-level Desktop files and recent (60-day) top-level Downloads.
  *  - clipUrlToVault(url): web clipper → Markdown copy in clipped-pages/ + indexed as source_type 'web'.
  *  - syncSlackHuddles(): Slack huddle canvases (+ linked full verbatim transcripts) as source_type 'huddle'.
+ *  - syncRecentGmailThreads(): rolling 45-day READ-ONLY Gmail thread index across all Google accounts ('gmail').
+ *  - searchLiveGmailConversations(): live READ-ONLY Gmail thread search across all accounts (used by askVault).
  *  - searchVault() / askVault() / getVaultStats() / runRemioSync() (single-flight).
  *
  * DB and clipped pages live OUTSIDE iCloud Drive. iCloud-evicted (dataless) files are skipped, payroll /
@@ -17,6 +19,18 @@ const fs = require('fs');
 const path = require('path');
 const { execFileSync } = require('child_process');
 require('dotenv').config({ path: path.join(__dirname, '.env') });
+const { getAllGoogleAuths, shouldSkipEmail } = require('./google');
+const { gmail: getGmailClient } = require('googleapis/build/src/apis/gmail');
+
+// Lazy: turn90-email-triage pulls in Supabase/Gemini clients at load time.
+let triageHelpers = null;
+function emailHelpers() {
+    if (!triageHelpers) {
+        const { getHeader, extractPlainText } = require('./turn90-email-triage');
+        triageHelpers = { getHeader, extractPlainText };
+    }
+    return triageHelpers;
+}
 
 const REMIO_HOME = '/Users/justinevans/.local/share/daily-planner/remio';
 const DB_PATH = path.join(REMIO_HOME, 'vault.sqlite');
@@ -664,6 +678,302 @@ async function syncSlackHuddles({ maxFiles = 25 } = {}) {
 }
 
 // ---------------------------------------------------------------------------
+// Gmail (READ-ONLY: threads.list / threads.get / getProfile — never send, modify, archive or delete)
+// ---------------------------------------------------------------------------
+const GMAIL_BODY_MAX = 3500;
+const GMAIL_BASE_QUERY = '-in:spam -in:trash';
+const GMAIL_LIVE_STOPWORDS = new Set(
+    (
+        'what did does do about email emails emailed gmail inbox from with the and for that this have has was were who ' +
+        'when where tell find search show me at in on to of a an is are any my our his her their it its say said ' +
+        'thread threads message messages latest last recent recently ever anything something please can could would ' +
+        'i you he she they we us them sent send reply replied regarding re'
+    ).split(/\s+/)
+);
+const EMAIL_INTENT_RE = /\b(email|emails|emailed|gmail|inbox|replied|reply|sent|thread|message from)\b/i;
+
+const accountEmailCache = new Map();
+
+async function getGmailSearchClients() {
+    const auths = await getAllGoogleAuths();
+    return auths.map(({ client, account }) => ({ account, gmail: getGmailClient({ version: 'v1', auth: client }) }));
+}
+
+/** Resolve the mailbox address for a token file (cached) so links/labels point at the right account. */
+async function resolveAccountEmail(gmail, account) {
+    if (accountEmailCache.has(account)) return accountEmailCache.get(account);
+    let email = '';
+    try {
+        const res = await gmail.users.getProfile({ userId: 'me' });
+        email = String(res.data?.emailAddress || '');
+    } catch (_) {
+        // fall back to the token file name
+    }
+    accountEmailCache.set(account, email);
+    return email;
+}
+
+function gmailThreadUrl(threadId, accountEmail) {
+    return accountEmail
+        ? `https://mail.google.com/mail/?authuser=${encodeURIComponent(accountEmail)}#all/${threadId}`
+        : `https://mail.google.com/mail/u/0/#all/${threadId}`;
+}
+
+function formatEtDate(ms) {
+    if (!ms) return '';
+    return new Date(ms).toLocaleString('en-US', { timeZone: TZ, dateStyle: 'medium', timeStyle: 'short' });
+}
+
+function sortedThreadMessages(messages) {
+    return [...(messages || [])].sort((a, b) => Number(a.internalDate || 0) - Number(b.internalDate || 0));
+}
+
+function formatGmailThreadAsMarkdown({ account, threadId, messages }) {
+    const { getHeader, extractPlainText } = emailHelpers();
+    const msgs = sortedThreadMessages(messages);
+    const first = msgs[0] || {};
+    const last = msgs[msgs.length - 1] || {};
+    const subject = getHeader(first.payload?.headers, 'Subject') || getHeader(last.payload?.headers, 'Subject') || '(no subject)';
+    const lastMs = Number(last.internalDate || 0) || 0;
+
+    const participants = new Set();
+    for (const m of msgs) {
+        const h = m.payload?.headers;
+        for (const name of ['From', 'To', 'Cc']) {
+            for (const part of String(getHeader(h, name) || '').split(/,(?=(?:[^"]*"[^"]*")*[^"]*$)/)) {
+                const p = part.trim();
+                if (p) participants.add(p);
+            }
+        }
+    }
+
+    const lines = [
+        `# Email Thread: ${subject}`,
+        '',
+        `- Account: ${account}`,
+        `- Thread ID: ${threadId}`,
+        `- Participants: ${[...participants].slice(0, 25).join('; ') || '(unknown)'}`,
+        `- Last Date: ${formatEtDate(lastMs) || '(unknown)'}`,
+        `- Message Count: ${msgs.length}`,
+        '',
+    ];
+    for (const m of msgs) {
+        const h = m.payload?.headers;
+        const ms = Number(m.internalDate || 0);
+        const date = formatEtDate(ms) || getHeader(h, 'Date') || '(no date)';
+        lines.push(`## ${date} — From: ${getHeader(h, 'From') || '(unknown)'}`);
+        lines.push(`To: ${getHeader(h, 'To') || '(none)'}`);
+        const cc = getHeader(h, 'Cc');
+        if (cc) lines.push(`Cc: ${cc}`);
+        lines.push('');
+        let body = '';
+        try {
+            body = extractPlainText(m, GMAIL_BODY_MAX);
+        } catch (_) {
+            body = String(m.snippet || '');
+        }
+        lines.push(body.trim() || '(no body text)');
+        lines.push('');
+    }
+    const text = scrubSensitive(lines.join('\n').trim());
+    const safeSubject = scrubSensitive(subject);
+    return { title: `${safeSubject}${lastMs ? ` (${formatEtDate(lastMs)})` : ''}`, subject: safeSubject, lastMs, text };
+}
+
+/** A thread is "human" when Justin has sent a message in it — those are kept even if the latest message looks bulk. */
+function shouldSkipGmailThread(messages) {
+    const msgs = sortedThreadMessages(messages);
+    if (msgs.some((m) => (m.labelIds || []).includes('SENT'))) return { skip: false, reason: null };
+    const { getHeader } = emailHelpers();
+    const latest = msgs[msgs.length - 1];
+    if (!latest) return { skip: true, reason: 'empty_thread' };
+    const headers = latest.payload?.headers || [];
+    return shouldSkipEmail({
+        from: getHeader(headers, 'From'),
+        subject: getHeader(headers, 'Subject'),
+        snippet: latest.snippet || '',
+        labelIds: latest.labelIds || [],
+        headers,
+    });
+}
+
+async function syncRecentGmailThreads({ days = 45, maxThreadsPerAccount = 35 } = {}) {
+    const stats = { accounts: 0, scanned: 0, indexed: 0, unchanged: 0, skipped: 0, failed: 0, pruned: 0, accountErrors: [] };
+    let clients = [];
+    try {
+        clients = await getGmailSearchClients();
+    } catch (e) {
+        return { ...stats, error: e.message || String(e) };
+    }
+    for (const { account, gmail } of clients) {
+        stats.accounts++;
+        let threads = [];
+        try {
+            const res = await gmail.users.threads.list({
+                userId: 'me',
+                q: `newer_than:${days}d ${GMAIL_BASE_QUERY}`,
+                maxResults: maxThreadsPerAccount,
+            });
+            threads = res.data?.threads || [];
+        } catch (e) {
+            stats.accountErrors.push(`${account}: ${e.message || e}`);
+            console.warn(`[Remio Vault] Gmail list failed for ${account}: ${e.message || e}`);
+            continue;
+        }
+        const accountEmail = await resolveAccountEmail(gmail, account);
+        for (const thread of threads) {
+            if (!thread?.id) continue;
+            stats.scanned++;
+            const sourceKey = `gmail:${account}:${thread.id}`;
+            try {
+                const existing = getDocByKey(sourceKey);
+                if (existing) {
+                    // Cheap check first: minimal format carries internalDate without bodies.
+                    const mini = await gmail.users.threads.get({ userId: 'me', id: thread.id, format: 'minimal' });
+                    const latestMs = Math.max(0, ...(mini.data?.messages || []).map((m) => Number(m.internalDate || 0)));
+                    if (latestMs && Number(existing.mtime_ms) === latestMs) {
+                        stats.unchanged++;
+                        continue;
+                    }
+                }
+                const full = await gmail.users.threads.get({ userId: 'me', id: thread.id, format: 'full' });
+                const messages = full.data?.messages || [];
+                if (!messages.length) {
+                    stats.skipped++;
+                    continue;
+                }
+                if (shouldSkipGmailThread(messages).skip) {
+                    stats.skipped++;
+                    continue;
+                }
+                const { title, lastMs, text } = formatGmailThreadAsMarkdown({ account: accountEmail || account, threadId: thread.id, messages });
+                upsertDocument({
+                    sourceKey,
+                    sourceType: 'gmail',
+                    title,
+                    pathOrUrl: gmailThreadUrl(thread.id, accountEmail),
+                    mtimeMs: lastMs,
+                    sizeBytes: Buffer.byteLength(text, 'utf8'),
+                    text,
+                });
+                stats.indexed++;
+            } catch (e) {
+                stats.failed++;
+                console.warn(`[Remio Vault] Gmail thread ${account}/${thread.id} failed: ${e.message || e}`);
+            }
+        }
+    }
+
+    // Rolling window: drop indexed threads whose latest message fell outside the window.
+    try {
+        const cutoff = Date.now() - days * 86_400_000;
+        const stale = getDb().prepare("SELECT id FROM documents WHERE source_type = 'gmail' AND mtime_ms > 0 AND mtime_ms < ?").all(cutoff);
+        for (const row of stale) {
+            deleteDocumentById(row.id);
+            stats.pruned++;
+        }
+    } catch (e) {
+        console.warn('[Remio Vault] Gmail prune failed:', e.message || e);
+    }
+    if (!stats.accountErrors.length) delete stats.accountErrors;
+    return stats;
+}
+
+function gmailSearchTerms(question) {
+    const raw = String(question || '').match(/[\p{L}\p{N}@._'’-]+/gu) || [];
+    const seen = new Set();
+    const terms = [];
+    for (const tok of raw) {
+        const t = tok.replace(/^[._'’-]+|[._'’-]+$/g, '').replace(/['’]s$/i, '');
+        const key = t.toLowerCase();
+        if (!t || t.length < 2 || GMAIL_LIVE_STOPWORDS.has(key) || seen.has(key)) continue;
+        seen.add(key);
+        terms.push({ text: t, proper: /^\p{Lu}/u.test(t) || t.includes('@') });
+    }
+    return terms.slice(0, 6);
+}
+
+function gmailTermQuery(t) {
+    return /[^\p{L}\p{N}@._-]/u.test(t) ? `"${t.replace(/"/g, '')}"` : t;
+}
+
+async function searchLiveGmailConversations(question, { maxThreadsTotal = 6 } = {}) {
+    const terms = gmailSearchTerms(question);
+    if (!terms.length) return [];
+    const strictQ = `${GMAIL_BASE_QUERY} ${terms.map((t) => gmailTermQuery(t.text)).join(' ')}`;
+    const fallbackTerms = [...terms]
+        .sort((a, b) => Number(b.proper) - Number(a.proper) || b.text.length - a.text.length)
+        .slice(0, 3)
+        .map((t) => gmailTermQuery(t.text));
+    const looseQ = `${GMAIL_BASE_QUERY} {${fallbackTerms.join(' ')}}`;
+
+    let clients = [];
+    try {
+        clients = await getGmailSearchClients();
+    } catch (e) {
+        console.warn('[Remio Vault] Gmail auth unavailable for live search:', e.message || e);
+        return [];
+    }
+
+    const perAccount = await Promise.all(
+        clients.map(async ({ account, gmail }) => {
+            try {
+                let res = await gmail.users.threads.list({ userId: 'me', q: strictQ, maxResults: 4 });
+                let threads = res.data?.threads || [];
+                if (!threads.length && terms.length >= 3) {
+                    res = await gmail.users.threads.list({ userId: 'me', q: looseQ, maxResults: 4 });
+                    threads = res.data?.threads || [];
+                }
+                return { account, gmail, threads };
+            } catch (e) {
+                console.warn(`[Remio Vault] Live Gmail search failed for ${account}: ${e.message || e}`);
+                return { account, gmail, threads: [] };
+            }
+        })
+    );
+
+    // Round-robin across accounts so one busy mailbox can't crowd out the others.
+    const picks = [];
+    for (let i = 0; picks.length < maxThreadsTotal; i++) {
+        let added = false;
+        for (const a of perAccount) {
+            if (i < a.threads.length && picks.length < maxThreadsTotal) {
+                picks.push({ account: a.account, gmail: a.gmail, threadId: a.threads[i].id });
+                added = true;
+            }
+        }
+        if (!added) break;
+    }
+
+    const results = await Promise.all(
+        picks.map(async ({ account, gmail, threadId }) => {
+            try {
+                const [full, accountEmail] = await Promise.all([
+                    gmail.users.threads.get({ userId: 'me', id: threadId, format: 'full' }),
+                    resolveAccountEmail(gmail, account),
+                ]);
+                const messages = full.data?.messages || [];
+                if (!messages.length) return null;
+                const { title, lastMs, text } = formatGmailThreadAsMarkdown({ account: accountEmail || account, threadId, messages });
+                return {
+                    sourceKey: `gmail:${account}:${threadId}`,
+                    sourceType: 'gmail',
+                    title,
+                    pathOrUrl: gmailThreadUrl(threadId, accountEmail),
+                    account: accountEmail || account,
+                    mtimeMs: lastMs,
+                    text,
+                };
+            } catch (e) {
+                console.warn(`[Remio Vault] Live Gmail thread ${account}/${threadId} failed: ${e.message || e}`);
+                return null;
+            }
+        })
+    );
+    return results.filter(Boolean);
+}
+
+// ---------------------------------------------------------------------------
 // Search & grounded Q&A
 // ---------------------------------------------------------------------------
 function queryTokens(query) {
@@ -689,7 +999,7 @@ function searchVault(query, { limit = 8, sourceType = null } = {}) {
         rows = d
             .prepare(
                 `SELECT c.id AS chunk_id, c.doc_id, c.chunk_index, c.heading, c.content,
-                        d.title, d.path_or_url, d.source_type, d.indexed_at,
+                        d.title, d.path_or_url, d.source_type, d.source_key, d.mtime_ms, d.indexed_at,
                         bm25(chunks_fts, 5.0, 1.5, 1.0, 1.0) AS score
                    FROM chunks_fts
                    JOIN chunks c ON c.id = chunks_fts.rowid
@@ -710,7 +1020,7 @@ function searchVault(query, { limit = 8, sourceType = null } = {}) {
         rows = d
             .prepare(
                 `SELECT c.id AS chunk_id, c.doc_id, c.chunk_index, c.heading, c.content,
-                        d.title, d.path_or_url, d.source_type, d.indexed_at, 0 AS score
+                        d.title, d.path_or_url, d.source_type, d.source_key, d.mtime_ms, d.indexed_at, 0 AS score
                    FROM chunks c
                    JOIN documents d ON d.id = c.doc_id
                   WHERE (${likeParts})${typeClause}
@@ -736,6 +1046,8 @@ function searchVault(query, { limit = 8, sourceType = null } = {}) {
             title: r.title,
             pathOrUrl: r.path_or_url,
             sourceType: r.source_type,
+            sourceKey: r.source_key,
+            mtimeMs: Number(r.mtime_ms) || 0,
             indexedAt: r.indexed_at,
             score: r.score,
         });
@@ -744,31 +1056,101 @@ function searchVault(query, { limit = 8, sourceType = null } = {}) {
     return out;
 }
 
-async function askVault(question, { limit = 8 } = {}) {
-    const hits = searchVault(question, { limit });
-    if (!hits.length) {
-        return { answer: "I couldn't find anything in your Remio Vault about that.", sources: [] };
+/** Keep the thread header plus the most recent messages when a live thread is too long for the prompt. */
+function clipThreadForPrompt(text, max = 4000) {
+    const s = String(text || '');
+    if (s.length <= max) return s;
+    const head = Math.floor(max * 0.2);
+    return `${s.slice(0, head)}\n…[earlier messages trimmed]…\n${s.slice(s.length - (max - head))}`;
+}
+
+function accountFromSourceKey(sourceKey) {
+    const m = String(sourceKey || '').match(/^gmail:([^:]+):/);
+    return m ? m[1] : '';
+}
+
+async function askVault(question, { limit = 8, preferEmail = false, includeLiveGmail = true } = {}) {
+    const emailIntent = Boolean(preferEmail) || EMAIL_INTENT_RE.test(String(question || ''));
+
+    let localHits = searchVault(question, { limit, sourceType: preferEmail ? 'gmail' : null });
+    if (preferEmail && localHits.length < 3) {
+        const seenChunks = new Set(localHits.map((h) => h.chunkId));
+        localHits = localHits.concat(searchVault(question, { limit: 4 }).filter((h) => !seenChunks.has(h.chunkId)));
     }
-    const sources = hits.map((h, i) => ({
+
+    let liveHits = [];
+    if (includeLiveGmail && (emailIntent || localHits.length < 3)) {
+        try {
+            liveHits = await searchLiveGmailConversations(question, { maxThreadsTotal: 6 });
+        } catch (e) {
+            console.warn('[Remio Vault] Live Gmail search failed:', e.message || e);
+        }
+    }
+
+    // Live threads are the full, current version — drop local chunks of the same thread.
+    const liveKeys = new Set(liveHits.map((h) => h.sourceKey));
+    const liveTitles = new Set(liveHits.map((h) => String(h.title).toLowerCase()));
+    const localFiltered = localHits.filter(
+        (h) => !(h.sourceKey && liveKeys.has(h.sourceKey)) && !(h.sourceType === 'gmail' && liveTitles.has(String(h.title).toLowerCase()))
+    );
+
+    const liveItems = liveHits.map((h) => ({
+        title: h.title,
+        sourceType: 'gmail',
+        pathOrUrl: h.pathOrUrl,
+        heading: '',
+        account: h.account,
+        mtimeMs: h.mtimeMs,
+        content: clipThreadForPrompt(h.text),
+        live: true,
+    }));
+    const localItems = localFiltered.map((h) => ({
+        title: h.title,
+        sourceType: h.sourceType,
+        pathOrUrl: h.pathOrUrl,
+        heading: h.heading,
+        account: h.sourceType === 'gmail' ? accountFromSourceKey(h.sourceKey) : '',
+        mtimeMs: h.sourceType === 'gmail' ? h.mtimeMs : 0,
+        content: String(h.content).slice(0, 1600),
+        live: false,
+    }));
+    const items = emailIntent ? [...liveItems, ...localItems] : [...localItems, ...liveItems];
+
+    if (!items.length) {
+        return {
+            answer: emailIntent
+                ? "I couldn't find any email threads (live Gmail or Remio Vault) about that."
+                : "I couldn't find anything in your Remio Vault about that.",
+            sources: [],
+        };
+    }
+
+    const sources = items.map((h, i) => ({
         n: i + 1,
         title: h.title,
         pathOrUrl: h.pathOrUrl,
         sourceType: h.sourceType,
         heading: h.heading,
+        account: h.account || '',
+        date: h.mtimeMs ? formatEtDate(h.mtimeMs) : '',
+        live: h.live,
     }));
-    const context = hits
-        .map(
-            (h, i) =>
-                `[${i + 1}] ${h.title} (${h.sourceType}${h.heading ? ` · ${h.heading}` : ''})\n${String(h.content).slice(0, 1600)}`
-        )
+    const context = items
+        .map((h, i) => {
+            const meta = [h.sourceType, h.live ? 'live Gmail' : '', h.account, h.mtimeMs ? formatEtDate(h.mtimeMs) : '', h.heading]
+                .filter(Boolean)
+                .join(' · ');
+            return `[${i + 1}] ${h.title} (${meta})\n${h.content}`;
+        })
         .join('\n\n---\n\n');
 
-    const prompt = `You are Justin Evans's private knowledge assistant (Remio Vault). Answer his question using ONLY the numbered excerpts below.
+    const prompt = `You are Justin Evans's private knowledge assistant (Remio Vault). Answer his question using ONLY the numbered excerpts below (his notes, docs, clipped pages, Slack huddles and email threads).
 
 Rules:
 - Ground every claim in the excerpts and cite them inline as [n]. Do not use outside knowledge.
 - If the excerpts don't contain the answer, say so plainly and mention what related material they do contain.
 - Quote exact wording when he asks what someone said or for specifics (numbers, dates, steps).
+- For email threads, say who wrote what and when (the most recent message in a thread is last), and note which account it came from if relevant.
 - Be concise: a direct answer first, then up to 6 short bullets if useful. Plain text / simple Markdown.
 
 ## Excerpts
@@ -819,7 +1201,7 @@ function runRemioSync() {
     if (remioRun) return remioRun;
     remioRun = (async () => {
         const started = Date.now();
-        const result = { files: null, huddles: null };
+        const result = { files: null, huddles: null, gmail: null };
         try {
             result.files = await syncLocalFolders();
         } catch (e) {
@@ -831,6 +1213,12 @@ function runRemioSync() {
         } catch (e) {
             result.huddles = { error: e.data?.error || e.message || String(e) };
             console.error('[Remio Vault] Huddle sync failed:', e.data?.error || e.message || e);
+        }
+        try {
+            result.gmail = await syncRecentGmailThreads();
+        } catch (e) {
+            result.gmail = { error: e.message || String(e) };
+            console.error('[Remio Vault] Gmail sync failed:', e.message || e);
         }
         result.durationMs = Date.now() - started;
         result.finishedAt = new Date().toISOString();
@@ -854,6 +1242,12 @@ module.exports = {
     syncLocalFolders,
     clipUrlToVault,
     syncSlackHuddles,
+    getDocByKey,
+    queryTokens,
+    getGmailSearchClients,
+    formatGmailThreadAsMarkdown,
+    syncRecentGmailThreads,
+    searchLiveGmailConversations,
     searchVault,
     askVault,
     getVaultStats,

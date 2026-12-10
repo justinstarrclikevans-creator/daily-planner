@@ -9,6 +9,7 @@
  *   node remio-cli.js clip <url> [note...]
  *   node remio-cli.js search <query...>
  *   node remio-cli.js ask <question...>
+ *   node remio-cli.js email <query...>   (live read-only Gmail across all accounts + indexed threads)
  */
 
 const path = require('path');
@@ -20,7 +21,17 @@ const USAGE = `Usage:
   node remio-cli.js stats
   node remio-cli.js clip <url> [note...]
   node remio-cli.js search <query...>
-  node remio-cli.js ask <question...>`;
+  node remio-cli.js ask <question...>
+  node remio-cli.js email <query...>    Ask about email threads (live Gmail, all accounts)`;
+
+function printSources(sources) {
+    if (!sources.length) return;
+    console.log('\nSources:');
+    for (const s of sources) {
+        const meta = [s.sourceType, s.account, s.date].filter(Boolean).join(' · ');
+        console.log(`  [${s.n}] ${s.title}${meta ? ` (${meta})` : ''} — ${s.pathOrUrl}`);
+    }
+}
 
 function oneLine(text, max = 220) {
     const s = String(text || '').replace(/\s+/g, ' ').trim();
@@ -68,10 +79,14 @@ async function main() {
             if (!arg) throw new Error('ask requires a question.');
             const { answer, sources } = await vault.askVault(arg);
             console.log(answer);
-            if (sources.length) {
-                console.log('\nSources:');
-                for (const s of sources) console.log(`  [${s.n}] ${s.title} — ${s.pathOrUrl}`);
-            }
+            printSources(sources);
+            return;
+        }
+        case 'email': {
+            if (!arg) throw new Error('email requires a query.');
+            const { answer, sources } = await vault.askVault(arg, { preferEmail: true });
+            console.log(answer);
+            printSources(sources);
             return;
         }
         default:
