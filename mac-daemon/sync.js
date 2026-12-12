@@ -39,6 +39,7 @@ const { pollSocialResponder } = require('./social-responder');
 const { pollTurn90InboxForApprovals } = require('./turn90-email-triage');
 const { pollTurn90FollowupNudges } = require('./turn90-followup-nudger');
 const { runRemioSync } = require('./remio-vault');
+const { runScheduledPerfaiSweep } = require('./perfai-security');
 
 const STATE_FILE = path.join(__dirname, 'state.json');
 
@@ -89,6 +90,10 @@ function saveState(state) {
             // center-ops.js owns `centerOps` (Roll-Up ts, dispatch status, dispatched center messages).
             if (onDisk.centerOps) {
                 state.centerOps = onDisk.centerOps;
+            }
+            // perfai-security.js owns its alert fingerprint / last-scan timestamp and writes them straight to disk.
+            for (const key of ['perfaiLastAlertFingerprint', 'perfaiLastScanAt']) {
+                if (key in onDisk) state[key] = onDisk[key];
             }
         }
     } catch (e) {}
@@ -974,6 +979,21 @@ async function runRemioVaultSync() {
 cron.schedule('7,22,37,52 * * * *', () => runRemioVaultSync());
 setTimeout(() => runRemioVaultSync(), 25_000);
 
+// PerfAI Security — daily defensive sweep (Turn90 cross-center BOLA probes on 127.0.0.1:3000, Supabase RLS / anon-key
+// isolation, 843FC PocketBase isolation, unguarded route audit, git-tracked secrets & SSN guard). Stages ONE Trello
+// "Needs Approval (1-Tap)" card only when the CRITICAL/HIGH fingerprint changes. Single-flight guard lives in perfai-security.js.
+async function runPerfaiSecuritySweep() {
+    try {
+        const res = await runScheduledPerfaiSweep();
+        if (res && res.skipped) console.log(`[PerfAI Security] Sweep skipped (${res.reason}).`);
+        return res;
+    } catch (e) {
+        console.error("[PerfAI Security] Sweep error:", e.message || e);
+        return null;
+    }
+}
+cron.schedule('45 6 * * *', () => runPerfaiSecuritySweep(), { timezone: 'America/New_York' });
+
 // Fast 20s poll for Trello 1-Tap Approvals ("Approved / Send" drags → instant execution & move to Done).
 const trelloApprovalPoll = setInterval(() => {
     syncNeedsApprovalToTrello({ executeInline: true }).catch((e) => {
@@ -991,6 +1011,7 @@ console.log("- 843 FC social responder (Bluesky + Instagram) every 4 minutes (fi
 console.log("- Turn90 inbox -> Trello 1-Tap Reply-All triage every 5 minutes (justin@turnninety.com only)");
 console.log("- Turn90 NudgeForMe unanswered sent-email follow-ups weekdays 8:40 & 13:40 ET");
 console.log("- Remio local vault & huddle indexer every 15 minutes (~/Desktop/Remio, SOPS, T90 App Skills, SYNAPSE, Huddles)");
+console.log("- PerfAI Security cross-tenant & leak sweep daily 6:45 ET (+ pre-push release gates)");
 
 try {
     const { startAgentWorker } = require('./agent-worker');
@@ -1040,6 +1061,7 @@ module.exports = {
     runTurn90EmailTriage,
     runTurn90FollowupNudger,
     runRemioVaultSync,
+    runPerfaiSecuritySweep,
     syncWebCompletionsToAppleReminders,
     syncAppleCompletionsToSupabase
 };

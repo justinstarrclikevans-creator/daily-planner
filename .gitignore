@@ -29,3 +29,6 @@ mac-daemon/turn90-email-triage-state.json
 
 # Turn90 NudgeForMe runtime state (processed sent-message IDs)
 mac-daemon/turn90-followup-nudger-state.json
+
+# PerfAI Security reports (redacted, but describe open vulnerabilities)
+mac-daemon/data/perfai-latest-report.*

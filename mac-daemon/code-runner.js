@@ -30,6 +30,35 @@ function todoRepoConstraint(repoLabel) {
     return repoLabel === REPO_LABELS.todo ? `\n\n${TODO_WEBAPP_CONSTRAINT}` : '';
 }
 
+const PERFAI_GATE_REPOS = new Set(['todo', 'turn90', 'synapse']);
+
+/**
+ * Post-change PerfAI Security gate receipt (fast, local, read-only). Never throws — a scanner failure must not
+ * fail the build job. Does not overwrite the daily full report (writeReport: false).
+ */
+async function runPerfaiGateReceipt(repoKey) {
+    if (!PERFAI_GATE_REPOS.has(repoKey)) return null;
+    try {
+        const { runPerfaiScan } = require('./perfai-security');
+        const report = await runPerfaiScan({ mode: 'gate', repo: repoKey, writeReport: false });
+        const blocking = report.suites.flatMap((s) => s.findings).filter((f) => f.severity === 'CRITICAL' || f.severity === 'HIGH');
+        const markdown = [
+            '\n#### 🛡️ PerfAI Security Gate',
+            report.passed
+                ? `✅ PASS — 0 CRITICAL/HIGH (${report.counts.MEDIUM} MEDIUM / ${report.counts.LOW} LOW advisory) · ${(report.durationMs / 1000).toFixed(1)}s`
+                : `❌ ${blocking.length} CRITICAL/HIGH finding(s) in ${repoKey} — \`git push\` will be blocked by the pre-push gate until fixed:`,
+            ...blocking.slice(0, 10).map((f) => `- **[${f.severity}]** ${f.title} — ${f.target}`),
+            blocking.length > 10 ? `- …and ${blocking.length - 10} more (node mac-daemon/perfai-cli.js gate --repo=${repoKey})` : '',
+        ].filter(Boolean).join('\n');
+        return {
+            markdown,
+            summary: { passed: report.passed, counts: report.counts, blockingIds: blocking.map((f) => f.id), at: report.generatedAt },
+        };
+    } catch (e) {
+        return { markdown: `\n#### 🛡️ PerfAI Security Gate\n_Not run: ${String(e.message || e).slice(0, 200)}_`, summary: { error: String(e.message || e) } };
+    }
+}
+
 const CLAUDE_BIN = path.join(os.homedir(), '.local/bin/claude');
 const AGENTAPI_BIN = '/Users/justinevans/.gemini/antigravity/bin/agentapi';
 const CLAUDE_TIMEOUT_MS = 8 * 60 * 1000;
@@ -258,6 +287,7 @@ async function runCodeChangeJob(job) {
     }
 
     const timedOut = claudeRes.killed;
+    const perfaiGate = changedFiles.length > 0 ? await runPerfaiGateReceipt(key) : null;
     const creditEstimate = estimateCodeChangeCredits(job, { changedFiles });
     const output_markdown = [
         `### AI Builder — ${label}`,
@@ -270,6 +300,7 @@ async function runCodeChangeJob(job) {
         '\n#### Files changed by this job',
         changedFiles.length ? changedFiles.map((f) => `- \`${f}\``).join('\n') : '_No file changes detected_',
         diffStat ? `\n\`\`\`\n${diffStat}\n\`\`\`` : '',
+        perfaiGate ? perfaiGate.markdown : '',
         antigravityQa ? `\n#### Antigravity QA Review\n${antigravityQa.ok ? 'QA conversation opened in Antigravity.' : `Not started: ${antigravityQa.error}`}` : '',
         '\n_Tap **Approve & Commit** to commit only these files (no push unless enabled)._',
     ]
@@ -290,6 +321,7 @@ async function runCodeChangeJob(job) {
             claudeExitOk: claudeRes.ok,
             claudeTimedOut: timedOut,
             antigravityQa,
+            perfaiGate: perfaiGate ? perfaiGate.summary : null,
             pushOnApprove: payload.pushOnApprove === true,
             creditEstimate,
         },

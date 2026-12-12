@@ -2190,6 +2190,16 @@ async function executeApprovedJob(job) {
 
     // 0d. Code change — commit only this job's files (push only if pushOnApprove === true).
     if (currentJob.job_type === 'code_change') {
+      // PerfAI Security alert card: approval queues one Claude Code remediation build per affected repo
+      // (each returns to Needs Approval as its own diff card). Nothing is committed from the alert itself.
+      if (payload.source === 'perfai_security' && payload.perfaiAlert === true) {
+        const { queuePerfaiRemediationJobs } = require('./perfai-security');
+        const queued = await queuePerfaiRemediationJobs(currentJob, supabase);
+        await markJobExecuted(currentJob.id, queued);
+        console.log(`[Agent Worker] PerfAI Security: ${queued.action} (${(queued.spawnedJobIds || []).length} job(s)) from alert ${currentJob.id}.`);
+        setImmediate(() => drainAgentJobs().catch(() => {}));
+        return;
+      }
       const commitRes = await approveCodeChangeJob(currentJob);
       if (!commitRes.ok) {
         await markJobFailed(currentJob.id, commitRes.error || 'Commit failed.');
