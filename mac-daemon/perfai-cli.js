@@ -91,7 +91,8 @@ async function main() {
         }
         case 'gate': {
             const repo = typeof flags.repo === 'string' ? flags.repo : 'all';
-            const report = await perfai.runPerfaiScan({ mode: 'gate', repo, requireLive: Boolean(flags['require-live']) });
+            // writeReport:false so pre-push gates never overwrite the full scan/sweep report on disk.
+            const report = await perfai.runPerfaiScan({ mode: 'gate', repo, requireLive: Boolean(flags['require-live']), writeReport: false });
             if (flags.json) {
                 console.log(JSON.stringify(report, null, 2));
             } else {
@@ -99,7 +100,7 @@ async function main() {
             }
             if (!report.passed) {
                 console.error(`\n⛔ PerfAI Security blocked this push: ${report.blockingCount} CRITICAL/HIGH issue(s) in --repo=${repo}.`);
-                console.error(`   Full report: ${perfai.REPORT_MD}`);
+                console.error(`   Full report: node perfai-cli.js scan --repo=${repo}  (last full report: ${perfai.REPORT_MD})`);
                 console.error('   Emergency override (use sparingly, fix right after): git push --no-verify');
             }
             return report.passed ? 0 : 1;

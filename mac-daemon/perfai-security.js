@@ -38,7 +38,6 @@ const CLI_PATH = path.join(__dirname, 'perfai-cli.js');
 
 const TURN90_BASE = 'http://127.0.0.1:3000';
 const TURN90_APP_DIR = `${DESKTOP}/Turn90/apps/first-shift`;
-const TURN90_JWT_FALLBACK = 'first-shift-secret-key-2026'; // matches Turn90/apps/first-shift/server.js fallback
 const PB_BASE = String(process.env.HOSTINGER_843FC_PB_URL || 'https://843fc.org/hcgi/platform').replace(/\/+$/, '');
 const SYNAPSE_DIR = `${DESKTOP}/SYNAPSE App`;
 const SYNAPSE_DOJO_DIR = `${DESKTOP}/SYNAPSE_Dojo_PWA`;
@@ -280,10 +279,21 @@ function signHs256(payload, secret, ttlSeconds = 300) {
     return `${header}.${body}.${sig}`;
 }
 
+// Mirrors Turn90 server.js loadOrInitJwtSecret(): first-shift/.env JWT_SECRET, else the persistent
+// per-instance secret at <DATA_DIR>/.jwt_secret (DATA_DIR defaults to first-shift/data). No literal fallback.
 function loadTurn90JwtSecret() {
     const env = parseEnvFile(path.join(TURN90_APP_DIR, '.env')) || {};
-    if (env.JWT_SECRET) return { secret: env.JWT_SECRET, source: '.env JWT_SECRET' };
-    return { secret: TURN90_JWT_FALLBACK, source: 'server.js hard-coded fallback' };
+    const fromEnv = String(env.JWT_SECRET || '').trim();
+    if (fromEnv) return { secret: fromEnv, source: 'first-shift/.env JWT_SECRET' };
+    const candidates = [];
+    if (env.DATA_DIR) candidates.push(path.resolve(TURN90_APP_DIR, String(env.DATA_DIR).trim(), '.jwt_secret'));
+    candidates.push(path.join(TURN90_APP_DIR, 'data', '.jwt_secret'));
+    for (const file of candidates) {
+        const text = readTextSafe(file, 4096);
+        const value = text ? text.trim() : '';
+        if (value.length >= 32) return { secret: value, source: `first-shift/${path.relative(TURN90_APP_DIR, file)}` };
+    }
+    return { secret: null, source: 'not found (first-shift/.env JWT_SECRET or data/.jwt_secret)' };
 }
 
 // ---------------------------------------------------------------------------
@@ -320,6 +330,9 @@ async function suiteTurn90Bola(ctx) {
     }
 
     const { secret, source } = loadTurn90JwtSecret();
+    if (!secret) {
+        return skipped(suite, `Turn90 JWT secret ${source} — signed-token isolation probes skipped (start the server once or set JWT_SECRET).`);
+    }
     const tokens = {
         chs: signHs256(
             { id: 999901, email: 'perfai_chs_test@turnninety.local', name: 'PerfAI CHS Test', role: 'staff', location: 'Charleston' },
@@ -619,6 +632,22 @@ function discoverSynapseAnonConfig() {
     return url && key ? { url, key } : null;
 }
 
+// ToDo webapp anon config now lives only in env files (the literal was removed from src/lib/supabase.ts).
+function discoverTodoAnonConfig() {
+    const webDir = path.join(TODO_DIR, 'render-webapp');
+    let url = null;
+    let key = null;
+    for (const name of ['.env', '.env.local', '.env.production', '.env.production.local']) {
+        const env = parseEnvFile(path.join(webDir, name)) || {};
+        if (!url && env.NEXT_PUBLIC_SUPABASE_URL) url = String(env.NEXT_PUBLIC_SUPABASE_URL).trim();
+        if (!key && env.NEXT_PUBLIC_SUPABASE_ANON_KEY) key = String(env.NEXT_PUBLIC_SUPABASE_ANON_KEY).trim();
+        if (url && key) break;
+    }
+    if (!url && process.env.SUPABASE_URL) url = process.env.SUPABASE_URL;
+    if (!key && process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY) key = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
+    return url && key ? { url, key } : null;
+}
+
 async function anonListProbe(suite, findings, { project, baseUrl, anonKey, table, sensitiveByName = false }) {
     if (!allowOrigin(baseUrl, { supabaseOnly: true })) return { checked: false };
     const headers = { apikey: anonKey, authorization: `Bearer ${anonKey}` };
@@ -708,10 +737,21 @@ async function suiteSupabaseRls(ctx) {
             }
         }
         if (scope === 'all' || scope === 'todo') {
-            const env = parseEnvFile(path.join(TODO_DIR, 'render-webapp', '.env')) || {};
-            const url = env.NEXT_PUBLIC_SUPABASE_URL;
-            const key = env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
-            const sameProject = url && process.env.SUPABASE_URL && new URL(url).origin === new URL(process.env.SUPABASE_URL).origin;
+            const cfg = discoverTodoAnonConfig();
+            const url = cfg && cfg.url;
+            const key = cfg && cfg.key;
+            let sameProject = false;
+            try {
+                // Only probe the ToDo project itself; when the daemon env has no SUPABASE_URL, trust the webapp .env.
+                sameProject = Boolean(url) && (!process.env.SUPABASE_URL || new URL(url).origin === new URL(process.env.SUPABASE_URL).origin);
+            } catch {
+                sameProject = false;
+            }
+            if (!url || !key) {
+                notes.push('ToDo anon probes skipped: NEXT_PUBLIC_SUPABASE_URL / NEXT_PUBLIC_SUPABASE_ANON_KEY not found in render-webapp/.env(.local)');
+            } else if (!sameProject) {
+                notes.push('ToDo anon probes skipped: render-webapp Supabase URL differs from daemon SUPABASE_URL');
+            }
             if (url && key && sameProject) {
                 let exposed = 0;
                 for (const table of ['agent_jobs', 'agent_settings', 'tasks', 'ideas', 'projects']) {
@@ -817,14 +857,18 @@ async function suitePocketbase(ctx) {
 // ---------------------------------------------------------------------------
 // Suite 4: Static API route auth audit (Express + Next.js)
 // ---------------------------------------------------------------------------
-const EXPRESS_GUARD_RE = /\b(authenticateToken|requirePin|requireAdmin|requireRole|adminOnly|requireAuth|requireStaff)\b/;
+const EXPRESS_GUARD_RE = /\b(authenticateToken|requirePin|requireAdmin|requireRole|adminOnly|requireAuth|requireStaff|requireStaffOrAdmin)\b/;
 const INLINE_GUARD_RE = /\b(tryAttachOptionalUser|jwt\.verify|isLiveAdminUser|timingSafeEqual|CRON_SECRET)\b|x-[a-z-]*secret/;
 // Intentionally public: auth bootstrap + health + public namespaces.
-const EXPRESS_PUBLIC_RE = /^\/api\/(auth\/(login|register|pin-login|forgot-password|reset-password|verify[\w-]*)|health|public\/.*|voice-calibration\/.*)$/;
+const EXPRESS_PUBLIC_RE = /^\/api\/(auth\/(login|logout|register|pin-login|forgot-password|reset-password|verify[\w-]*)|health|public\/.*|voice-calibration\/.*)$/;
 // Static reference catalogs with no participant data (one aggregated LOW note).
 const EXPRESS_REFERENCE_RE = /^\/api\/(training\/cbt-modules|jobs|reentry\/resources|briefcase\/schema|lscmi\/probation-planner-definitions|templates\/all|documents\/guides)$/;
 // Login-screen uploads that are deliberately usable without a session (optional auth).
 const EXPRESS_PUBLIC_UPLOAD_RE = /^\/api\/(upload-audio|interviews\/manual-entry)$/;
+// Login-screen LS/CMI intake endpoints (progress polling + live 158-item turn evaluator). Advisory only
+// when the registration carries its named pre-login guard (job-id validation and/or per-IP rate limit).
+const EXPRESS_PRELOGIN_INTAKE_RE = /^\/api\/(interviews\/upload-jobs\/:jobId|lscmi\/interview-158-turn)$/;
+const EXPRESS_PRELOGIN_GUARD_RE = /\b(guardPreLoginUploadJob|rateLimitPreLoginIntake)\b/;
 const EXPRESS_SENSITIVE_RE = /^\/api\/(admin|supervision|documents|file-content|interviews|voice|pm|cm|participant|portal|workspace|lscmi|daily-ops|cummins-lot|submit-feedback|adjust-action-plan)/;
 
 function auditExpressRoutes(suite, findings) {
@@ -874,7 +918,11 @@ function auditExpressRoutes(suite, findings) {
             let severity;
             let title;
             let remediation = 'Add authenticateToken + requireRole(...) (or requireAdmin for /api/admin/*) middleware to this registration.';
-            if (EXPRESS_PUBLIC_UPLOAD_RE.test(r.route)) {
+            if (EXPRESS_PRELOGIN_INTAKE_RE.test(r.route) && EXPRESS_PRELOGIN_GUARD_RE.test(head)) {
+                severity = r.method === 'GET' && r.route.endsWith('interview-158-turn') ? 'LOW' : 'MEDIUM';
+                title = 'Intentional pre-login LS/CMI intake endpoint (rate-limited, anonymous allowed)';
+                remediation = 'Advisory: keep the pre-login guard (job-id format check + per-IP rate limit), return progress-only payloads to anonymous callers, and keep the Gemini daily cap in place.';
+            } else if (EXPRESS_PUBLIC_UPLOAD_RE.test(r.route)) {
                 severity = 'MEDIUM';
                 title = 'Login-screen upload accepts anonymous callers (optional auth)';
                 remediation = 'Keep anonymous upload only if required; add per-IP rate limiting, file-size/type bounds and a Gemini cost cap for unauthenticated callers.';
@@ -897,7 +945,9 @@ function auditExpressRoutes(suite, findings) {
                 suite,
                 target: `Turn90 ${rel}:${line}`,
                 title: `${title}: ${r.method} ${r.route}`,
-                detail: `No authenticateToken / requirePin / requireAdmin / requireRole middleware on this registration and no guarded router prefix covers it${inline ? ' (handler uses optional/inline auth)' : ''}.`,
+                detail: EXPRESS_PRELOGIN_INTAKE_RE.test(r.route) && EXPRESS_PRELOGIN_GUARD_RE.test(head)
+                    ? `Anonymous access is intentional for the login-screen "Record New LS/CMI Interview" flow; guarded by ${head.match(EXPRESS_PRELOGIN_GUARD_RE)[1]}.`
+                    : `No authenticateToken / requirePin / requireAdmin / requireRole middleware on this registration and no guarded router prefix covers it${inline ? ' (handler uses optional/inline auth)' : ''}.`,
                 remediation,
             }));
         }

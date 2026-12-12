@@ -10,7 +10,8 @@ services:
     envVars:
       - key: NEXT_PUBLIC_SUPABASE_URL
         value: https://irlqhowgimaxmnpiocmp.supabase.co
+      # Set in the Render dashboard (not committed). Next.js inlines NEXT_PUBLIC_* at build time.
       - key: NEXT_PUBLIC_SUPABASE_ANON_KEY
-        value: sb_publishable_jpHLDOeJ9TqWdA-esBVqyA_v3u9C7Ay
+        sync: false
       - key: NODE_VERSION
         value: 20.18.0

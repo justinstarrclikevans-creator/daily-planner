@@ -88,18 +88,31 @@ alter table public.agent_ventures enable row level security;
 alter table public.agent_jobs enable row level security;
 alter table public.agent_settings enable row level security;
 
--- Permissive Policies matching existing ToDo Webapp tables
+-- Hardened RLS (matches live DB): authenticated sessions only; anon role has no table privileges.
+-- Server routes and mac-daemon use the service role, which bypasses RLS.
 drop policy if exists "Allow all operations for anon/authenticated" on public.agent_ventures;
-create policy "Allow all operations for anon/authenticated" on public.agent_ventures
-    for all using (true) with check (true);
+drop policy if exists "Authenticated users full access" on public.agent_ventures;
+create policy "Authenticated users full access" on public.agent_ventures
+    for all to authenticated
+    using (auth.uid() is not null)
+    with check (auth.uid() is not null);
+revoke all on table public.agent_ventures from anon;
 
 drop policy if exists "Allow all operations for anon/authenticated" on public.agent_jobs;
-create policy "Allow all operations for anon/authenticated" on public.agent_jobs
-    for all using (true) with check (true);
+drop policy if exists "Authenticated users full access" on public.agent_jobs;
+create policy "Authenticated users full access" on public.agent_jobs
+    for all to authenticated
+    using (auth.uid() is not null)
+    with check (auth.uid() is not null);
+revoke all on table public.agent_jobs from anon;
 
 drop policy if exists "Allow all operations for anon/authenticated" on public.agent_settings;
-create policy "Allow all operations for anon/authenticated" on public.agent_settings
-    for all using (true) with check (true);
+drop policy if exists "Authenticated users full access" on public.agent_settings;
+create policy "Authenticated users full access" on public.agent_settings
+    for all to authenticated
+    using (auth.uid() is not null)
+    with check (auth.uid() is not null);
+revoke all on table public.agent_settings from anon;
 
 -- Seed Default Agent Settings
 insert into public.agent_settings (id)

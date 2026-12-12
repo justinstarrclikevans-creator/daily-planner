@@ -130,26 +130,48 @@ alter table public.tasks enable row level security;
 alter table public.routines enable row level security;
 alter table public.notes enable row level security;
 
+-- Hardened RLS (matches live DB): authenticated sessions only; anon role has no table privileges.
+-- Server routes and mac-daemon use the service role, which bypasses RLS.
 -- Policies (Drop first to avoid "policy already exists" error)
 drop policy if exists "Allow all operations for anon/authenticated" on public.projects;
-create policy "Allow all operations for anon/authenticated" on public.projects
-    for all using (true) with check (true);
+drop policy if exists "Authenticated users full access" on public.projects;
+create policy "Authenticated users full access" on public.projects
+    for all to authenticated
+    using (auth.uid() is not null)
+    with check (auth.uid() is not null);
+revoke all on table public.projects from anon;
 
 drop policy if exists "Allow all operations for anon/authenticated" on public.ideas;
-create policy "Allow all operations for anon/authenticated" on public.ideas
-    for all using (true) with check (true);
+drop policy if exists "Authenticated users full access" on public.ideas;
+create policy "Authenticated users full access" on public.ideas
+    for all to authenticated
+    using (auth.uid() is not null)
+    with check (auth.uid() is not null);
+revoke all on table public.ideas from anon;
 
 drop policy if exists "Allow all operations for anon/authenticated" on public.tasks;
-create policy "Allow all operations for anon/authenticated" on public.tasks
-    for all using (true) with check (true);
+drop policy if exists "Authenticated users full access" on public.tasks;
+create policy "Authenticated users full access" on public.tasks
+    for all to authenticated
+    using (auth.uid() is not null)
+    with check (auth.uid() is not null);
+revoke all on table public.tasks from anon;
 
 drop policy if exists "Allow all operations for anon/authenticated" on public.routines;
-create policy "Allow all operations for anon/authenticated" on public.routines
-    for all using (true) with check (true);
+drop policy if exists "Authenticated users full access" on public.routines;
+create policy "Authenticated users full access" on public.routines
+    for all to authenticated
+    using (auth.uid() is not null)
+    with check (auth.uid() is not null);
+revoke all on table public.routines from anon;
 
 drop policy if exists "Allow all operations for anon/authenticated" on public.notes;
-create policy "Allow all operations for anon/authenticated" on public.notes
-    for all using (true) with check (true);
+drop policy if exists "Authenticated users full access" on public.notes;
+create policy "Authenticated users full access" on public.notes
+    for all to authenticated
+    using (auth.uid() is not null)
+    with check (auth.uid() is not null);
+revoke all on table public.notes from anon;
 
 -- Seed Default Projects
 insert into public.projects (name, slug, color, icon, goal)
@@ -295,16 +317,28 @@ alter table public.agent_jobs enable row level security;
 alter table public.agent_settings enable row level security;
 
 drop policy if exists "Allow all operations for anon/authenticated" on public.agent_ventures;
-create policy "Allow all operations for anon/authenticated" on public.agent_ventures
-    for all using (true) with check (true);
+drop policy if exists "Authenticated users full access" on public.agent_ventures;
+create policy "Authenticated users full access" on public.agent_ventures
+    for all to authenticated
+    using (auth.uid() is not null)
+    with check (auth.uid() is not null);
+revoke all on table public.agent_ventures from anon;
 
 drop policy if exists "Allow all operations for anon/authenticated" on public.agent_jobs;
-create policy "Allow all operations for anon/authenticated" on public.agent_jobs
-    for all using (true) with check (true);
+drop policy if exists "Authenticated users full access" on public.agent_jobs;
+create policy "Authenticated users full access" on public.agent_jobs
+    for all to authenticated
+    using (auth.uid() is not null)
+    with check (auth.uid() is not null);
+revoke all on table public.agent_jobs from anon;
 
 drop policy if exists "Allow all operations for anon/authenticated" on public.agent_settings;
-create policy "Allow all operations for anon/authenticated" on public.agent_settings
-    for all using (true) with check (true);
+drop policy if exists "Authenticated users full access" on public.agent_settings;
+create policy "Authenticated users full access" on public.agent_settings
+    for all to authenticated
+    using (auth.uid() is not null)
+    with check (auth.uid() is not null);
+revoke all on table public.agent_settings from anon;
 
 insert into public.agent_settings (id)
 values ('default')

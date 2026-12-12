@@ -1,12 +1,38 @@
-import { createClient } from '@supabase/supabase-js';
+import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 import fallbackRaw from './fallback-todos.json';
 import fallbackCalendarRaw from './fallback-calendar.json';
 import taggingRules from './tagging-rules.json';
 
 const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL || 'https://irlqhowgimaxmnpiocmp.supabase.co';
-const supabaseAnonKey = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY || 'sb_publishable_jpHLDOeJ9TqWdA-esBVqyA_v3u9C7Ay';
+// Anon key comes only from the environment (render-webapp/.env locally, Render env vars in prod).
+const supabaseAnonKey = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY || '';
 
-export const supabase = createClient(supabaseUrl, supabaseAnonKey);
+let browserClient: SupabaseClient | null = null;
+
+/**
+ * Lazily creates the anon Supabase client on first use. createClient() throws when the key is
+ * empty, so it must never run at module import time: server routes import only types/constants
+ * from this module, and `next build` may run without NEXT_PUBLIC_SUPABASE_ANON_KEY set.
+ */
+export function getSupabaseClient(): SupabaseClient {
+  if (!browserClient) {
+    if (!supabaseAnonKey && typeof window !== 'undefined') {
+      console.warn('[supabase] NEXT_PUBLIC_SUPABASE_ANON_KEY is not set; Supabase requests will be rejected.');
+    }
+    // Placeholder keeps createClient from throwing; requests simply fail auth until the env var is set.
+    browserClient = createClient(supabaseUrl, supabaseAnonKey || 'missing-anon-key');
+  }
+  return browserClient;
+}
+
+/** Drop-in for the previous eagerly created client: property access is forwarded to the lazy client. */
+export const supabase: SupabaseClient = new Proxy({} as SupabaseClient, {
+  get(_target, prop) {
+    const client = getSupabaseClient();
+    const value = Reflect.get(client as object, prop, client);
+    return typeof value === 'function' ? value.bind(client) : value;
+  },
+});
 
 export type Subtask = {
   id: string;
