@@ -266,6 +266,10 @@ export function classifyTaskArea(task: {
     return getWorkAreaById(stored);
   }
 
+  if (String(task.source || '').toLowerCase().includes('slack')) {
+    return getWorkAreaById('slack');
+  }
+
   const title = String(task.title || '').trim();
   const description = String(task.description || '').trim();
 

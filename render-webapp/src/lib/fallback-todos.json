@@ -1,75 +1,11 @@
 [
   {
-    "title": "Email Agent Adams to give her a training schedule",
-    "notes": "",
-    "listName": "General",
-    "priority": "none",
-    "dueDate": null,
-    "appleReminderId": "EE3DEFC1-4B94-4FE2-9065-365991D238DA"
-  },
-  {
     "title": "Look at that one meditation technique that the guy gave",
     "notes": "",
     "listName": "General",
     "priority": "none",
     "dueDate": null,
     "appleReminderId": "037D1167-1D08-4D8D-A6DD-1F9EE1201E19"
-  },
-  {
-    "title": "Look up jobs for placement that cola can transfer to CHS",
-    "notes": "",
-    "listName": "General",
-    "priority": "none",
-    "dueDate": null,
-    "appleReminderId": "0AF1A19A-38FF-495F-9D21-0B28A2CB9A83"
-  },
-  {
-    "title": "Briefcase for home confinement and final living area",
-    "notes": "",
-    "listName": "General",
-    "priority": "none",
-    "dueDate": null,
-    "appleReminderId": "E167DF0F-3715-405F-AB6C-1A390790EC51"
-  },
-  {
-    "title": "Email Lashawn Get everyone signed up for wins training",
-    "notes": "",
-    "listName": "General",
-    "priority": "none",
-    "dueDate": "2026-11-20T05:00:00Z",
-    "appleReminderId": "C4C5A7A4-EB00-427E-BF18-A9A454657145"
-  },
-  {
-    "title": "Connect with Jordan cola goodwill",
-    "notes": "",
-    "listName": "General",
-    "priority": "none",
-    "dueDate": null,
-    "appleReminderId": "74342C5F-A183-4B4B-AAC8-6D5B881CDDA4"
-  },
-  {
-    "title": "https://south-carolina.thegrantportal.com/sports-and-recreation",
-    "notes": "",
-    "listName": "General",
-    "priority": "none",
-    "dueDate": null,
-    "appleReminderId": "E79745C3-81A6-4B92-8307-89273C17240E"
-  },
-  {
-    "title": "Moon gate in the morning and to sleep. Connect!!!!!",
-    "notes": "",
-    "listName": "General",
-    "priority": "none",
-    "dueDate": "2026-11-21T05:00:00Z",
-    "appleReminderId": "95BE3E74-E2E8-4408-AC1D-9A5C1F9D6C89"
-  },
-  {
-    "title": "Update the budget to account for car expenses, Logan's car, Christmas, and Apple subscriptions",
-    "notes": "Voice note outlined needed budget additions including car maintenance, Christmas expenses, weekly stipends, and recurring Apple subscriptions.",
-    "listName": "General",
-    "priority": "none",
-    "dueDate": null,
-    "appleReminderId": "A2EC1E03-6F7D-4C87-9A6C-2C3B91DE86F7"
   },
   {
     "title": "All the stress does nothing. Peace. Peace is god. Young pope quote.",
@@ -80,195 +16,323 @@
     "appleReminderId": "6692146F-4C66-41EE-BDAD-11082DD690CB"
   },
   {
-    "title": "We can have one app like Letterly that feeds into a server that then feeds into the database",
+    "title": "Identify a Charleston participant using Cash App for Brenda's payment test",
+    "notes": "Brenda found a potential solution and needs a CHS participant who uses Cash App to run a test on Monday or Tuesday.",
+    "listName": "General",
+    "priority": "none",
+    "dueDate": null,
+    "appleReminderId": "8FF38E0D-7FEC-432E-8A60-066F75D9D0A3"
+  },
+  {
+    "title": "Connect the domain to the Turn90 app",
     "notes": "",
     "listName": "General",
     "priority": "none",
     "dueDate": null,
-    "appleReminderId": "BB4AEF1A-385B-4C15-AC66-99FE0D13F849"
+    "appleReminderId": "F2F65199-09F1-4067-B2F8-78E57EAB289B"
   },
   {
-    "title": "Add our own jobs and flag at week 4 to start job searching",
+    "title": "If I can make an app that would search Crowded and send automatic thank you but then also alert me",
     "notes": "",
     "listName": "General",
     "priority": "none",
     "dueDate": null,
-    "appleReminderId": "0A044C0C-1261-47C7-80BD-88D837BF0460"
+    "appleReminderId": "66C7AFCC-7E64-4685-8F3D-7FC59340FC40"
   },
   {
-    "title": "Skillcat pathways",
+    "title": "Develop a process to transition participants off Reentry Navigation once goals are met",
+    "notes": "Amy flagged an issue from Daisy that participants want to set new goals and stay in the program rather than moving off Reentry Nav.",
+    "listName": "General",
+    "priority": "none",
+    "dueDate": null,
+    "appleReminderId": "EFB2BEA7-5812-4FA6-B376-7F0865238AAE"
+  },
+  {
+    "title": "Suggest that grouping people together could be good too so everyone who has a license issue can all meet at the same time",
     "notes": "",
     "listName": "General",
     "priority": "none",
     "dueDate": null,
-    "appleReminderId": "FC2BBAB1-B96B-4C9F-81EA-15DE2DF870AC"
+    "appleReminderId": "1AFACC8C-C75E-4586-B1B3-B83F159A86EF"
   },
   {
-    "title": "Provide a valid bank account for 843FC on Stripe",
-    "notes": "Stripe requires submitting a valid bank account for the 843FC account to complete account setup and enable payouts.",
-    "listName": "General",
-    "priority": "none",
-    "dueDate": null,
-    "appleReminderId": "44D18515-193A-4B9D-8876-76D97759EF7B"
-  },
-  {
-    "title": "Sign up for be your best",
+    "title": "Build out the case management app",
     "notes": "",
     "listName": "General",
     "priority": "none",
     "dueDate": null,
-    "appleReminderId": "839CEB9D-2AD6-4E34-8808-8381013CE39C"
+    "appleReminderId": "28A8758F-CFF6-4C2B-81BC-5F972C731D1D"
   },
   {
-    "title": "Review Matt Carlisle's time off requests in Gusto",
-    "notes": "Review time off requests submitted by Matt Carlisle for December 8 and December 14, 2026.",
-    "listName": "General",
-    "priority": "none",
-    "dueDate": null,
-    "appleReminderId": "13B29AA2-27DC-46AC-92FF-6D5576AB6164"
-  },
-  {
-    "title": "Call Jamie Hicks about becoming an employer partner",
-    "notes": "Jamie reached out from CleanAire expressing interest in learning more about becoming an employer partner and requested a phone call.",
-    "listName": "General",
-    "priority": "none",
-    "dueDate": null,
-    "appleReminderId": "EEBD0D46-94AB-40AB-8305-B5C6EE51F8C0"
-  },
-  {
-    "title": "Follow up on Kat Norsworthy's introduction regarding the Charleston connection",
-    "notes": "Kat reached out to connect you both to explore the best ways to work together.",
-    "listName": "General",
-    "priority": "none",
-    "dueDate": null,
-    "appleReminderId": "E1553AD3-77A8-4701-BBC5-EBA62A65B83A"
-  },
-  {
-    "title": "Have the app read everyone's calendar so I can ask me about follow ups on things like that",
+    "title": "Do a 12 days of Christmas thing for the stuff",
     "notes": "",
     "listName": "General",
     "priority": "none",
     "dueDate": null,
-    "appleReminderId": "23AE177A-FE97-4844-AA9D-76385A6167B5"
+    "appleReminderId": "90B0CB40-7016-4649-B69B-F56BCAC2C880"
   },
   {
-    "title": "Create a feedback loop where it is checking all of their progress and notes against a best practices skill or agent of built out of what referrals and other sources that need to be discussed and done",
+    "title": "Get the stuff together I need to complete the win assessment",
+    "notes": "",
+    "listName": "General",
+    "priority": "none",
+    "dueDate": "2026-12-08T05:00:00Z",
+    "appleReminderId": "30D32D41-0878-4F32-B0AD-A59C2DF706A5"
+  },
+  {
+    "title": "Train on tours for everyone. Document and train Matt",
     "notes": "",
     "listName": "General",
     "priority": "none",
     "dueDate": null,
-    "appleReminderId": "EA06D7CD-0A50-48C0-A0BE-C83B018ADC25"
+    "appleReminderId": "1AE0F8A2-432F-4DF4-8596-265B9F940E21"
   },
   {
-    "title": "Identify metrics that could tell me every day what someone has done with their time and some of that could even include GRASSHOPPER phone calls. Meetings. Points. Entries into apricot. Class. Etc",
+    "title": "Review Backline handoff files and assign team roles",
+    "notes": "Work through the access checklist in file 08 and designate an account owner to recreate the Claude project before Keith's account closes on the 18th.",
+    "listName": "General",
+    "priority": "none",
+    "dueDate": null,
+    "appleReminderId": "0E238F43-81DE-4DBD-A136-B56B304175B1"
+  },
+  {
+    "title": "Will log into SYNAPSE",
     "notes": "",
     "listName": "General",
     "priority": "none",
-    "dueDate": "2026-12-02T05:00:00Z",
-    "appleReminderId": "B0542BAD-BA07-48E7-8BDD-E41B35AEA262"
+    "dueDate": "2026-12-09T01:00:00Z",
+    "appleReminderId": "548C518A-784A-4F20-B8B3-DB7F31CAD85C"
   },
   {
-    "title": "Respond to Cerissa Bartlett Watson regarding Turn 90 and Partners in Change partnership",
-    "notes": "Cerissa reached out following Mr. Dantzler's graduation from Partners in Change to discuss continuing the partnership with Turn 90.",
+    "title": "Accept GitHub invite for the Cummins label station repository",
+    "notes": "Accept Kim Huey's GitHub invite for turn90-cummins-labels to access the code repository and technical README.",
     "listName": "General",
     "priority": "none",
     "dueDate": null,
-    "appleReminderId": "2B91A791-90EA-4B6C-9C4D-CFE53206D1B9"
+    "appleReminderId": "8CC3D8E9-FFAE-4F5A-8687-DB3ADDB64CB9"
   },
   {
-    "title": "Analyze the waitlist and whether people have done those gates and also consolidate the gates and briefcase",
-    "notes": "",
-    "listName": "General",
-    "priority": "none",
-    "dueDate": "2026-12-02T05:00:00Z",
-    "appleReminderId": "CCF56C2A-84E1-4D64-A74A-2B197240F3DB"
-  },
-  {
-    "title": "Create some synapse handouts for the app",
-    "notes": "",
+    "title": "Review Cummins label station handoff documentation and ownership transfer plan",
+    "notes": "Review Kim Huey's handoff docs, system ownership transfer guide, and move plan before meeting to decide how to maintain the software moving forward.",
     "listName": "General",
     "priority": "none",
     "dueDate": null,
-    "appleReminderId": "A367AC13-751E-4283-B365-C6025778E4DF"
+    "appleReminderId": "D6DCC96F-C10F-48F8-98BF-678743CA1626"
   },
   {
-    "title": "Develop android app for synapse and resource app",
-    "notes": "",
+    "title": "Implement a Slack form for orientation starts to automate Apricot ID creation and SkillCat setup",
+    "notes": "Automate Apricot ID generation and Monday morning SkillCat account setup when new orientation starts are logged.",
     "listName": "General",
     "priority": "none",
     "dueDate": null,
-    "appleReminderId": "C7836AD1-A05A-4353-84C1-78A4A9F841EA"
+    "appleReminderId": "C6AB1A52-642C-493A-910F-82F71ADB0CC4"
   },
   {
-    "title": "Check up with Brenda about the debit cards",
-    "notes": "",
+    "title": "Add waitlist management and orientation timing to the Thursday leadership meeting agenda",
+    "notes": "Place Charleston waitlist management strategy and orientation timing on the agenda for the upcoming leadership meeting.",
     "listName": "General",
     "priority": "none",
     "dueDate": null,
-    "appleReminderId": "0C65F546-3987-48E3-A271-C7E0CEBE463D"
+    "appleReminderId": "2ABC213C-978A-4775-81BC-DE3630865C60"
   },
   {
-    "title": "Look up ways to line a soccer field",
-    "notes": "",
+    "title": "Review SkillCat pathway with TB",
+    "notes": "Meet with TB to review the SkillCat pathway scorecard and metrics.",
     "listName": "General",
     "priority": "none",
     "dueDate": null,
-    "appleReminderId": "C08B9760-ACE4-411C-AA37-77EB9026D735"
+    "appleReminderId": "0C1B0641-695E-44A3-BB5D-59BE00877876"
   },
   {
-    "title": "Review Community Organizations by Service County spreadsheet from Kat",
-    "notes": "Kat Norsworthy shared the spreadsheet Copy of Community Orgs by Service County.xlsx with edit access.",
+    "title": "Send Friday curriculum module printing reminders to program managers",
+    "notes": "Send out weekly Friday reminders indicating which curriculum module to print to avoid skipped or mismatched modules.",
     "listName": "General",
     "priority": "none",
     "dueDate": null,
-    "appleReminderId": "AD8B70C5-D20D-48AF-81F2-3A82C54F71E9"
+    "appleReminderId": "6497D709-7F8F-4818-AD04-CA88A0005CB7"
   },
   {
-    "title": "Review Alexa Temple's time off request in Gusto",
-    "notes": "Alexa Temple requested 16.0 hours of time off for December 28 - 29, 2026.",
-    "listName": "General",
-    "priority": "none",
-    "dueDate": null,
-    "appleReminderId": "E5553418-8808-4F79-9BA4-0C81E839F3DA"
-  },
-  {
-    "title": "Respond to Autumn Fralix regarding ALA Green game attendance",
-    "notes": "Autumn asked about player attendance after only 6 of 9 showed up and requested player status updates for each game going forward.",
-    "listName": "General",
-    "priority": "none",
-    "dueDate": null,
-    "appleReminderId": "17B9D939-F5A5-487C-9B30-5A896515A970"
-  },
-  {
-    "title": "Follow up with Sean",
-    "notes": "",
-    "listName": "General",
-    "priority": "none",
-    "dueDate": "2026-12-03T05:00:00Z",
-    "appleReminderId": "F55AA56D-F8E7-41CF-A9AD-9E50E8DD10F0"
-  },
-  {
-    "title": "Tell the AI for the Turn90 app to only show actively enrolled reentry NAV and first shift participants",
+    "title": "Check my rebate from Verizon",
     "notes": "",
     "listName": "General",
     "priority": "none",
     "dueDate": null,
-    "appleReminderId": "8D74FB21-CC0A-4419-8963-E5F2BB53E98C"
+    "appleReminderId": "91C79191-EBC6-4736-A6C2-0C324E65AB66"
   },
   {
-    "title": "Need to refine the data more because it’s a lot.",
+    "title": "Check the Walmart part of the credit card",
     "notes": "",
     "listName": "General",
     "priority": "none",
     "dueDate": null,
-    "appleReminderId": "B8A47BCC-0749-46EC-BDC0-6BB9D1B85C16"
+    "appleReminderId": "807D0429-AB24-4105-9DDD-525E011E512E"
   },
   {
-    "title": "Review Google Cloud billing budget alert",
-    "notes": "Google Cloud reported that 100% of the $10.00 monthly budget for December was reached on December 3.",
+    "title": "Check my rebate from Verizon",
+    "notes": "",
     "listName": "General",
     "priority": "none",
     "dueDate": null,
-    "appleReminderId": "BF48CD8F-11C4-4237-9242-507CFC624DC7"
+    "appleReminderId": "C0F7EE4A-6C4E-4944-A0C4-86B790795B3A"
+  },
+  {
+    "title": "Check the Walmart part of the credit card",
+    "notes": "",
+    "listName": "General",
+    "priority": "none",
+    "dueDate": null,
+    "appleReminderId": "9717C81A-34D1-48A9-B7DA-9BFEC00AA9B6"
+  },
+  {
+    "title": "Schedule employer vetting meeting with Elizabeth Wintz to collect Cummins partnership details for HubSpot",
+    "notes": "Meet with Elizabeth Wintz to determine Cummins starting pay, hiring requirements, and referral processes, then log the onboarding notes in HubSpot.",
+    "listName": "General",
+    "priority": "none",
+    "dueDate": null,
+    "appleReminderId": "3328E35E-F600-4FC1-8CCC-956B7CD1B201"
+  },
+  {
+    "title": "Have Chance Simmons contact Brenda Pilon at Randstad for onboarding",
+    "notes": "Brenda requested that Chance contact her directly at 843-268-2617 to get set up for next week.",
+    "listName": "General",
+    "priority": "none",
+    "dueDate": null,
+    "appleReminderId": "A339E7DA-C871-43F0-96B6-11B4584CB3D5"
+  },
+  {
+    "title": "Review North Charleston Dental Outreach partnership proposal forwarded by Terrence",
+    "notes": "Terrence forwarded an introductory partnership inquiry from Kristen Jewell at North Charleston Dental Outreach.",
+    "listName": "General",
+    "priority": "none",
+    "dueDate": null,
+    "appleReminderId": "2F7BC2C6-024C-49EB-AE1E-DFE4AC210A02"
+  },
+  {
+    "title": "Pick up the three VR headsets for the Charleston program next week",
+    "notes": "Amy secured three free VR headsets with construction and manufacturing training for the Charleston program through March 31st.",
+    "listName": "General",
+    "priority": "none",
+    "dueDate": null,
+    "appleReminderId": "3DFB7956-A426-4C9E-858B-3740FCC15786"
+  },
+  {
+    "title": "Call Jeremy Walker at Jumpstart regarding participant referrals",
+    "notes": "Kat provided Jeremy Walker's contact information (704-860-2666) received from Arnold.",
+    "listName": "General",
+    "priority": "none",
+    "dueDate": null,
+    "appleReminderId": "087D7049-15CD-448B-810B-3D2C2AAF4095"
+  },
+  {
+    "title": "Review the Handoff folder shared by Kim Huey",
+    "notes": "Kim Huey shared a Google Drive folder named Handoff.",
+    "listName": "General",
+    "priority": "none",
+    "dueDate": null,
+    "appleReminderId": "57062E0A-403E-4E86-AC30-0C85E5965E4E"
+  },
+  {
+    "title": "Schedule time with Kim Huey to transfer ownership of the Cummins label station accounts",
+    "notes": "Coordinate a time before the 18th to create your logins and complete the account ownership transfer as requested by Kim.",
+    "listName": "General",
+    "priority": "none",
+    "dueDate": null,
+    "appleReminderId": "B6809BAB-9F65-4D34-9CDE-ABE6CB3F8D2F"
+  },
+  {
+    "title": "Create pre-screening script with three required questions for program managers to document in Apricot",
+    "notes": "Standardize pre-screening criteria covering housing, transportation, and drug testing readiness to ensure waitlist candidates are qualified to start immediately.",
+    "listName": "General",
+    "priority": "none",
+    "dueDate": null,
+    "appleReminderId": "3BB94D6F-AF3D-47C6-A1C1-54B340BA6D6E"
+  },
+  {
+    "title": "Document Jumpstart partnership policy in writing with Amy",
+    "notes": "Formalize enrollment boundaries and guidelines in writing to reduce staff change fatigue and define when Turn90 supports Jumpstart participants.",
+    "listName": "General",
+    "priority": "none",
+    "dueDate": null,
+    "appleReminderId": "8764F67A-4FB3-410C-B70E-2567222ECAB8"
+  },
+  {
+    "title": "Talk about the schedule in case planning going to the briefcase and case plans with program manager",
+    "notes": "",
+    "listName": "General",
+    "priority": "none",
+    "dueDate": "2026-12-18T05:00:00Z",
+    "appleReminderId": "511433E3-CEF7-4622-A3FC-561B137C7FB1"
+  },
+  {
+    "title": "Call Cedrick Morgan regarding disability and housing assistance",
+    "notes": "Cedrick Morgan (843-364-2786), a program graduate who had a stroke and is vision impaired, called seeking help with disability and housing programs.",
+    "listName": "General",
+    "priority": "none",
+    "dueDate": null,
+    "appleReminderId": "D9A416D3-DD6E-45DE-A99B-5EB18166FDB8"
+  },
+  {
+    "title": "Help Glezzy establish and document the Cummins record-keeping process",
+    "notes": "Work with Glezzy next week to implement the paper-based record-keeping forms and document the procedure to ensure PPAP compliance.",
+    "listName": "General",
+    "priority": "none",
+    "dueDate": null,
+    "appleReminderId": "890B288D-4508-4521-9DF3-0A658D9A668B"
+  },
+  {
+    "title": "Clarify the case plan structure and SkillCat changes with Amy",
+    "notes": "Align with Amy on unifying case plans and briefcase item tracking across programs along with upcoming SkillCat modifications.",
+    "listName": "General",
+    "priority": "none",
+    "dueDate": null,
+    "appleReminderId": "3CB014E0-0F51-456B-A188-D71A9A63DA47"
+  },
+  {
+    "title": "Train the team on health care options and exchange mechanics",
+    "notes": "Provide training to center directors and program managers regarding health care coverage options and the exchange system for participant gate completion.",
+    "listName": "General",
+    "priority": "none",
+    "dueDate": null,
+    "appleReminderId": "DD0959F2-7F17-417D-AFAC-7765C79FDF82"
+  },
+  {
+    "title": "Slack liberty and ask her what the $48 a month is for",
+    "notes": "",
+    "listName": "General",
+    "priority": "none",
+    "dueDate": null,
+    "appleReminderId": "939D3F59-B83D-466B-8CCE-FB89C77BA583"
+  },
+  {
+    "title": "Schedule TV time off",
+    "notes": "",
+    "listName": "General",
+    "priority": "none",
+    "dueDate": null,
+    "appleReminderId": "9CAA91F7-C3EF-49A6-B159-FCB64B5E6F1E"
+  },
+  {
+    "title": "How to use drive as the main backup for Mac",
+    "notes": "",
+    "listName": "General",
+    "priority": "none",
+    "dueDate": null,
+    "appleReminderId": "499EBF3F-C39B-4010-BD95-94ABC6C72125"
+  },
+  {
+    "title": "Connect HubSpot to my email",
+    "notes": "",
+    "listName": "General",
+    "priority": "none",
+    "dueDate": null,
+    "appleReminderId": "802F44C1-AB21-47CF-B4AD-806876BB5B4F"
+  },
+  {
+    "title": "Use 11 labs credits",
+    "notes": "",
+    "listName": "General",
+    "priority": "none",
+    "dueDate": null,
+    "appleReminderId": "176F0397-26E8-479B-A5E0-BE1A64C42F78"
   }
 ]

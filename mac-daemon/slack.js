@@ -37,7 +37,7 @@ async function getRecentSlackMessages(sinceTimestamp) {
     try {
         console.log("[Slack] Searching recent Huddle notes, transcripts & summaries...");
         const huddleFilesRes = await client.search.files({
-            query: '"Huddle notes" OR huddle',
+            query: 'huddle',
             sort: 'timestamp',
             sort_dir: 'desc',
             count: 20
@@ -71,30 +71,37 @@ async function getRecentSlackMessages(sinceTimestamp) {
         console.error("[Slack] Error searching huddle files:", huddleErr.message);
     }
     
-    // 2. Fetch Direct Mentions, Huddle Messages & Actionable Slack Search Results
+    // 2. Fetch Direct Mentions, DMs & Huddle Messages (Slack search does not support boolean OR; run separate queries)
     try {
         console.log("[Slack] Searching messages & huddle summaries mentioning Justin...");
-        const searchRes = await client.search.messages({
-            query: `to:me OR <@${JUSTIN_USER_ID}> OR ${JUSTIN_USERNAME} OR "huddle"`,
-            sort: 'timestamp',
-            sort_dir: 'desc',
-            count: 30
-        });
-        
-        for (const match of searchRes.messages?.matches || []) {
-            const ts = parseFloat(match.ts);
-            if (ts < minTime) continue;
-            
-            const msgId = `${match.channel?.id || match.channel?.name}_${match.ts}`;
-            if (seenMessageIds.has(msgId)) continue;
-            seenMessageIds.add(msgId);
-            
-            messages.push({
-                channel: match.channel?.name || 'Slack',
-                text: `[From @${match.username || 'user'} in #${match.channel?.name || 'chat'}]: ${match.text}`,
-                timestamp: ts,
-                isHuddle: (match.text || '').toLowerCase().includes('huddle')
-            });
+        const searchQueries = ['to:me', `<@${JUSTIN_USER_ID}>`, 'huddle'];
+        for (const q of searchQueries) {
+            try {
+                const searchRes = await client.search.messages({
+                    query: q,
+                    sort: 'timestamp',
+                    sort_dir: 'desc',
+                    count: 25
+                });
+                
+                for (const match of searchRes.messages?.matches || []) {
+                    const ts = parseFloat(match.ts);
+                    if (ts < minTime) continue;
+                    
+                    const msgId = `${match.channel?.id || match.channel?.name}_${match.ts}`;
+                    if (seenMessageIds.has(msgId)) continue;
+                    seenMessageIds.add(msgId);
+                    
+                    messages.push({
+                        channel: match.channel?.name || 'Slack',
+                        text: `[From @${match.username || 'user'} in #${match.channel?.name || 'chat'}]: ${match.text}`,
+                        timestamp: ts,
+                        isHuddle: q === 'huddle' || (match.text || '').toLowerCase().includes('huddle')
+                    });
+                }
+            } catch (qErr) {
+                console.error(`[Slack] Error searching messages for "${q}":`, qErr.message);
+            }
         }
     } catch (searchErr) {
         console.error("[Slack] Error searching messages:", searchErr.message);

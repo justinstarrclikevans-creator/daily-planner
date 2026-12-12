@@ -437,6 +437,8 @@ const FLAG_CATEGORY_LABELS = {
     release_handoff: 'Upcoming release — handoff checklist',
     missing_release_date: 'No projected release date on file',
     out_of_area_relocation: 'Out-of-area move / relocation mentioned',
+    missing_weekly_cp_review: 'Weekly CD/PM Case Plan review pending (Friday 100% Scorecard)',
+    missing_employer_options: 'Week 4+ First Shift missing 2–4 Employer Partner options',
 };
 
 const FLAG_EMOJI = {
@@ -454,6 +456,8 @@ const FLAG_EMOJI = {
     release_handoff: '🚪',
     missing_release_date: '📅',
     out_of_area_relocation: '🚚',
+    missing_weekly_cp_review: '📊',
+    missing_employer_options: '🎯',
 };
 
 const TITLE_RULES = [
@@ -690,6 +694,121 @@ function parseFirstShiftRoster(sections) {
         }));
 }
 
+const PORTAL_PARTICIPANTS_DIR = '/Users/justinevans/Desktop/Turn90/apps/first-shift/data/participants';
+
+function readJsonSafe(p) {
+    try {
+        return fs.existsSync(p) ? JSON.parse(fs.readFileSync(p, 'utf8')) : null;
+    } catch {
+        return null;
+    }
+}
+
+/** Monday (YYYY-MM-DD) of the week containing reportDate. */
+function mondayOfWeek(reportDate) {
+    const d = new Date(`${reportDate}T12:00:00Z`);
+    if (Number.isNaN(d.getTime())) return null;
+    const offset = (d.getUTCDay() + 6) % 7; // Mon=0 … Sun=6
+    d.setUTCDate(d.getUTCDate() - offset);
+    return d.toISOString().slice(0, 10);
+}
+
+/**
+ * Turn90 portal briefcase.json → case_plan checks for the active First Shift roster:
+ *  - Week 4+ participants need ≥ 2 Employer Partner options (employer_option_1…4).
+ *  - Thu/Fri: case_plan.last_cd_pm_review_at must be on/after Monday of the report week (Friday 100% Scorecard).
+ */
+function parsePortalCasePlanFlags(center, firstShiftRoster, reportDate) {
+    if (!FIRST_SHIFT_CENTER_KEYS.includes(center.key) || !Array.isArray(firstShiftRoster) || firstShiftRoster.length === 0) return [];
+    let dirs;
+    try {
+        if (!fs.existsSync(PORTAL_PARTICIPANTS_DIR)) return [];
+        dirs = fs.readdirSync(PORTAL_PARTICIPANTS_DIR, { withFileTypes: true }).filter((d) => d.isDirectory());
+    } catch (e) {
+        console.warn('[Center Ops] Could not list portal participants:', e.message);
+        return [];
+    }
+
+    // Index portal participants by Apricot record id and normalized name.
+    const byId = new Map();
+    const byName = new Map();
+    for (const d of dirs) {
+        const dir = path.join(PORTAL_PARTICIPANTS_DIR, d.name);
+        const profile = readJsonSafe(path.join(dir, 'profile.json')) || {};
+        const cpRaw = (readJsonSafe(path.join(dir, 'briefcase.json')) || {}).case_plan;
+        const cp = cpRaw && typeof cpRaw === 'object' ? cpRaw : {};
+        const entry = { dir, cp };
+        const ids = [profile.apricot_id, cp.apricot_id, cp.record_id, cp.apricot_record_id]
+            .map((v) => String(v ?? '').replace(/^#/, '').trim())
+            .filter(Boolean);
+        for (const id of ids) if (!byId.has(id)) byId.set(id, entry);
+        const n = normName(profile.name || d.name.replace(/_/g, ' '));
+        if (n && !byName.has(n)) byName.set(n, entry);
+    }
+
+    const weekday = weekdayOf(reportDate);
+    const checkReview = weekday === 4 || weekday === 5;
+    const monday = checkReview ? mondayOfWeek(reportDate) : null;
+    const missingEmployerPeople = [];
+    const missingReviewPeople = [];
+
+    for (const rosterPerson of firstShiftRoster) {
+        const rid = String(rosterPerson.recordId || '').replace(/^#/, '').trim();
+        const match = (rid && byId.get(rid)) || byName.get(normName(rosterPerson.name));
+        if (!match) continue;
+        const cp = match.cp;
+
+        if (Number(rosterPerson.weeks) >= 4) {
+            const optCount = [cp.employer_option_1, cp.employer_option_2, cp.employer_option_3, cp.employer_option_4].filter(
+                (v) => String(v ?? '').trim() !== ''
+            ).length;
+            if (optCount < 2) {
+                missingEmployerPeople.push({
+                    name: rosterPerson.name,
+                    recordId: rosterPerson.recordId,
+                    detail: 'Wk ' + rosterPerson.weeks + ' · ' + optCount + '/2+ options',
+                });
+            }
+        }
+
+        if (checkReview && monday) {
+            const last = String(cp.last_cd_pm_review_at ?? '').trim();
+            const lastDate = /^\d{4}-\d{2}-\d{2}/.test(last) ? last.slice(0, 10) : '';
+            if (!lastDate || lastDate < monday) {
+                missingReviewPeople.push({
+                    name: rosterPerson.name,
+                    recordId: rosterPerson.recordId,
+                    detail: cp.last_cd_pm_review_at ? 'last reviewed ' + cp.last_cd_pm_review_at : 'not yet reviewed',
+                });
+            }
+        }
+    }
+
+    const flags = [];
+    if (missingEmployerPeople.length) {
+        flags.push(
+            makeFlag(center, {
+                idBase: 'missing_employer_options-fs',
+                category: 'missing_employer_options',
+                title: 'Week 4+ First Shift — fewer than 2 Employer Partner options on Case Plan',
+                people: missingEmployerPeople,
+            })
+        );
+    }
+    if (missingReviewPeople.length) {
+        flags.push(
+            makeFlag(center, {
+                idBase: 'missing_weekly_cp_review-fs',
+                category: 'missing_weekly_cp_review',
+                title: 'Weekly CD/PM Case Plan review not logged since Monday ' + monday,
+                people: missingReviewPeople,
+                severity: weekday === 5 ? 'high' : 'normal',
+            })
+        );
+    }
+    return flags;
+}
+
 const LOCAL_METRO_CITIES = {
     charleston: /^(?:Charleston|North Charleston|Summerville|Mount Pleasant|Goose Creek|Hanahan|Ladson|Moncks Corner)$/i,
     columbia: /^(?:Columbia|West Columbia|Cayce|Lexington|Irmo|Blythewood|Elgin|Hopkins)$/i,
@@ -855,6 +974,8 @@ function parseCenterReport(center, md, reportDate) {
         flags.push(...parseRnFlagBullets(center, sections));
         flags.push(...parseSkillCatStalls(center, sections, activeNames));
         if (activeNames.length > 0) flags.push(...parseRelocationFlags(center, sections, activeNames));
+        const firstShiftRoster = center.key === 'reentry_nav' ? [] : parseFirstShiftRoster(sections);
+        flags.push(...parsePortalCasePlanFlags(center, firstShiftRoster, reportDate));
     }
     if (activeNameSet.size > 0) {
         flags = flags

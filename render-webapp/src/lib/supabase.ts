@@ -330,6 +330,7 @@ export type AgentJobType =
   | 'code_change'
   | 'training_brief'
   | 'l10_brief'
+  | 'liturgy_brief'
   | 'knowledge_promote'
   | 'knowledge_rule_save';
 

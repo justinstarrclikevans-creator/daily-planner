@@ -26,6 +26,7 @@ import L10BriefHitlPanel from './L10BriefHitlPanel';
 import {
   AlertTriangle,
   Archive,
+  BookOpen,
   Bot,
   CalendarClock,
   Check,
@@ -59,19 +60,21 @@ import {
 type SubTabId = 'needs_you' | 'briefs';
 type MoreSectionId = 'ventures' | 'history' | 'settings';
 
-const BRIEF_JOB_TYPES = ['training_brief', 'l10_brief'];
+const BRIEF_JOB_TYPES = ['training_brief', 'l10_brief', 'liturgy_brief'];
 const ARCHIVED_BRIEF_STATUSES = ['executed', 'rejected'];
 
-type BriefCategoryId = 'classroom' | 'case_management' | 'program_archive';
+type BriefCategoryId = 'classroom' | 'case_management' | 'liturgy' | 'program_archive';
 
 const BRIEF_CATEGORIES: { id: BriefCategoryId; label: string }[] = [
   { id: 'classroom', label: 'Classroom Coaching (By Center)' },
   { id: 'case_management', label: 'Case Management' },
+  { id: 'liturgy', label: 'Daily Liturgy & Meditation' },
   { id: 'program_archive', label: 'Program Briefs Archive' },
 ];
 
 /** Classroom (per-center + consolidated) and CM HITL briefs get their own lanes; L10s and legacy briefs go to the archive. */
 function getBriefCategory(job: AgentJob): BriefCategoryId {
+  if (job.job_type === 'liturgy_brief') return 'liturgy';
   const scope = (job.output_payload?.briefScope || 'combined') as BriefScope;
   if (job.job_type === 'training_brief' && scope === 'classroom_center') return 'classroom';
   if (job.job_type === 'training_brief' && scope === 'case_management') return 'case_management';
@@ -254,6 +257,12 @@ function getApprovalEffect(
     }
     case 'knowledge_promote':
       return { tone: 'internal', banner: '🧠 Saves this as a permanent AI rule. Nobody gets an email or Slack message.' };
+    case 'liturgy_brief':
+      return {
+        tone: 'internal',
+        banner: '🙏 Marks today\'s liturgy as read and archives it to Briefs. Nobody gets an email or Slack message.',
+        buttonLabel: 'Mark Read',
+      };
     default:
       return null;
   }
@@ -298,6 +307,7 @@ type CardFrame = { accent: string; label: string };
 function getCardFrame(job: AgentJob): CardFrame {
   if (job.job_type === 'training_brief') return { accent: 'border-t-emerald-500', label: 'Training & CM Brief' };
   if (job.job_type === 'l10_brief') return { accent: 'border-t-amber-500', label: 'L10 Meeting Brief' };
+  if (job.job_type === 'liturgy_brief') return { accent: 'border-t-violet-500', label: 'Daily Liturgy & Meditation' };
   if (isSlackJob(job)) return { accent: 'border-t-fuchsia-500', label: 'Slack Draft' };
   if (isEmailJob(job)) return { accent: 'border-t-indigo-500', label: 'Email Draft' };
   return { accent: 'border-t-slate-500', label: getJobTypeLabel(job) };
@@ -502,6 +512,7 @@ const JOB_TYPE_LABELS: Record<string, string> = {
   code_change: 'Build',
   training_brief: 'Training Brief',
   l10_brief: 'L10 Brief',
+  liturgy_brief: 'Daily Liturgy',
   knowledge_promote: 'Permanent AI Rule',
   knowledge_rule_save: 'Coaching Rule',
 };
@@ -560,6 +571,10 @@ function getJobSummary(job: AgentJob, payload: Record<string, any>): string {
       }
       return `${c} classroom + ${cm} case-management reviews${repeat}${date}`;
     }
+    case 'liturgy_brief':
+      return `Common Prayer · Thich Nhat Hanh${payload.hasCac ? ' · Richard Rohr (CAC)' : ''}${
+        payload.dateLabel ? ` · ${payload.dateLabel}` : payload.briefDate ? ` · ${payload.briefDate}` : ''
+      }`;
     case 'l10_brief':
       return payload.l10Type === 'leadership' ? 'Leadership L10 (Wed 12:00) pre-meeting brief' : 'Program L10 (Tue) pre-meeting brief';
     case 'plan_venture':
@@ -733,7 +748,7 @@ export default function AICeoWorkspace({
   );
 
   const briefCategoryCounts = useMemo(() => {
-    const counts: Record<BriefCategoryId, number> = { classroom: 0, case_management: 0, program_archive: 0 };
+    const counts: Record<BriefCategoryId, number> = { classroom: 0, case_management: 0, liturgy: 0, program_archive: 0 };
     for (const j of statusFilteredBriefJobs) counts[getBriefCategory(j)]++;
     return counts;
   }, [statusFilteredBriefJobs]);
@@ -1168,6 +1183,26 @@ export default function AICeoWorkspace({
     }
   };
 
+  /** On-demand: today's Daily Liturgy & Meditation (mirrors queueDailyLiturgyBrief in mac-daemon/sync.js). */
+  const handleQueueLiturgyBrief = async () => {
+    setIsQuickSubmitting(true);
+    try {
+      const date = easternDateLabel();
+      await createAgentJob(
+        {
+          agentRole: 'ceo',
+          jobType: 'liturgy_brief',
+          title: `Daily Liturgy & Meditation — ${date}`,
+          prompt: "Generate today's Daily Liturgy & Meditation brief.",
+          outputPayload: { briefDate: date, onDemand: true },
+        },
+        "Queued today's Daily Liturgy — it will show up in Needs Your Review when ready."
+      );
+    } finally {
+      setIsQuickSubmitting(false);
+    }
+  };
+
   const handleStageSlack = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!stageSlackRecipient.trim() || !stageSlackText.trim()) {
@@ -1385,6 +1420,8 @@ export default function AICeoWorkspace({
           ? `Approved — sending Slack DM to ${nextPayload.recipientName} now.`
           : job.job_type === 'l10_brief'
           ? `Approved — adding checked tasks and creating Slack drafts for "${job.title}".`
+          : job.job_type === 'liturgy_brief'
+          ? `Marked "${job.title}" as read.`
           : job.job_type === 'knowledge_promote'
           ? `Approved — saving "${job.title}" as a permanent AI rule.`
           : `Approved "${job.title}" — executing in background.`
@@ -1950,6 +1987,15 @@ export default function AICeoWorkspace({
                 >
                   <CalendarClock className="h-3.5 w-3.5" aria-hidden="true" />
                   <span>Prep Leadership L10</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={isQuickSubmitting}
+                  onClick={handleQueueLiturgyBrief}
+                  className="inline-flex items-center gap-1.5 min-h-[36px] px-3 py-1.5 rounded-lg text-xs font-semibold disabled:opacity-50 bg-violet-500/15 text-violet-200 hover:bg-violet-500/25"
+                >
+                  <BookOpen className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>Daily Liturgy</span>
                 </button>
                 <button
                   type="button"
@@ -2603,7 +2649,7 @@ export default function AICeoWorkspace({
                   const venture = ventures.find((v) => v.id === job.venture_id);
                   const resMeta = job.execution_result || {};
                   const hasOutput = Boolean(job.output_markdown && job.output_markdown.trim());
-                  const isBriefJob = job.job_type === 'training_brief' || job.job_type === 'l10_brief';
+                  const isBriefJob = BRIEF_JOB_TYPES.includes(job.job_type);
                   const isExpanded = hasOutput && expandedActivityJobId === job.id;
                   const outputRegionId = `activity-output-${job.id}`;
                   return (
@@ -3222,6 +3268,7 @@ export default function AICeoWorkspace({
                 const frame = getCardFrame(job);
                 const isTrainingBrief = job.job_type === 'training_brief';
                 const isL10Brief = job.job_type === 'l10_brief';
+                const isLiturgyBrief = job.job_type === 'liturgy_brief';
                 const isKnowledgePromote = job.job_type === 'knowledge_promote';
                 const summaryLine = getJobSummary(job, payload);
                 const approvalEffect = isFailed
@@ -3256,6 +3303,8 @@ export default function AICeoWorkspace({
                   ? 'Saves your coaching decisions, archives this brief, and creates any checked Slack drafts as separate cards.'
                   : isL10Brief
                   ? 'Archives this brief, adds checked tasks to your list, and creates any Slack drafts as separate cards.'
+                  : isLiturgyBrief
+                  ? 'Marks today\'s liturgy as read and archives it. Nothing is sent.'
                   : isKnowledgePromote
                   ? 'Saves this as a permanent AI rule.'
                   : job.job_type === 'plan_venture'
@@ -3563,7 +3612,7 @@ export default function AICeoWorkspace({
                         </summary>
                         <div className="px-4 sm:px-6 pb-4 sm:pb-6 pt-1">
                           <FormattedDocument
-                            variant={isTrainingBrief || isL10Brief ? 'article' : 'compact'}
+                            variant={isTrainingBrief || isL10Brief || isLiturgyBrief ? 'article' : 'compact'}
                             content={markdownDrafts[job.id] || job.output_markdown || '_Nothing has been written yet._'}
                           />
                         </div>
@@ -3915,6 +3964,8 @@ export default function AICeoWorkspace({
                     <GraduationCap className="h-3.5 w-3.5" aria-hidden="true" />
                   ) : c.id === 'case_management' ? (
                     <Users className="h-3.5 w-3.5" aria-hidden="true" />
+                  ) : c.id === 'liturgy' ? (
+                    <BookOpen className="h-3.5 w-3.5" aria-hidden="true" />
                   ) : (
                     <Archive className="h-3.5 w-3.5" aria-hidden="true" />
                   )}
@@ -3967,6 +4018,8 @@ export default function AICeoWorkspace({
                     ? 'No open classroom briefs. Each center\'s brief arrives here every weekday morning.'
                     : briefCategory === 'case_management'
                     ? 'No open case management briefs.'
+                    : briefCategory === 'liturgy'
+                    ? "No open liturgy. Today's Daily Liturgy & Meditation arrives here every morning at 7:00 AM."
                     : 'No active program briefs. Program & Leadership L10 briefs land here when generated.'
                   : 'No archived briefs here yet. Briefs you approve or skip show up here.'}
               </div>
@@ -3974,6 +4027,9 @@ export default function AICeoWorkspace({
               <div className="space-y-8">
                 {briefJobs.map((job, cardIdx) => {
                   const isTraining = job.job_type === 'training_brief';
+                  const isLiturgy = job.job_type === 'liturgy_brief';
+                  const isL10 = job.job_type === 'l10_brief';
+                  const briefApproveLabel = isLiturgy ? 'Mark Read' : 'Approve & Save Brief';
                   const payload = getPayloadForJob(job);
                   const res = job.execution_result || {};
                   const isBusy = Boolean(busyJobIds[job.id]);
@@ -4012,6 +4068,11 @@ export default function AICeoWorkspace({
                                   </span>
                                 )}
                               </>
+                            ) : isLiturgy ? (
+                              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-violet-500/15 text-violet-200 text-[10px] font-semibold">
+                                <BookOpen className="h-2.5 w-2.5" />
+                                <span>{payload.hasCac ? 'Liturgy + CAC' : 'Liturgy'}</span>
+                              </span>
                             ) : (
                               <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-amber-500/15 text-amber-200 text-[10px] font-semibold">
                                 <CalendarClock className="h-2.5 w-2.5" />
@@ -4046,7 +4107,7 @@ export default function AICeoWorkspace({
                         <p className="text-xs text-rose-300 break-words">Didn&rsquo;t finish: {job.execution_error}</p>
                       )}
 
-                      <RecurringIssuesBanner issues={getRecurringIssues(payload)} />
+                      {!isLiturgy && <RecurringIssuesBanner issues={getRecurringIssues(payload)} />}
 
                       {isTraining && canReview && (
                         <TrainingBriefHitlPanel
@@ -4062,7 +4123,7 @@ export default function AICeoWorkspace({
                         />
                       )}
 
-                      {!isTraining && !isPending && (
+                      {isL10 && !isPending && (
                         <L10BriefHitlPanel
                           jobId={`briefs-${job.id}`}
                           items={
@@ -4113,6 +4174,8 @@ export default function AICeoWorkspace({
                               }.`
                             : res.action === 'l10_brief_processed'
                             ? `Added ${(res.createdTodos || []).length} task(s) and created ${(res.stagedCards || []).length} Slack draft(s).`
+                            : res.action === 'liturgy_brief_read'
+                            ? 'Marked read.'
                             : 'Approved.'}
                         </p>
                       )}
@@ -4120,10 +4183,12 @@ export default function AICeoWorkspace({
                       {canReview && (
                         <ApprovalEffectBanner
                           effect={null}
-                          buttonLabel="Approve & Save Brief"
+                          buttonLabel={briefApproveLabel}
                           fallback={
                             isTraining
                               ? 'Saves your coaching decisions, archives this brief, and creates any checked Slack drafts as separate cards.'
+                              : isLiturgy
+                              ? "Marks today's liturgy as read and archives it. Nothing is sent."
                               : 'Archives this brief, adds checked tasks to your list, and creates any Slack drafts as separate cards.'
                           }
                         />
@@ -4153,7 +4218,7 @@ export default function AICeoWorkspace({
                                 className="inline-flex items-center gap-1.5 min-h-[36px] px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-xs font-bold text-white disabled:opacity-50"
                               >
                                 <Check className="h-3.5 w-3.5" aria-hidden="true" />
-                                <span>{isBusy ? 'Submitting...' : 'Approve & Save Brief'}</span>
+                                <span>{isBusy ? 'Submitting...' : briefApproveLabel}</span>
                               </button>
                             </>
                           ) : (
