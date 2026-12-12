@@ -417,6 +417,7 @@ const FLAG_CATEGORY_LABELS = {
     bio_info_payroll: 'Bio Info incomplete — blocks Thursday payroll',
     release_handoff: 'Upcoming release — handoff checklist',
     missing_release_date: 'No projected release date on file',
+    out_of_area_relocation: 'Out-of-area move / relocation mentioned',
 };
 
 const FLAG_EMOJI = {
@@ -433,6 +434,7 @@ const FLAG_EMOJI = {
     bio_info_payroll: '💵',
     release_handoff: '🚪',
     missing_release_date: '📅',
+    out_of_area_relocation: '🚚',
 };
 
 const TITLE_RULES = [
@@ -444,6 +446,7 @@ const TITLE_RULES = [
     { re: /not\s+on\s+pace.*briefcase/i, category: 'briefcase_pace' },
     { re: /no\s+contact\s+in\s+last\s+7\s+days/i, category: 'rn_no_contact' },
     { re: /without\s+job\s+check-?in/i, category: 'job_checkin' },
+    { re: /out-of-area\s+(?:move|relocation)|relocat(?:ing|ion)\s+out\s+of\s+area/i, category: 'out_of_area_relocation' },
 ];
 
 function categoryForTitle(title) {
@@ -644,6 +647,86 @@ function parseSkillCatStalls(center, sections, activeNames) {
     return [makeFlag(center, { idBase: 'skillcat_stall-fs', category: 'skillcat_stall', title: 'SkillCat stalls — active First Shift', people })];
 }
 
+const FIRST_SHIFT_CENTER_KEYS = ['columbia', 'spartanburg', 'charleston'];
+
+function isBlankCell(v) {
+    return /^(?:|—|-|none)$/i.test(String(v ?? '').trim());
+}
+
+/** Active First Shift roster rows → [{ recordId, name, weeks, pointsWeek }]. */
+function parseFirstShiftRoster(sections) {
+    const dash = sections.find((s) => /First Shift Active Dashboard/i.test(s.title));
+    if (!dash) return [];
+    const rows = parseTable(dash.lines);
+    const keys = Object.keys(rows[0] || {});
+    const wksKey = keys.find((k) => /^wks?\b|^weeks?\b/i.test(k));
+    const ptsKey = keys.find((k) => /^pts/i.test(k));
+    return rows
+        .filter((r) => !isBlankCell(r.Name))
+        .map((r) => ({
+            recordId: isBlankCell(r['Record ID']) ? '' : String(r['Record ID']).trim(),
+            name: String(r.Name).trim(),
+            weeks: wksKey && !isBlankCell(r[wksKey]) ? String(r[wksKey]).trim() : '—',
+            pointsWeek: ptsKey && !isBlankCell(r[ptsKey]) ? String(r[ptsKey]).trim() : '0',
+        }));
+}
+
+const LOCAL_METRO_CITIES = {
+    charleston: /^(?:Charleston|North Charleston|Summerville|Mount Pleasant|Goose Creek|Hanahan|Ladson|Moncks Corner)$/i,
+    columbia: /^(?:Columbia|West Columbia|Cayce|Lexington|Irmo|Blythewood|Elgin|Hopkins)$/i,
+    spartanburg: /^(?:Spartanburg|Greer|Duncan|Lyman|Wellford|Boiling Springs|Roebuck|Inman)$/i,
+};
+
+// Capitalized program/status phrases that follow "transfer/move to" but are not places.
+const NON_PLACE_WORDS = /^(?:Home|Work|Phase|Gate|Week|Module|Reentry|First|Prison|Apricot|Briefcase|Case|Level|Step|Stage|Program|Job|The)\b/;
+
+const RELOCATION_RE = /\b(?:[Mm]ov(?:e|ing)|[Rr]elocat(?:e|ing|ion)|[Tt]ransfer(?:ring)?)\s+(?:back\s+)?to\s+([A-Z][a-z]+(?:\s+[A-Z][a-z]+)?)/g;
+
+/** Flag active First Shift participants whose Case Plan / Briefcase feedback mentions moving outside the center's metro. */
+function parseRelocationFlags(center, sections, activeNames) {
+    if (!activeNames?.length) return [];
+    const idx = sections.findIndex((s) => s.level === 2 && /^5\.\s*Case Plan\s*&\s*Briefcase Feedback/i.test(s.title));
+    if (idx < 0) return [];
+    const lines = [...sections[idx].lines];
+    for (let i = idx + 1; i < sections.length && sections[i].level > 2; i++) lines.push(...sections[i].lines);
+
+    const localRe = LOCAL_METRO_CITIES[center.key] || null;
+    const activeByNorm = new Map(activeNames.map((n) => [normName(n), n]));
+    const people = new Map();
+    for (const raw of lines) {
+        const line = String(raw || '');
+        if (!line.trim()) continue;
+        // Identify the participant: bolded "**Name (#id, …):**" prefix first, else any active name in the line.
+        const lead = line.match(/^\s*-\s+\*\*([^()*:]+?)\s*(?:\((?:#?(\d+))?[^)]*\))?:?\*\*/);
+        let name = lead ? activeByNorm.get(normName(lead[1])) : null;
+        const recordId = lead?.[2] || '';
+        if (!name) {
+            const normLine = ` ${normName(line)} `;
+            name = activeNames.find((n) => normLine.includes(` ${normName(n)} `)) || null;
+        }
+        if (!name) continue;
+        for (const m of line.matchAll(RELOCATION_RE)) {
+            const place = m[1].trim();
+            if (NON_PLACE_WORDS.test(place)) continue;
+            if (localRe && localRe.test(place)) continue;
+            if (!people.has(normName(name))) {
+                people.set(normName(name), { name, recordId, detail: `mentions ${m[0].trim()}` });
+            }
+            break;
+        }
+    }
+    if (!people.size) return [];
+    return [
+        makeFlag(center, {
+            idBase: 'out_of_area_relocation-fs',
+            category: 'out_of_area_relocation',
+            title: 'Out-of-area move / relocation mentioned in case notes',
+            people: [...people.values()],
+            severity: 'high',
+        }),
+    ];
+}
+
 function parseBriefcaseSummary(sections) {
     const out = [];
     for (const s of sections) {
@@ -752,6 +835,7 @@ function parseCenterReport(center, md, reportDate) {
         flags.push(...parseOperationalFlagSections(center, sections, reportDate));
         flags.push(...parseRnFlagBullets(center, sections));
         flags.push(...parseSkillCatStalls(center, sections, activeNames));
+        if (activeNames.length > 0) flags.push(...parseRelocationFlags(center, sections, activeNames));
     }
     if (activeNameSet.size > 0) {
         flags = flags
@@ -767,6 +851,7 @@ function parseCenterReport(center, md, reportDate) {
     return {
         flags: dedupeFlagIds(flags),
         briefcaseSummary: center.key === 'prison' ? [] : parseBriefcaseSummary(sections),
+        firstShiftRoster: center.key === 'prison' || center.key === 'reentry_nav' ? [] : parseFirstShiftRoster(sections),
     };
 }
 
@@ -841,14 +926,19 @@ function applyOverrides(center, flags, reportDate, overrides = readCenterOverrid
     return out;
 }
 
-/** Load + parse + apply overrides for one center. Returns { center, reportDate, found, flags, open, resolved, briefcaseSummary }. */
+/** Load + parse + apply overrides for one center. Returns { center, reportDate, found, flags, open, resolved, briefcaseSummary, firstShiftRoster }. */
 function loadCenterFlags(centerKey, reportDate) {
     const center = getCenter(centerKey);
     if (!center) throw new Error(`Unknown center ${centerKey}`);
     const md = readCenterReportMarkdown(center, reportDate);
-    if (!md) return { center, reportDate, found: false, flags: [], open: [], resolved: [], briefcaseSummary: [] };
+    if (!md) return { center, reportDate, found: false, flags: [], open: [], resolved: [], briefcaseSummary: [], firstShiftRoster: [] };
     const parsed = parseCenterReport(center, md, reportDate);
-    const flags = applyOverrides(center, parsed.flags, reportDate);
+    const overrides = readCenterOverrides();
+    const flags = applyOverrides(center, parsed.flags, reportDate, overrides);
+    const firstShiftRoster = (parsed.firstShiftRoster || []).filter((p) => {
+        const entry = overrides.participantOverrides?.[`${center.key}:${normName(p.name)}`];
+        return !(entry && entry.scope === 'permanent' && (entry.categories || []).includes('*'));
+    });
     return {
         center,
         reportDate,
@@ -857,6 +947,7 @@ function loadCenterFlags(centerKey, reportDate) {
         open: flags.filter((f) => !f.resolved),
         resolved: flags.filter((f) => f.resolved),
         briefcaseSummary: parsed.briefcaseSummary,
+        firstShiftRoster,
     };
 }
 
@@ -938,7 +1029,7 @@ function parseFlagActionValue(value) {
 }
 
 /** Per-center Exception Flag card (posted to the center's #t90-*-ops channel). */
-function buildCenterFlagCardBlocks({ center, reportDate, flags, briefcaseSummary = [] }) {
+function buildCenterFlagCardBlocks({ center, reportDate, flags, briefcaseSummary = [], firstShiftRoster = [] }) {
     const staff = center.members.filter((m) => m !== JUSTIN_USER_ID && !isExcludedUser(m)).map((m) => `<@${m}>`);
     const open = flags.filter((f) => !f.resolved).length;
     const blocks = [
@@ -948,6 +1039,17 @@ function buildCenterFlagCardBlocks({ center, reportDate, flags, briefcaseSummary
                 (briefcaseSummary.length ? `\n💼 ${briefcaseSummary.map(escapeMrkdwn).join(' · ')}` : '')
         ),
     ];
+    if (FIRST_SHIFT_CENTER_KEYS.includes(center.key)) {
+        const rosterLines = firstShiftRoster.length
+            ? firstShiftRoster.map(
+                  (p) =>
+                      '• *' + escapeMrkdwn(p.name) + '*' +
+                      (p.recordId ? ' (#' + escapeMrkdwn(p.recordId) + ')' : '') +
+                      ' — Wk ' + escapeMrkdwn(p.weeks) + ' · *' + escapeMrkdwn(p.pointsWeek) + ' pts* this wk'
+              )
+            : ['_No active First Shift participants enrolled._'];
+        blocks.push(section(['*📋 Active First Shift Roster (' + firstShiftRoster.length + ')*', ...rosterLines].join('\n'), 'cof_fs_roster'));
+    }
     if (!flags.length) {
         blocks.push(section('🎉 No exception flags in today\'s supervision report.'));
     }
@@ -989,7 +1091,8 @@ function buildCombinedRollupBlocks({ reportDate, centersData = loadAllCenterFlag
         const ch = channels[c.center.key];
         const chLabel = ch?.channelId ? `<#${ch.channelId}>` : `#${c.center.channelName} _(not provisioned)_`;
         const sent = dayState.centerMessages?.[c.center.key];
-        const status = !c.found ? '_report not found_' : `${c.open.length} open · ${c.resolved.length} handled${sent ? ' · 📨 dispatched' : ''}`;
+        const fsSnippet = FIRST_SHIFT_CENTER_KEYS.includes(c.center.key) && c.firstShiftRoster?.length ? ' · FS Active: ' + c.firstShiftRoster.length : '';
+        const status = !c.found ? '_report not found_' : `${c.open.length} open · ${c.resolved.length} handled${fsSnippet}${sent ? ' · 📨 dispatched' : ''}`;
         const top = c.open
             .slice(0, 5)
             .map((f) => `   ${f.severity === 'high' ? '⚠️' : '•'} ${escapeMrkdwn(f.label)} (${f.people.length})`)
@@ -1072,7 +1175,7 @@ async function refreshCenterFlagCard({ slackClient, reportDate, centerKey }) {
             channel: msg.channel,
             ts: msg.ts,
             text: `🚩 ${data.center.label} — Exception Flags (${reportDate})`,
-            blocks: buildCenterFlagCardBlocks({ center: data.center, reportDate, flags: data.flags, briefcaseSummary: data.briefcaseSummary }),
+            blocks: buildCenterFlagCardBlocks({ center: data.center, reportDate, flags: data.flags, briefcaseSummary: data.briefcaseSummary, firstShiftRoster: data.firstShiftRoster }),
         });
         return true;
     } catch (e) {
@@ -1148,7 +1251,7 @@ async function dispatchCenterFlags({ slackClient, reportDate, userId = JUSTIN_US
             const res = await slackClient.chat.postMessage({
                 channel: ch.channelId,
                 text: `🚩 ${center.label} — Exception Flags (${reportDate}): ${data.open.length} open`,
-                blocks: buildCenterFlagCardBlocks({ center, reportDate, flags: data.flags, briefcaseSummary: data.briefcaseSummary }),
+                blocks: buildCenterFlagCardBlocks({ center, reportDate, flags: data.flags, briefcaseSummary: data.briefcaseSummary, firstShiftRoster: data.firstShiftRoster }),
                 unfurl_links: false,
                 unfurl_media: false,
             });
