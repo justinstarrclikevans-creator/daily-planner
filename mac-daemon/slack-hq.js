@@ -2081,7 +2081,7 @@ async function fetchThreadContextNamed(channel, threadTs, currentTs) {
  * Answer a question scoped to one center (or all centers from the #justin-hq Roll-Up): supervision report data +
  * center-scoped Classroom/CM evaluation transcripts. Zero numeric scores; [MM:SS] verbatim quotes only.
  */
-async function answerCenterQuestion({ center, reportDate, question, threadContext, evalJob = null, askerLabel = 'a Center Director' }) {
+async function answerCenterQuestion({ center, reportDate, question, threadContext, evalJob = null, askerLabel = 'a Center Director', includeEvaluations = true }) {
     const co = lazy.centerOps();
     const { stripScores } = lazy.trainingBrief();
     const centers = center ? [center] : co.CENTERS;
@@ -2092,11 +2092,19 @@ async function answerCenterQuestion({ center, reportDate, question, threadContex
         const report = co.getCenterReportContext(c.key, reportDate, center ? 30000 : 9000);
         return `### ${c.label} — open flags (${reportDate})\n${flags}\n\n#### ${c.label} supervision report (PII removed)\n${report || '(report not found)'}`;
     });
+    if (includeEvaluations === false) {
+        // #t90-master-ops: ground on the all-centers Master (Universal) Supervision Report first.
+        const universal = co.getUniversalReportContext(reportDate, 18000);
+        reportBlocks.unshift(`### Turn90 Master Supervision Report — all centers (${reportDate}, PII removed)\n${universal || '(master report not found)'}`);
+        evalJob = null;
+    }
 
     let rows = [];
     let loadError = '';
     try {
-        if (evalJob) {
+        if (includeEvaluations === false) {
+            rows = []; // executive master channel: never load classroom/CM evaluation rows
+        } else if (evalJob) {
             const payload = evalJob.output_payload || {};
             const items = [
                 ...(Array.isArray(payload.classroomHitlItems) ? payload.classroomHitlItems : []).map((item) => ({ listKey: 'classroomHitlItems', item })),
@@ -2130,12 +2138,19 @@ async function answerCenterQuestion({ center, reportDate, question, threadContex
         /* optional */
     }
 
-    const prompt = `You are the Turn90 Center Ops assistant answering ${askerLabel}'s question in the ${center ? `${center.label} ops channel` : 'combined all-centers roll-up'}.
+    const evalRule = includeEvaluations === false
+        ? 'Classroom and case management session evaluations are NOT included in this executive master report channel. Answer strictly from the Master & Center Supervision Reports below; if asked about classroom evaluations, note that classroom evaluations are currently excluded from #t90-master-ops.'
+        : `When discussing a class or session, use exactly two headings: *What Went Well* and *How to Improve (Do's & Don'ts)*, and support points with verbatim transcript quotes of 6–35 words copied character-for-character, prefixed with the [MM:SS] timestamp, e.g. [12:04] (Matt): "…". Never paraphrase inside quotes and never invent timestamps.`;
+    const where = includeEvaluations === false
+        ? '#t90-master-ops executive channel (all centers, Master Supervision Report)'
+        : center ? `${center.label} ops channel` : 'combined all-centers roll-up';
+
+    const prompt = `You are the Turn90 Center Ops assistant answering ${askerLabel}'s question in the ${where}.
 
 RULES:
-1. Answer ONLY from the supervision report data and session transcripts/feedback below${center ? ` — and ONLY about ${center.label}. Never discuss other centers' participants or staff` : ''}. No outside knowledge.
+1. Answer ONLY from the supervision report data${includeEvaluations === false ? '' : ' and session transcripts/feedback'} below${center ? ` — and ONLY about ${center.label}. Never discuss other centers' participants or staff` : ''}. No outside knowledge.
 2. ZERO numeric scores for classes or case management: never mention scores, ratings, "/5", "/10", "/100", or rubric numbers. Describe performance qualitatively.
-3. When discussing a class or session, use exactly two headings: *What Went Well* and *How to Improve (Do's & Don'ts)*, and support points with verbatim transcript quotes of 6–35 words copied character-for-character, prefixed with the [MM:SS] timestamp, e.g. [12:04] (Matt): "…". Never paraphrase inside quotes and never invent timestamps.
+3. ${evalRule}
 4. ${co.MODULE_RULE_TEXT}
 5. Never output SSNs, dates of birth, or home addresses.
 6. If the data doesn't contain the answer, say so plainly.${rows.length === 0 ? ' No transcripts were loaded — do not fabricate quotes or timestamps.' : ''}
@@ -2145,9 +2160,7 @@ ${coachingBlock}
 ## Supervision report data
 ${reportBlocks.join('\n\n')}
 
-${evalJob ? `## Classroom feedback card\n${clip(co.scrubClassroomScores(stripScores(evalJob.output_markdown || '')), 6000)}\n` : ''}
-## Sessions
-${sessionBlocks.join('\n\n') || '(no session data available)'}
+${evalJob ? `## Classroom feedback card\n${clip(co.scrubClassroomScores(stripScores(evalJob.output_markdown || '')), 6000)}\n` : ''}${includeEvaluations === false ? '' : `## Sessions\n${sessionBlocks.join('\n\n') || '(no session data available)'}\n`}
 
 ${threadContext ? `## Earlier in this thread\n${threadContext}\n` : ''}
 ## Question
@@ -2166,6 +2179,7 @@ async function refreshCenterViews(reportDate, centerKey) {
     const co = lazy.centerOps();
     if (centerKey) await co.refreshCenterFlagCard({ slackClient: web, reportDate, centerKey }).catch(() => {});
     await co.updateCombinedRollupInJustinHq({ slackClient: web, reportDate }).catch(() => {});
+    await co.updateMasterOpsInSlack({ slackClient: web, reportDate }).catch(() => {});
 }
 
 /**
@@ -2349,6 +2363,16 @@ async function postCenterOpsRollup({ reportDate = null, onlyIfRecent = true, aut
     if (!co.getDayState(date).rollup?.ts) {
         rollupRes = await co.postCombinedRollup({ slackClient: web, reportDate: date });
     }
+    let masterRes = null;
+    const masterDay = co.getDayState(date);
+    if (!masterDay.masterRollup?.ts || !masterDay.masterFilesUploaded) {
+        try {
+            masterRes = await co.postMasterOpsReport({ slackClient: web, reportDate: date });
+        } catch (e) {
+            console.error('[Slack HQ] Master Ops post failed:', e.data?.error || e.message || e);
+            masterRes = { error: e.data?.error || e.message || String(e) };
+        }
+    }
     let dispatchResult = null;
     if (autoDispatch && !co.getDayState(date).dispatched) {
         dispatchResult = await co.dispatchCenterFlags({
@@ -2358,7 +2382,8 @@ async function postCenterOpsRollup({ reportDate = null, onlyIfRecent = true, aut
             auto: true,
         });
     }
-    return { reportDate: date, rollupPosted: Boolean(rollupRes?.posted), dispatchResult };
+    if (dispatchResult) await co.updateMasterOpsInSlack({ slackClient: web, reportDate: date }).catch(() => {});
+    return { reportDate: date, rollupPosted: Boolean(rollupRes?.posted), masterResult: masterRes, dispatchResult };
 }
 
 // ---------------------------------------------------------------------------
@@ -2899,8 +2924,49 @@ async function onMessage({ event, ack }) {
     try {
         if (!event || event.bot_id || event.subtype === 'bot_message') return;
         if (event.subtype && !['thread_broadcast', 'file_share'].includes(event.subtype)) return;
-        if (isExcludedUser(event.user)) return; // Amy is never served, anywhere
         const isThreadReply = Boolean(event.thread_ts && event.thread_ts !== event.ts);
+
+        // #t90-master-ops (Justin + Amy): Master Supervision Report Q&A only — zero classroom evaluations.
+        // This is the ONLY place Amy is served; it must stay above the isExcludedUser() guard below.
+        const masterCh = lazy.centerOps().getMasterOpsChannelId();
+        if (masterCh && event.channel === masterCh) {
+            const co = lazy.centerOps();
+            if (event.user !== co.JUSTIN_USER_ID && event.user !== co.AMY_USER_ID) return;
+            const mentioned = String(event.text || '').includes('<@' + co.BOT_USER_ID + '>');
+            if (!isThreadReply && !mentioned) return;
+            if (alreadySeen('msg:' + event.channel + ':' + event.ts)) return;
+            const text = String(event.text || '').replace(/<@[A-Z0-9]+>/g, '').trim();
+            if (!text) return;
+            const threadTs = event.thread_ts || event.ts;
+            const ct = isThreadReply ? co.findCenterThread(event.channel, event.thread_ts) : null;
+            const placeholder = await reply(event.channel, threadTs, '🔎 Checking the master supervision reports…');
+            try {
+                const reportDate = ct?.reportDate || co.findLatestReportDate();
+                if (!reportDate) {
+                    await web.chat.update({ channel: event.channel, ts: placeholder.ts, text: 'ℹ️ No supervision report found yet.' });
+                    return;
+                }
+                const threadContext = isThreadReply ? await fetchThreadContextNamed(event.channel, event.thread_ts, event.ts) : '';
+                const answer = await answerCenterQuestion({
+                    center: null,
+                    reportDate,
+                    question: text,
+                    threadContext,
+                    evalJob: null,
+                    includeEvaluations: false,
+                    askerLabel: isJustin(event.user) ? 'Justin' : 'Amy',
+                });
+                await web.chat.update({ channel: event.channel, ts: placeholder.ts, text: clip(markdownToMrkdwn(answer), 12000) });
+            } catch (e) {
+                console.error('[Slack HQ] Master Ops Q&A failed:', e.message || e);
+                await web.chat
+                    .update({ channel: event.channel, ts: placeholder.ts, text: `⚠️ Couldn't answer that: ${clip(e.message || String(e), 300)}` })
+                    .catch(() => {});
+            }
+            return;
+        }
+
+        if (isExcludedUser(event.user)) return; // Amy is never served anywhere else (#justin-hq, DMs, #t90-*-ops)
 
         // #t90-*-ops: Directors' thread replies on flag / eval cards (Q&A + 2-tier corrections).
         const center = getCenterForChannel(event.channel);

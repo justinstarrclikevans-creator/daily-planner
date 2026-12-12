@@ -11,6 +11,9 @@
  * For each center: find (or create, private) #t90-*-ops, invite exactly the configured members, verify membership
  * via conversations.members, and ASSERT U02AGAUDSFL (Amy) is not present (kick if found, fail loudly if that fails).
  * Channel ids are saved to center-ops-channels.json. Exits non-zero if Amy is in any channel or any center failed.
+ *
+ * Also provisions the private executive #t90-master-ops (Justin + Amy + bot ONLY) for Master Supervision Reports —
+ * zero classroom evaluations. It is not a center channel, so the Amy-absent assertion above is unaffected.
  */
 
 const path = require('path');
@@ -168,6 +171,72 @@ async function provisionCenter(web, adminWeb, center, existing, botUserId) {
     };
 }
 
+const MASTER_FALLBACK_NAME = 't90-exec-ops';
+
+async function inviteMasterMembers(web, adminWeb, channelId, members) {
+    // Separate from inviteMembers() on purpose: that helper refuses excluded users (Amy) for the 5 center channels.
+    const invited = [];
+    for (const userId of members) {
+        try {
+            await web.conversations.invite({ channel: channelId, users: userId });
+            invited.push(userId);
+        } catch (e) {
+            const err = e.data?.error || e.message;
+            if (err === 'already_in_channel' || err === 'cant_invite_self') continue;
+            if (adminWeb && (err === 'restricted_action' || err === 'missing_scope' || err === 'not_in_channel')) {
+                try {
+                    await adminWeb.conversations.invite({ channel: channelId, users: userId });
+                    invited.push(userId);
+                    continue;
+                } catch (ae) {
+                    const aerr = ae.data?.error || ae.message;
+                    if (aerr === 'already_in_channel' || aerr === 'cant_invite_self') continue;
+                    throw new Error(`invite ${userId}: ${aerr}`);
+                }
+            }
+            throw new Error(`invite ${userId}: ${err}`);
+        }
+    }
+    return invited;
+}
+
+/**
+ * Private #t90-master-ops for Justin + Amy (Master Supervision Reports only). Falls back to #t90-exec-ops only when
+ * Slack reports name_taken (an archived/inaccessible channel already holds the name).
+ */
+async function provisionMasterOps(web, adminWeb, existing, botUserId) {
+    const master = centerOps.MASTER_OPS_CHANNEL;
+    const allowed = new Set([centerOps.JUSTIN_USER_ID, centerOps.AMY_USER_ID, botUserId]);
+    let target = { ...master };
+    let channel;
+    try {
+        channel = await ensureChannel(web, adminWeb, target, existing, botUserId);
+    } catch (e) {
+        if ((e.data?.error || e.message) !== 'name_taken') throw e;
+        console.warn(`[Provision] ⚠️ #${master.channelName} name_taken (archived/inaccessible) — falling back to #${MASTER_FALLBACK_NAME}`);
+        target = { ...master, channelName: MASTER_FALLBACK_NAME };
+        channel = await ensureChannel(web, adminWeb, target, existing, botUserId);
+    }
+
+    const wanted = [centerOps.JUSTIN_USER_ID, centerOps.AMY_USER_ID, botUserId];
+    const invited = VERIFY_ONLY ? [] : await inviteMasterMembers(web, adminWeb, channel.id, wanted.filter((m) => m !== botUserId));
+    if (invited.length) log(`  invited: ${invited.join(', ')}`);
+
+    const members = await listMembers(web, channel.id);
+    const missing = wanted.filter((m) => !members.includes(m));
+    if (missing.length) throw new Error(`members missing from #${target.channelName}: ${missing.join(', ')}`);
+    const extra = members.filter((m) => !allowed.has(m));
+    if (extra.length) throw new Error(`#${target.channelName} must contain only Justin, Amy, and the bot — unexpected members: ${extra.join(', ')}`);
+
+    log(`  ✓ #${target.channelName}: Justin, Amy, and bot verified (no other members)`);
+    return {
+        channelId: channel.id,
+        channelName: channel.name || target.channelName,
+        members: [centerOps.JUSTIN_USER_ID, centerOps.AMY_USER_ID],
+        updatedAt: new Date().toISOString(),
+    };
+}
+
 async function main() {
     const token = process.env.SLACK_BOT_TOKEN;
     if (!token) {
@@ -210,6 +279,15 @@ async function main() {
             console.error(`[Provision] ✗ ${center.label}: ${msg}`);
         }
     }
+
+    // Executive master channel (Justin + Amy). Center channels above keep their Amy-absent assertion untouched.
+    try {
+        registry[centerOps.MASTER_OPS_CHANNEL.key] = await provisionMasterOps(web, adminWeb, existing, botUserId);
+    } catch (e) {
+        const msg = e.data?.error || e.message || String(e);
+        failures.push(`${centerOps.MASTER_OPS_CHANNEL.label}: ${msg}`);
+        console.error(`[Provision] ✗ ${centerOps.MASTER_OPS_CHANNEL.label}: ${msg}`);
+    }
     if (!VERIFY_ONLY) {
         centerOps.writeCenterChannels(registry);
         log(`Saved ${Object.keys(registry).length} channel(s) to center-ops-channels.json`);
@@ -236,6 +314,14 @@ async function main() {
             } else {
                 const res = await centerOps.postCombinedRollup({ slackClient: web, reportDate });
                 log(`Combined Roll-Up ${res.updated ? 'refreshed' : 'posted'} in #justin-hq for ${reportDate} (ts ${res.ts})`);
+                try {
+                    const m = await centerOps.postMasterOpsReport({ slackClient: web, reportDate });
+                    if (m.skipped) console.warn(`[Provision] Master Ops report skipped: ${m.reason}`);
+                    else log(`Master Ops Roll-Up ${m.updated ? 'refreshed' : 'posted'} for ${reportDate} (ts ${m.ts})${m.filesUploaded?.length ? ` · uploaded ${m.filesUploaded.join(', ')}` : ''}`);
+                } catch (me) {
+                    failures.push(`Master Ops: ${me.data?.error || me.message}`);
+                    console.error('[Provision] Master Ops post failed:', me.data?.error || me.message || me);
+                }
                 if (DISPATCH) {
                     const { stripScores } = require('./training-brief');
                     const d = await centerOps.dispatchCenterFlags({ slackClient: web, reportDate, stripScoresFn: stripScores, auto: true });
@@ -254,7 +340,7 @@ async function main() {
         console.error(`[Provision] ✗ ${failures.length} failure(s):\n  - ${failures.join('\n  - ')}`);
         return 1;
     }
-    log('✓ All 5 center channels provisioned and verified (Amy absent from all).');
+    log('✓ All 5 center channels provisioned and verified (Amy absent from all) + #t90-master-ops verified (Justin, Amy, bot only).');
     return 0;
 }
 

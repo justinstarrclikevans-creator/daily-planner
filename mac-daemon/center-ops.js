@@ -107,6 +107,17 @@ for (const c of CENTERS) {
 
 const CENTER_BY_KEY = new Map(CENTERS.map((c) => [c.key, c]));
 
+/**
+ * Executive master channel: Justin + Amy ONLY, Master Supervision Reports ONLY (zero classroom evaluations).
+ * Deliberately NOT part of CENTERS, so the Amy-exclusion guard above still applies to every #t90-*-ops center channel.
+ */
+const MASTER_OPS_CHANNEL = Object.freeze({
+    key: 'master_ops',
+    label: 'Turn90 Master Ops',
+    channelName: 't90-master-ops',
+    members: Object.freeze([JUSTIN_USER_ID, AMY_USER_ID]),
+});
+
 function getCenter(key) {
     return CENTER_BY_KEY.get(key) || null;
 }
@@ -212,6 +223,11 @@ function getCenterChannelIndex() {
 
 function getCenterByChannelId(channelId) {
     return getCenterChannelIndex().get(channelId) || null;
+}
+
+/** Channel id of #t90-master-ops (registry.master_ops), or null if not provisioned. */
+function getMasterOpsChannelId() {
+    return readCenterChannels().master_ops?.channelId || null;
 }
 
 // ---------------------------------------------------------------------------
@@ -377,6 +393,9 @@ function findCenterThread(channel, threadTs) {
     for (const [reportDate, day] of Object.entries(ops)) {
         if (day?.rollup && day.rollup.channel === channel && day.rollup.ts === threadTs) {
             return { type: 'rollup', reportDate };
+        }
+        if (day?.masterRollup && day.masterRollup.channel === channel && day.masterRollup.ts === threadTs) {
+            return { type: 'master_rollup', reportDate };
         }
         for (const [centerKey, m] of Object.entries(day?.centerMessages || {})) {
             if (m && m.channel === channel && m.ts === threadTs) return { type: 'flags', reportDate, centerKey };
@@ -966,6 +985,30 @@ function getCenterReportContext(centerKey, reportDate, maxChars = 30000) {
     return clip(`${directive}${cleaned}`, maxChars);
 }
 
+/** Paths for the all-centers Master (Universal) Supervision Report + optional SkillCat PDF for reportDate. */
+function universalReportPathsFor(reportDate) {
+    return {
+        universalMd: path.join(REPORTS_ROOT, reportDate, 'Turn90_Combined_Report_Universal_' + reportDate + '.md'),
+        universalPdf: path.join(REPORTS_ROOT, reportDate, 'Turn90_Combined_Report_Universal_' + reportDate + '.pdf'),
+        skillcatPdf: path.join(path.dirname(REPORTS_ROOT), 'SkillCat_Supervision_Report_' + reportDate + '.pdf'),
+    };
+}
+
+/** Redacted Master (Universal) Supervision Report text for #t90-master-ops Q&A grounding. */
+function getUniversalReportContext(reportDate, maxChars = 28000) {
+    if (!reportDate) return '';
+    let md = '';
+    try {
+        md = fs.readFileSync(universalReportPathsFor(reportDate).universalMd, 'utf8');
+    } catch {
+        return '';
+    }
+    const cleaned = redactReportPii(md)
+        .replace(/### Previous Week Exits[\s\S]*?(?=\n## |\n---|\n### |$)/gi, '')
+        .replace(/## 1d\. Pre-Release Exit Outcomes[\s\S]*?(?=\n---|\n# |$)/gi, '');
+    return clip(cleaned, maxChars);
+}
+
 // ---------------------------------------------------------------------------
 // Block Kit builders
 // ---------------------------------------------------------------------------
@@ -1078,18 +1121,12 @@ function buildCenterFlagCardBlocks({ center, reportDate, flags, briefcaseSummary
     return blocks.slice(0, 50);
 }
 
-/** Justin's Combined Turn90 Issues Roll-Up (posted to #justin-hq only). */
-function buildCombinedRollupBlocks({ reportDate, centersData = loadAllCenterFlags(reportDate), dayState = getDayState(reportDate) }) {
-    const channels = readCenterChannels();
-    const totalOpen = centersData.reduce((n, c) => n + c.open.length, 0);
-    const totalResolved = centersData.reduce((n, c) => n + c.resolved.length, 0);
-    const blocks = [
-        { type: 'header', text: { type: 'plain_text', text: clip(`🧭 Turn90 Combined Issues Roll-Up — ${reportDate}`, 150), emoji: true } },
-        context(`${totalOpen} open · ${totalResolved} handled across 5 centers · Supervision report ${reportDate}`),
-    ];
+/** Per-center Roll-Up sections (FS Active seats, open vs. handled flags) shared by #justin-hq and #t90-master-ops. */
+function buildRollupCenterSections({ centersData, channels, dayState, linkChannels = true }) {
+    const out = [];
     for (const c of centersData) {
         const ch = channels[c.center.key];
-        const chLabel = ch?.channelId ? `<#${ch.channelId}>` : `#${c.center.channelName} _(not provisioned)_`;
+        const chLabel = linkChannels && ch?.channelId ? `<#${ch.channelId}>` : `#${c.center.channelName}${linkChannels ? ' _(not provisioned)_' : ''}`;
         const sent = dayState.centerMessages?.[c.center.key];
         const fsSnippet = FIRST_SHIFT_CENTER_KEYS.includes(c.center.key) && c.firstShiftRoster?.length ? ' · FS Active: ' + c.firstShiftRoster.length : '';
         const status = !c.found ? '_report not found_' : `${c.open.length} open · ${c.resolved.length} handled${fsSnippet}${sent ? ' · 📨 dispatched' : ''}`;
@@ -1101,8 +1138,21 @@ function buildCombinedRollupBlocks({ reportDate, centersData = loadAllCenterFlag
             .slice(0, 3)
             .map((f) => `   ✅ ${escapeMrkdwn(f.label)}${f.resolved?.by ? ` — <@${f.resolved.by}>` : ''}`)
             .join('\n');
-        blocks.push(section(`*${escapeMrkdwn(c.center.label)}* · ${chLabel} — ${status}${top ? `\n${top}` : ''}${resolvedLines ? `\n${resolvedLines}` : ''}`));
+        out.push(section(`*${escapeMrkdwn(c.center.label)}* · ${chLabel} — ${status}${top ? `\n${top}` : ''}${resolvedLines ? `\n${resolvedLines}` : ''}`));
     }
+    return out;
+}
+
+/** Justin's Combined Turn90 Issues Roll-Up (posted to #justin-hq only). */
+function buildCombinedRollupBlocks({ reportDate, centersData = loadAllCenterFlags(reportDate), dayState = getDayState(reportDate) }) {
+    const channels = readCenterChannels();
+    const totalOpen = centersData.reduce((n, c) => n + c.open.length, 0);
+    const totalResolved = centersData.reduce((n, c) => n + c.resolved.length, 0);
+    const blocks = [
+        { type: 'header', text: { type: 'plain_text', text: clip(`🧭 Turn90 Combined Issues Roll-Up — ${reportDate}`, 150), emoji: true } },
+        context(`${totalOpen} open · ${totalResolved} handled across 5 centers · Supervision report ${reportDate}`),
+        ...buildRollupCenterSections({ centersData, channels, dayState }),
+    ];
     if (dayState.dispatched) {
         const who = dayState.dispatched.by === 'auto'
             ? 'auto-scheduled morning run'
@@ -1160,6 +1210,109 @@ async function updateCombinedRollupInJustinHq({ slackClient, reportDate }) {
         return true;
     } catch (e) {
         console.warn('[Center Ops] Roll-Up chat.update failed:', e.data?.error || e.message);
+        return false;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// #t90-master-ops (Justin + Amy) — Master Supervision Reports ONLY, zero classroom evaluations
+// ---------------------------------------------------------------------------
+const MASTER_OPS_FOOTER =
+    '💬 Reply in this thread (or @mention the bot) to ask operational questions across all centers from the Master Supervision Report. (Classroom evaluations are excluded from this channel.)';
+
+/** Executive Roll-Up for #t90-master-ops: same per-center layout as #justin-hq, no Dispatch button, no eval content. */
+function buildMasterOpsBlocks({ reportDate, centersData = loadAllCenterFlags(reportDate), dayState = getDayState(reportDate) }) {
+    const channels = readCenterChannels();
+    const totalOpen = centersData.reduce((n, c) => n + c.open.length, 0);
+    const totalResolved = centersData.reduce((n, c) => n + c.resolved.length, 0);
+    const blocks = [
+        { type: 'header', text: { type: 'plain_text', text: clip(`🧭 Turn90 Master Ops Roll-Up — ${reportDate}`, 150), emoji: true } },
+        context(`${totalOpen} open · ${totalResolved} handled across 5 centers · Master Supervision Report ${reportDate}`),
+        // Center channels are private (Amy is excluded from them), so render plain names rather than channel links.
+        ...buildRollupCenterSections({ centersData, channels, dayState, linkChannels: false }),
+    ];
+    if (dayState.dispatched) {
+        blocks.push(context('📨 Flags dispatched to the 5 center channels · this Roll-Up updates live as Directors resolve flags.'));
+    }
+    blocks.push(context(MASTER_OPS_FOOTER));
+    return blocks.slice(0, 50);
+}
+
+/**
+ * Post (or chat.update in place) the Master Ops Roll-Up in #t90-master-ops, then — once per reportDate — upload the
+ * Universal Master Supervision Report PDF (+ SkillCat Supervision PDF if present). Never posts classroom evaluations.
+ */
+async function postMasterOpsReport({ slackClient, reportDate = findLatestReportDate(), forceNew = false } = {}) {
+    if (!slackClient) throw new Error('postMasterOpsReport requires slackClient');
+    const channel = getMasterOpsChannelId();
+    if (!channel) return { skipped: true, reason: 'no_master_channel' };
+    if (!reportDate) return { skipped: true, reason: 'no_report' };
+
+    let day = getDayState(reportDate);
+    const blocks = buildMasterOpsBlocks({ reportDate, dayState: day });
+    const text = `🧭 Turn90 Master Ops Roll-Up — ${reportDate}`;
+    const result = { reportDate, channel };
+
+    if (day.masterRollup?.ts && day.masterRollup.channel === channel && !forceNew) {
+        await slackClient.chat.update({ channel: day.masterRollup.channel, ts: day.masterRollup.ts, text, blocks });
+        Object.assign(result, { updated: true, ts: day.masterRollup.ts });
+    } else {
+        const res = await slackClient.chat.postMessage({ channel, text, blocks, unfurl_links: false, unfurl_media: false });
+        const masterRollup = { channel: res.channel || channel, ts: res.ts, postedAt: new Date().toISOString() };
+        mutateCenterOpsState((ops) => {
+            ops[reportDate] = { centerMessages: {}, evalMessages: {}, dispatched: null, rollup: null, ...(ops[reportDate] || {}), masterRollup };
+        });
+        Object.assign(result, { posted: true, ts: res.ts });
+    }
+
+    day = getDayState(reportDate);
+    if (!day.masterFilesUploaded) {
+        const { universalPdf, skillcatPdf } = universalReportPathsFor(reportDate);
+        const files = [
+            { p: universalPdf, title: `Turn90 Master Supervision Report — ${reportDate}` },
+            { p: skillcatPdf, title: `SkillCat Supervision Report — ${reportDate}` },
+        ].filter((f) => fs.existsSync(f.p));
+        const { WebClient } = require('@slack/web-api');
+        const userTok = String(process.env.SLACK_ADMIN_USER_TOKEN || process.env.SLACK_USER_TOKEN || '').trim();
+        const uploadClient = userTok ? new WebClient(userTok) : slackClient;
+        const uploaded = [];
+        for (const f of files) {
+            await uploadClient.filesUploadV2({
+                channel_id: channel,
+                file: fs.readFileSync(f.p),
+                filename: path.basename(f.p),
+                title: f.title,
+            });
+            uploaded.push(path.basename(f.p));
+        }
+        // Only mark done once the Universal PDF exists, so a late-rendered PDF still gets uploaded on the next run.
+        if (fs.existsSync(universalPdf)) {
+            mutateCenterOpsState((ops) => {
+                const d = ops[reportDate] || {};
+                d.masterFilesUploaded = { files: uploaded, uploadedAt: new Date().toISOString() };
+                ops[reportDate] = d;
+            });
+        }
+        result.filesUploaded = uploaded;
+    }
+    return result;
+}
+
+/** Re-render the #t90-master-ops Roll-Up in place (chat.update). No-op if it was never posted for reportDate. */
+async function updateMasterOpsInSlack({ slackClient, reportDate }) {
+    if (!slackClient || !reportDate) return false;
+    const day = getDayState(reportDate);
+    if (!day.masterRollup?.ts) return false;
+    try {
+        await slackClient.chat.update({
+            channel: day.masterRollup.channel,
+            ts: day.masterRollup.ts,
+            text: `🧭 Turn90 Master Ops Roll-Up — ${reportDate}`,
+            blocks: buildMasterOpsBlocks({ reportDate, dayState: day }),
+        });
+        return true;
+    } catch (e) {
+        console.warn('[Center Ops] Master Ops chat.update failed:', e.data?.error || e.message);
         return false;
     }
 }
@@ -1425,6 +1578,7 @@ module.exports = {
     EXCLUDED_USER_IDS,
     JUSTIN_HQ_CHANNEL_ID,
     CENTERS,
+    MASTER_OPS_CHANNEL,
     TURN90_MODULES,
     MODULE_RULE_TEXT,
     FLAG_CATEGORY_LABELS,
@@ -1438,6 +1592,7 @@ module.exports = {
     writeCenterChannels,
     getCenterChannelIndex,
     getCenterByChannelId,
+    getMasterOpsChannelId,
     // overrides
     readCenterOverrides,
     writeCenterOverrides,
@@ -1457,6 +1612,8 @@ module.exports = {
     loadCenterFlags,
     loadAllCenterFlags,
     getCenterReportContext,
+    universalReportPathsFor,
+    getUniversalReportContext,
     redactReportPii,
     scrubClassroomScores,
     // blocks + slack
@@ -1467,6 +1624,10 @@ module.exports = {
     updateCombinedRollupInJustinHq,
     refreshCenterFlagCard,
     dispatchCenterFlags,
+    // #t90-master-ops
+    buildMasterOpsBlocks,
+    postMasterOpsReport,
+    updateMasterOpsInSlack,
     // director replies
     classifyDirectorReply,
     createDirectorRuleProposal,
