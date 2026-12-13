@@ -1997,10 +1997,18 @@ async function executeApprovedJob(job) {
         }
         const { WebClient } = require('@slack/web-api');
         const uploadClient = new WebClient(uploadToken);
+        // SLACK_ADMIN_USER_TOKEN carries files:write, while SLACK_USER_TOKEN carries im:write/im:read
+        // for the same user (Justin). Open/resolve DM channels with SLACK_USER_TOKEN first.
+        const dmClient = new WebClient(process.env.SLACK_USER_TOKEN || uploadToken);
         let targetChannel = channelId;
         if (!targetChannel && userId) {
-          const opened = await uploadClient.conversations.open({ users: userId });
-          targetChannel = opened.channel?.id || null;
+          try {
+            const opened = await dmClient.conversations.open({ users: userId });
+            targetChannel = opened.channel?.id || null;
+          } catch (dmErr) {
+            const resolved = await resolveSlackRecipient(recipientName || userId).catch(() => ({ ok: false }));
+            targetChannel = resolved.channelId || null;
+          }
         }
         if (!targetChannel) {
           await markJobFailed(currentJob.id, 'Could not resolve target Slack channel ID for file upload.');
