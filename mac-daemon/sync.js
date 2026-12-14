@@ -1032,10 +1032,10 @@ async function runFirstShiftSkillcatDrain() {
     }
 }
 
-// Fridays 1:15 PM ET — refresh Apricot Report #486 + roster cache and drain any queued SkillCat actions.
-cron.schedule('15 13 * * 5', () => runFirstShiftRosterPrep(), { timezone: 'America/New_York' });
-// Fridays 1:30 PM ET — post the Friday Roster & SkillCat Sync card to the 3 First Shift #t90-*-ops channels.
-cron.schedule('30 13 * * 5', () => runFirstShiftRosterPrompts(), { timezone: 'America/New_York' });
+// Fridays 3:45 PM ET — refresh Apricot Report #486 + roster cache and drain any queued SkillCat actions.
+cron.schedule('45 15 * * 5', () => runFirstShiftRosterPrep(), { timezone: 'America/New_York' });
+// Fridays 4:00 PM ET — post the Friday Roster & SkillCat Sync card to the 3 First Shift #t90-*-ops channels.
+cron.schedule('0 16 * * 5', () => runFirstShiftRosterPrompts(), { timezone: 'America/New_York' });
 // Weekdays every 30 min 8:25 AM–6:55 PM ET — silently retry queued SkillCat actions (in case SSO was refreshed).
 cron.schedule('25,55 8-18 * * 1-5', () => runFirstShiftSkillcatDrain(), { timezone: 'America/New_York' });
 // Warm the roster lookup cache 30s after startup so modals open instantly.
@@ -1065,7 +1065,7 @@ console.log("- Turn90 inbox -> Trello 1-Tap Reply-All triage every 5 minutes (ju
 console.log("- Turn90 NudgeForMe unanswered sent-email follow-ups weekdays 8:40 & 13:40 ET");
 console.log("- Remio local vault & huddle indexer every 15 minutes (~/Desktop/Remio, SOPS, T90 App Skills, SYNAPSE, Huddles)");
 console.log("- PerfAI Security cross-tenant & leak sweep daily 6:45 ET (+ pre-push release gates)");
-console.log("- First Shift Friday Roster: Apricot/cache prep Fri 13:15 ET · roster cards Fri 13:30 ET · SkillCat queue retry weekdays :25/:55");
+console.log("- First Shift Friday Roster: Apricot/cache prep Fri 15:45 ET · roster cards Fri 16:00 ET · SkillCat queue retry weekdays :25/:55");
 
 try {
     const { startAgentWorker } = require('./agent-worker');
