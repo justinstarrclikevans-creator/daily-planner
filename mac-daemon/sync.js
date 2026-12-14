@@ -91,6 +91,10 @@ function saveState(state) {
             if (onDisk.centerOps) {
                 state.centerOps = onDisk.centerOps;
             }
+            // first-shift-roster.js owns `firstShiftRoster` (weekly Friday prompt dispatch) and writes it straight to disk.
+            if (onDisk.firstShiftRoster) {
+                state.firstShiftRoster = onDisk.firstShiftRoster;
+            }
             // perfai-security.js owns its alert fingerprint / last-scan timestamp and writes them straight to disk.
             for (const key of ['perfaiLastAlertFingerprint', 'perfaiLastScanAt']) {
                 if (key in onDisk) state[key] = onDisk[key];
@@ -994,6 +998,55 @@ async function runPerfaiSecuritySweep() {
 }
 cron.schedule('45 6 * * *', () => runPerfaiSecuritySweep(), { timezone: 'America/New_York' });
 
+// First Shift Friday Roster & SkillCat seat-saving sync (first-shift-roster.js). Lazy-required so a failure there
+// never blocks daemon boot. SkillCat work is serialized inside the module (exits always before enrollments).
+function firstShiftRoster() {
+    return require('./first-shift-roster');
+}
+
+async function runFirstShiftRosterPrep() {
+    try {
+        const fsr = firstShiftRoster();
+        await fsr.refreshRosterCacheAsync({ scrapeApricotFirst: true }).catch((e) => console.error("[FS Roster] Apricot pre-refresh failed:", e.message || e));
+        if (fsr.queueLength()) await fsr.drainSkillcatQueue({ quiet: true });
+    } catch (e) {
+        console.error("[FS Roster] Friday prep error:", e.message || e);
+    }
+}
+
+async function runFirstShiftRosterPrompts() {
+    try {
+        const results = await firstShiftRoster().postAllFridayRosterPrompts({ force: false });
+        console.log(`[FS Roster] Friday prompts: ${results.map((r) => `${r.center}=${r.error ? 'error' : r.skipped ? 'skipped' : 'posted'}`).join(', ')}`);
+    } catch (e) {
+        console.error("[FS Roster] Friday prompt error:", e.message || e);
+    }
+}
+
+async function runFirstShiftSkillcatDrain() {
+    try {
+        const fsr = firstShiftRoster();
+        if (fsr.queueLength()) await fsr.drainSkillcatQueue({ quiet: true });
+    } catch (e) {
+        console.error("[FS Roster] SkillCat queue drain error:", e.message || e);
+    }
+}
+
+// Fridays 1:15 PM ET — refresh Apricot Report #486 + roster cache and drain any queued SkillCat actions.
+cron.schedule('15 13 * * 5', () => runFirstShiftRosterPrep(), { timezone: 'America/New_York' });
+// Fridays 1:30 PM ET — post the Friday Roster & SkillCat Sync card to the 3 First Shift #t90-*-ops channels.
+cron.schedule('30 13 * * 5', () => runFirstShiftRosterPrompts(), { timezone: 'America/New_York' });
+// Weekdays every 30 min 8:25 AM–6:55 PM ET — silently retry queued SkillCat actions (in case SSO was refreshed).
+cron.schedule('25,55 8-18 * * 1-5', () => runFirstShiftSkillcatDrain(), { timezone: 'America/New_York' });
+// Warm the roster lookup cache 30s after startup so modals open instantly.
+setTimeout(() => {
+    try {
+        firstShiftRoster().refreshRosterCacheAsync().catch((e) => console.warn("[FS Roster] Cache warm-up failed:", e.message || e));
+    } catch (e) {
+        console.warn("[FS Roster] Cache warm-up failed:", e.message || e);
+    }
+}, 30_000);
+
 // Fast 20s poll for Trello 1-Tap Approvals ("Approved / Send" drags → instant execution & move to Done).
 const trelloApprovalPoll = setInterval(() => {
     syncNeedsApprovalToTrello({ executeInline: true }).catch((e) => {
@@ -1012,6 +1065,7 @@ console.log("- Turn90 inbox -> Trello 1-Tap Reply-All triage every 5 minutes (ju
 console.log("- Turn90 NudgeForMe unanswered sent-email follow-ups weekdays 8:40 & 13:40 ET");
 console.log("- Remio local vault & huddle indexer every 15 minutes (~/Desktop/Remio, SOPS, T90 App Skills, SYNAPSE, Huddles)");
 console.log("- PerfAI Security cross-tenant & leak sweep daily 6:45 ET (+ pre-push release gates)");
+console.log("- First Shift Friday Roster: Apricot/cache prep Fri 13:15 ET · roster cards Fri 13:30 ET · SkillCat queue retry weekdays :25/:55");
 
 try {
     const { startAgentWorker } = require('./agent-worker');
@@ -1062,6 +1116,9 @@ module.exports = {
     runTurn90FollowupNudger,
     runRemioVaultSync,
     runPerfaiSecuritySweep,
+    runFirstShiftRosterPrep,
+    runFirstShiftRosterPrompts,
+    runFirstShiftSkillcatDrain,
     syncWebCompletionsToAppleReminders,
     syncAppleCompletionsToSupabase
 };

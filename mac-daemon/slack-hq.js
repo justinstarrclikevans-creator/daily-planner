@@ -98,7 +98,11 @@ const lazy = {
     rerun: () => require('./rerun'),
     centerOps: () => require('./center-ops'),
     remio: () => require('./remio-vault'),
+    firstShiftRoster: () => require('./first-shift-roster'),
 };
+
+const FS_ROSTER_CENTER_KEYS = new Set(['charleston', 'columbia', 'spartanburg']);
+const FS_ROSTER_TRIGGER_RE = /^(?:friday\s+(?:form|roster)|roster(?:\s+form|\s+changes)?|new\s+participant(?:\s+form)?|skillcat\s+form)$/i;
 
 // ---------------------------------------------------------------------------
 // Small helpers
@@ -2863,6 +2867,36 @@ async function handleRemioFileDrop(event) {
     }
 }
 
+/** #justin-hq: "post friday roster forms" / "friday roster forms" → all 3 centers; "skillcat login" → refresh SSO; "drain skillcat" → run the SkillCat queue. */
+async function handleFirstShiftRosterCommand(channel, threadTs, text) {
+    if (/^(?:post\s+)?friday\s+roster\s+forms?$/i.test(text)) {
+        const results = await lazy.firstShiftRoster().postAllFridayRosterPrompts({ slackClient: web, force: true });
+        const lines = results.map((r) => (r.error ? `⚠️ ${r.center}: ${clip(r.error, 120)}` : `✅ ${r.center}`));
+        await reply(channel, threadTs, `📋 Friday First Shift Roster forms posted:\n${lines.join('\n')}`);
+        return true;
+    }
+    if (/^(?:skillcat\s+login|login\s+(?:to\s+)?skillcat|refresh\s+skillcat)$/i.test(text)) {
+        lazy.firstShiftRoster()
+            .launchSkillcatLoginAndDrain({ slackClient: web, postToHq: (payload) => postToHq({ ...payload, channel }) })
+            .catch((e) => console.error('[Slack HQ] SkillCat login failed:', e.message || e));
+        return true;
+    }
+    if (/^drain\s+skillcat(?:\s+queue)?$/i.test(text)) {
+        const fsr = lazy.firstShiftRoster();
+        const n = fsr.queueLength();
+        if (!n) {
+            await reply(channel, threadTs, '✅ SkillCat queue is empty — nothing to drain.');
+            return true;
+        }
+        await reply(channel, threadTs, `🔁 Draining ${n} queued SkillCat action(s) (exits first, then enrollments)…`);
+        fsr.drainSkillcatQueue({ slackClient: web, postToHq: (payload) => postToHq({ ...payload, channel }) }).catch((e) =>
+            console.error('[Slack HQ] SkillCat drain failed:', e.message || e)
+        );
+        return true;
+    }
+    return false;
+}
+
 async function handleCommand(event, text) {
     const channel = event.channel;
     const threadTs = event.thread_ts && event.thread_ts !== event.ts ? event.thread_ts : undefined;
@@ -2871,6 +2905,7 @@ async function handleCommand(event, text) {
         return;
     }
     if (await handleRemioCommand(channel, threadTs, text.trim())) return;
+    if (await handleFirstShiftRosterCommand(channel, threadTs, text.trim())) return;
     const [tasks, people] = await Promise.all([fetchPendingTasks(), getStaffDirectory()]);
     let intent;
     try {
@@ -2971,7 +3006,17 @@ async function onMessage({ event, ack }) {
         // #t90-*-ops: Directors' thread replies on flag / eval cards (Q&A + 2-tier corrections).
         const center = getCenterForChannel(event.channel);
         if (center) {
-            if (!isThreadReply || !canActInCenter(center, event.user)) return;
+            if (!canActInCenter(center, event.user)) return;
+            // First Shift centers: a top-level "friday form" / "roster" / "new participant form" re-posts the roster card.
+            if (!isThreadReply && FS_ROSTER_CENTER_KEYS.has(center.key)) {
+                const cleaned = String(event.text || '').replace(/<@[A-Z0-9]+>/g, '').trim();
+                if (FS_ROSTER_TRIGGER_RE.test(cleaned)) {
+                    if (alreadySeen(`msg:${event.channel}:${event.ts}`)) return;
+                    await lazy.firstShiftRoster().postFridayRosterPrompt(center.key, { slackClient: web, force: true });
+                    return;
+                }
+            }
+            if (!isThreadReply) return;
             if (alreadySeen(`msg:${event.channel}:${event.ts}`)) return;
             const text = String(event.text || '').replace(/<@[A-Z0-9]+>/g, '').trim();
             if (text) await handleCenterThreadReply(event, text, center);
@@ -3011,11 +3056,56 @@ async function onAppHomeOpened({ event, ack }) {
     publishHomeTab({ force: true });
 }
 
+/**
+ * Returns true when the interaction was a First Shift Roster one (already acked + handled).
+ * view_submission: sync authorization + validation BEFORE ack (inline errors), then the pipeline runs async.
+ * block_actions: ack immediately, then views.open (trigger_id must be used within 3s) / views.update / status update.
+ */
+async function handleFirstShiftRosterInteraction(body, ack) {
+    const fsr = lazy.firstShiftRoster();
+    if (body.type === 'view_submission' && fsr.isRosterCallback(body.view?.callback_id)) {
+        let prepared;
+        try {
+            prepared = fsr.prepareRosterSubmission(body);
+        } catch (e) {
+            console.error('[Slack HQ] Roster submission validation failed:', e.message || e);
+            await ack();
+            return true;
+        }
+        if (prepared.errors) {
+            await ack({ response_action: 'errors', errors: prepared.errors });
+            return true;
+        }
+        await ack();
+        prepared.run({ slackClient: web, postToHq }).catch((e) => {
+            console.error('[Slack HQ] First Shift roster submission failed:', e.data?.error || e.message || e);
+            postToHq({ text: `⚠️ First Shift roster submission failed: ${clip(e.data?.error || e.message || String(e), 300)}` }).catch(() => {});
+        });
+        return true;
+    }
+    if (body.type === 'block_actions') {
+        const actions = (body.actions || []).filter((a) => String(a.action_id || '').startsWith('fs_roster_'));
+        if (!actions.length) return false;
+        await ack();
+        for (const action of actions) {
+            try {
+                await fsr.handleRosterBlockAction(body, action, { slackClient: web });
+            } catch (e) {
+                console.error(`[Slack HQ] Roster action ${action.action_id} failed:`, e.data?.error || e.message || e);
+            }
+        }
+        return true;
+    }
+    return false;
+}
+
 async function onInteractive({ body, ack }) {
     if (!body || isExcludedUser(body.user?.id)) {
         await ack();
         return;
     }
+    // First Shift Friday Roster forms — center members (and Justin) only; handled BEFORE the Justin-only gate.
+    if (await handleFirstShiftRosterInteraction(body, ack)) return;
     if (!isJustin(body.user?.id)) {
         // Center Directors may only use ✓ Handled / ✏️ Correct Report on flag cards in their own #t90-*-ops channel.
         await ack();

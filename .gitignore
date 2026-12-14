@@ -32,3 +32,6 @@ mac-daemon/turn90-followup-nudger-state.json
 
 # PerfAI Security reports (redacted, but describe open vulnerabilities)
 mac-daemon/data/perfai-latest-report.*
+
+# First Shift Friday Roster runtime data (roster lookup cache, SkillCat queue, masked audit log) — never tracked
+mac-daemon/data/
