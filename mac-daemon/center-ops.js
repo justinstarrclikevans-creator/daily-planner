@@ -433,7 +433,11 @@ const FLAG_CATEGORY_LABELS = {
     skillcat_stall: 'SkillCat stalled (0 lessons last 5 days)',
     rn_no_contact: 'Reentry Nav >7 days without check-in',
     job_checkin: 'Employed — no job check-in 30 days',
-    bio_info_payroll: 'Bio Info incomplete — blocks Thursday payroll',
+    bio_info_payroll: 'Bio Info incomplete in Apricot',
+    waitlist_queue_jump: 'Waitlist queue jump (skipped earlier candidate without outreach note)',
+    waitlist_orientation_conflict: 'On active Waitlist while scheduled/completed Orientation or enrolled',
+    dual_program_enrollment: 'Enrolled in two programs at once (missing exit date)',
+    waitlist_unready_gate1: 'On active First Shift Waitlist below 9/9 Gate 1 readiness',
     release_handoff: 'Upcoming release — handoff checklist',
     missing_release_date: 'No projected release date on file',
     out_of_area_relocation: 'Out-of-area move / relocation mentioned',
@@ -452,7 +456,11 @@ const FLAG_EMOJI = {
     skillcat_stall: '🐢',
     rn_no_contact: '📵',
     job_checkin: '🏭',
-    bio_info_payroll: '💵',
+    bio_info_payroll: '🪪',
+    waitlist_queue_jump: '⏭️',
+    waitlist_orientation_conflict: '🚦',
+    dual_program_enrollment: '🔀',
+    waitlist_unready_gate1: '🚧',
     release_handoff: '🚪',
     missing_release_date: '📅',
     out_of_area_relocation: '🚚',
@@ -461,6 +469,11 @@ const FLAG_EMOJI = {
 };
 
 const TITLE_RULES = [
+    // Waitlist / enrollment integrity rules first: the queue-jump title also contains "Waitlist … Orientation".
+    { re: /waitlist\s+queue\s+jump/i, category: 'waitlist_queue_jump' },
+    { re: /on\s+active\s+waitlist\s+while\s+scheduled|waitlist.*orientation/i, category: 'waitlist_orientation_conflict' },
+    { re: /enrolled\s+in\s+two\s+programs\s+at\s+once/i, category: 'dual_program_enrollment' },
+    { re: /on\s+active\s+first\s+shift\s+waitlist\s+below.*gate\s*1/i, category: 'waitlist_unready_gate1' },
     { re: /missing\s*>?\s*\d+%.*points/i, category: 'missing_points' },
     { re: /missing\s+cm\s+session/i, category: 'missing_cm' },
     { re: /missing\s+drug\s+test/i, category: 'missing_drug_test' },
@@ -553,6 +566,17 @@ function makeFlag(center, { idBase, category, title, people = [], note = '', sev
     };
 }
 
+const HIGH_SEVERITY_INTEGRITY_CATEGORIES = new Set(['waitlist_queue_jump', 'waitlist_orientation_conflict', 'dual_program_enrollment']);
+
+// Flags whose people may legitimately be absent from the active FS/RN dashboard tables (waitlist / orientation candidates).
+const ACTIVE_ROSTER_FILTER_EXEMPT = new Set([
+    'zero_points',
+    'waitlist_queue_jump',
+    'waitlist_orientation_conflict',
+    'dual_program_enrollment',
+    'waitlist_unready_gate1',
+]);
+
 function parseOperationalFlagSections(center, sections, reportDate) {
     const flags = [];
     const weekday = weekdayOf(reportDate);
@@ -579,6 +603,7 @@ function parseOperationalFlagSections(center, sections, reportDate) {
                 note = 'Early week — becomes urgent Tue/Wed.';
             }
         }
+        if (HIGH_SEVERITY_INTEGRITY_CATEGORIES.has(category)) severity = 'high';
         const tag = programTag(title);
         flags.push(makeFlag(center, { idBase: `${category}${tag ? `-${tag}` : ''}`, category, title, people, note, severity }));
     }
@@ -634,15 +659,14 @@ function parseDashboardFlags(center, sections, reportDate) {
                 return { name: r.Name, recordId: r['Record ID'], detail };
             });
         if (people.length) {
-            const wd = weekdayOf(reportDate);
             flags.push(
                 makeFlag(center, {
                     idBase: 'bio_info_payroll-fs',
                     category: 'bio_info_payroll',
-                    title: 'Bio Info incomplete — blocks Thursday payroll',
+                    title: 'Bio Info incomplete in Apricot',
                     people,
-                    severity: wd === 3 || wd === 4 ? 'high' : 'normal',
-                    note: wd === 3 || wd === 4 ? 'Payroll runs Thursday — clear these today.' : '',
+                    severity: 'normal',
+                    note: 'Update Client Intake / Bio Info fields in Apricot.',
                 })
             );
         }
@@ -653,6 +677,8 @@ function parseDashboardFlags(center, sections, reportDate) {
 function parseSkillCatStalls(center, sections, activeNames) {
     const sec = sections.find((s) => /SkillCat Modules Progress/i.test(s.title));
     if (!sec || !activeNames.length) return [];
+    // A stale SkillCat SSO snapshot would make every participant look stalled — skip individual stall flags.
+    if (sec.lines.some((l) => /STALE SNAPSHOT/i.test(l))) return [];
     const rows = parseTable(sec.lines);
     const byName = new Map(rows.map((r) => [normName(r.Participant), r]));
     const recentKey = Object.keys(rows[0] || {}).find((k) => /last\s*5/i.test(k));
@@ -980,7 +1006,7 @@ function parseCenterReport(center, md, reportDate) {
     if (activeNameSet.size > 0) {
         flags = flags
             .map((f) => {
-                if (f.category === 'zero_points') return f;
+                if (ACTIVE_ROSTER_FILTER_EXEMPT.has(f.category)) return f;
                 const people = f.people.filter(
                     (p) => /\bactive pre-release participant/i.test(p.name) || activeNameSet.has(normName(p.name))
                 );
@@ -1160,7 +1186,7 @@ function personLine(p) {
     if (p.recordId) bits.push(`#${escapeMrkdwn(p.recordId)}`);
     if (p.cm) bits.push(`CM: ${escapeMrkdwn(p.cm)}`);
     let s = bits.join(' · ');
-    if (p.detail) s += ` — _${escapeMrkdwn(clip(p.detail, 120))}_`;
+    if (p.detail) s += ` — _${escapeMrkdwn(clip(p.detail, 220))}_`;
     return `• ${s}`;
 }
 

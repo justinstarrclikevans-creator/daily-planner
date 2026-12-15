@@ -99,6 +99,7 @@ const lazy = {
     centerOps: () => require('./center-ops'),
     remio: () => require('./remio-vault'),
     firstShiftRoster: () => require('./first-shift-roster'),
+    curriculumPrintReminder: () => require('./curriculum-print-reminder'),
 };
 
 const FS_ROSTER_CENTER_KEYS = new Set(['charleston', 'columbia', 'spartanburg']);
@@ -2897,6 +2898,37 @@ async function handleFirstShiftRosterCommand(channel, threadTs, text) {
     return false;
 }
 
+/** #justin-hq: "which module this friday" / "curriculum schedule" → preview; "post module print reminder" → force-post to #program. */
+async function handleCurriculumPrintCommand(channel, threadTs, text) {
+    if (/^(?:which\s+module(?:\s+this\s+friday|\s+next\s+week)?|module\s+print\s+schedule|curriculum\s+(?:print\s+)?schedule)$/i.test(text)) {
+        const cpr = lazy.curriculumPrintReminder();
+        const info = cpr.getModuleForFriday(cpr.resolveTargetFriday(cpr.todayEt()));
+        const schedule = cpr.getUpcomingSchedule(8);
+        await reply(
+            channel,
+            threadTs,
+            `🖨️ *This Friday (${info.friday}):* Module ${info.module.num}: ${escapeMrkdwn(info.module.title)} ` +
+                `(classes ${info.classWeekMonday} – ${info.classWeekFriday})\n\n*Upcoming 8-week print schedule (Modules 1–6, 8, 9 — no Module 7):*\n` +
+                cpr.formatScheduleText(schedule)
+        );
+        return true;
+    }
+    if (/^(?:post|send)\s+(?:friday\s+)?(?:module|curriculum)\s+print\s+reminder$/i.test(text)) {
+        try {
+            const res = await lazy.curriculumPrintReminder().postFridayCurriculumPrintReminder({ force: true });
+            await reply(
+                channel,
+                threadTs,
+                `✅ Posted the curriculum print reminder (Module ${res.module.num}: ${escapeMrkdwn(res.module.title)}) to <#${res.channel}>.`
+            );
+        } catch (e) {
+            await reply(channel, threadTs, `⚠️ Curriculum print reminder failed: ${clip(e.message || String(e), 200)}`);
+        }
+        return true;
+    }
+    return false;
+}
+
 async function handleCommand(event, text) {
     const channel = event.channel;
     const threadTs = event.thread_ts && event.thread_ts !== event.ts ? event.thread_ts : undefined;
@@ -2906,6 +2938,7 @@ async function handleCommand(event, text) {
     }
     if (await handleRemioCommand(channel, threadTs, text.trim())) return;
     if (await handleFirstShiftRosterCommand(channel, threadTs, text.trim())) return;
+    if (await handleCurriculumPrintCommand(channel, threadTs, text.trim())) return;
     const [tasks, people] = await Promise.all([fetchPendingTasks(), getStaffDirectory()]);
     let intent;
     try {

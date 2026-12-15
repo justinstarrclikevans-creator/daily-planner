@@ -95,6 +95,10 @@ function saveState(state) {
             if (onDisk.firstShiftRoster) {
                 state.firstShiftRoster = onDisk.firstShiftRoster;
             }
+            // curriculum-print-reminder.js owns `curriculumPrintReminder` (Friday #program dedupe) and writes it straight to disk.
+            if (onDisk.curriculumPrintReminder) {
+                state.curriculumPrintReminder = onDisk.curriculumPrintReminder;
+            }
             // perfai-security.js owns its alert fingerprint / last-scan timestamp and writes them straight to disk.
             for (const key of ['perfaiLastAlertFingerprint', 'perfaiLastScanAt']) {
                 if (key in onDisk) state[key] = onDisk[key];
@@ -1032,6 +1036,22 @@ async function runFirstShiftSkillcatDrain() {
     }
 }
 
+function curriculumPrintReminder() {
+    return require('./curriculum-print-reminder');
+}
+
+async function runFridayCurriculumPrintReminder() {
+    try {
+        const res = await curriculumPrintReminder().postFridayCurriculumPrintReminder({ force: false });
+        const mod = res.module ? `Module ${res.module.num}: ${res.module.title}` : 'unknown module';
+        console.log(`[Curriculum Print] ${res.skipped ? `Skipped (${res.reason})` : 'Posted'} — ${res.friday} → ${mod}`);
+    } catch (e) {
+        console.error("[Curriculum Print] Friday reminder error:", e.message || e);
+    }
+}
+
+// Fridays 3:00 PM ET — post weekly First Shift curriculum module printing reminder to #program (Modules 1-6, 8, 9).
+cron.schedule('0 15 * * 5', () => runFridayCurriculumPrintReminder(), { timezone: 'America/New_York' });
 // Fridays 3:45 PM ET — refresh Apricot Report #486 + roster cache and drain any queued SkillCat actions.
 cron.schedule('45 15 * * 5', () => runFirstShiftRosterPrep(), { timezone: 'America/New_York' });
 // Fridays 4:00 PM ET — post the Friday Roster & SkillCat Sync card to the 3 First Shift #t90-*-ops channels.
