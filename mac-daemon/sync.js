@@ -1016,6 +1016,7 @@ async function runFirstShiftRosterPrep() {
     try {
         const fsr = firstShiftRoster();
         await fsr.refreshRosterCacheAsync({ scrapeApricotFirst: true }).catch((e) => console.error("[FS Roster] Apricot pre-refresh failed:", e.message || e));
+        await require('./program-exit-alerts').checkAndAlertProgramExits({ refreshFirst: true }).catch((e) => console.warn('[Program Exits] Friday check failed:', e.message || e));
         if (fsr.queueLength()) await fsr.drainSkillcatQueue({ quiet: true });
     } catch (e) {
         console.error("[FS Roster] Friday prep error:", e.message || e);

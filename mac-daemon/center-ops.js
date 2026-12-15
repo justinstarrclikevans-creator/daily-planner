@@ -431,6 +431,7 @@ function isRecentReportDate(reportDate, maxAgeDays = 3) {
 // Supervision report parser
 // ---------------------------------------------------------------------------
 const FLAG_CATEGORY_LABELS = {
+    behavior_concern_case_note: 'Behavior / conduct issue logged in case notes',
     zero_points: 'No points entered (cohort-wide)',
     missing_points: 'Missing points',
     missing_cm: 'Missing Case Management session',
@@ -454,6 +455,7 @@ const FLAG_CATEGORY_LABELS = {
 };
 
 const FLAG_EMOJI = {
+    behavior_concern_case_note: '🚨',
     zero_points: '🛑',
     missing_points: '🔢',
     missing_cm: '🗂️',
@@ -477,6 +479,7 @@ const FLAG_EMOJI = {
 };
 
 const TITLE_RULES = [
+    { re: /behavior\s*\/\s*conduct\s+issue.*case\s+notes/i, category: 'behavior_concern_case_note' },
     // Waitlist / enrollment integrity rules first: the queue-jump title also contains "Waitlist … Orientation".
     { re: /waitlist\s+queue\s+jump/i, category: 'waitlist_queue_jump' },
     { re: /on\s+active\s+waitlist\s+while\s+scheduled|waitlist.*orientation/i, category: 'waitlist_orientation_conflict' },
@@ -574,7 +577,7 @@ function makeFlag(center, { idBase, category, title, people = [], note = '', sev
     };
 }
 
-const HIGH_SEVERITY_INTEGRITY_CATEGORIES = new Set(['waitlist_queue_jump', 'waitlist_orientation_conflict', 'dual_program_enrollment']);
+const HIGH_SEVERITY_INTEGRITY_CATEGORIES = new Set(['behavior_concern_case_note', 'waitlist_queue_jump', 'waitlist_orientation_conflict', 'dual_program_enrollment']);
 
 // Flags whose people may legitimately be absent from the active FS/RN dashboard tables (waitlist / orientation candidates).
 const ACTIVE_ROSTER_FILTER_EXEMPT = new Set([

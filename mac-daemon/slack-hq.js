@@ -101,6 +101,7 @@ const lazy = {
     firstShiftRoster: () => require('./first-shift-roster'),
     curriculumPrintReminder: () => require('./curriculum-print-reminder'),
     preOrientationCheck: () => require('./pre-orientation-check'),
+    programExitAlerts: () => require('./program-exit-alerts'),
 };
 
 const FS_ROSTER_CENTER_KEYS = new Set(['charleston', 'columbia', 'spartanburg']);
@@ -2463,6 +2464,7 @@ async function postCenterOpsRollup({ reportDate = null, onlyIfRecent = true, aut
         });
     }
     if (dispatchResult) await co.updateMasterOpsInSlack({ slackClient: web, reportDate: date }).catch(() => {});
+    await lazy.programExitAlerts().checkAndAlertProgramExits({ slackClient: web }).catch((e) => console.warn('[Slack HQ] Program exit alerts failed:', e.message || e));
     return { reportDate: date, rollupPosted: Boolean(rollupRes?.posted), masterResult: masterRes, dispatchResult };
 }
 
@@ -3004,6 +3006,20 @@ async function handleCurriculumPrintCommand(channel, threadTs, text) {
     return false;
 }
 
+/** #justin-hq: "recent exits" / "program exits" / "rn exits" / "fs exits" / "check exits" → alert any new FS/RN exits + list the last 7 days. */
+async function handleProgramExitsCommand(channel, threadTs, text) {
+    if (!/^(?:recent\s+exits|program\s+exits|rn\s+(?:and\s+fs\s+)?exits|fs\s+(?:and\s+rn\s+)?exits|check\s+exits)$/i.test(text)) return false;
+    try {
+        const pea = lazy.programExitAlerts();
+        const res = await pea.checkAndAlertProgramExits({ slackClient: web });
+        const prefix = res.alerted ? `✅ Posted alert for ${res.alerted} new exit(s).\n` : res.skipped ? `⚠️ Exit alert skipped (${escapeMrkdwn(res.reason)}).\n` : '';
+        await reply(channel, threadTs, `${prefix}${pea.getRecentExitsSummary(7)}`);
+    } catch (e) {
+        await reply(channel, threadTs, `⚠️ Program exits check failed: ${clip(e.message || String(e), 200)}`);
+    }
+    return true;
+}
+
 /** #justin-hq: "pre-orientation check" → 3-center summary here; "post orientation check" → live cards to 3 center ops channels + #t90-reentry-nav-ops. */
 async function handlePreOrientationCommand(channel, threadTs, text) {
     if (/^(?:pre[- ]?orientation\s+check|orientation\s+(?:gate\s+)?check|wednesday\s+orientation\s+check)$/i.test(text)) {
@@ -3050,6 +3066,7 @@ async function handleCommand(event, text) {
     if (await handleFirstShiftRosterCommand(channel, threadTs, text.trim())) return;
     if (await handleCurriculumPrintCommand(channel, threadTs, text.trim())) return;
     if (await handlePreOrientationCommand(channel, threadTs, text.trim())) return;
+    if (await handleProgramExitsCommand(channel, threadTs, text.trim())) return;
     const [tasks, people] = await Promise.all([fetchPendingTasks(), getStaffDirectory()]);
     let intent;
     try {
