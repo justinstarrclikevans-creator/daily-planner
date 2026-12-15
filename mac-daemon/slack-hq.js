@@ -100,6 +100,7 @@ const lazy = {
     remio: () => require('./remio-vault'),
     firstShiftRoster: () => require('./first-shift-roster'),
     curriculumPrintReminder: () => require('./curriculum-print-reminder'),
+    preOrientationCheck: () => require('./pre-orientation-check'),
 };
 
 const FS_ROSTER_CENTER_KEYS = new Set(['charleston', 'columbia', 'spartanburg']);
@@ -2350,9 +2351,83 @@ async function handleCenterFlagAction(body, action) {
         return;
     }
 
-    co.resolveFlag({ reportDate: parsed.reportDate, flagId: parsed.flagId, centerKey: center.key, userId, via: 'button' });
-    await reply(channel, messageTs, `✅ *${escapeMrkdwn(title)}* marked handled by <@${userId}>.`);
-    await refreshCenterViews(parsed.reportDate, center.key);
+    if (action.action_id !== 'center_flag_handled') return;
+    // ✓ Handled → required 2-field resolution modal (no blind 1-click dismissal).
+    if (!body.trigger_id) {
+        await reply(
+            channel,
+            messageTs,
+            `<@${userId}> To mark *${escapeMrkdwn(title)}* handled, reply in this thread with a 1-line note of what was updated or scheduled in Apricot.`
+        );
+        return;
+    }
+    const view = co.buildFlagHandledModal({
+        center,
+        reportDate: parsed.reportDate,
+        flag: flag || { id: parsed.flagId, title, people: [] },
+        channel,
+        messageTs,
+    });
+    await web.views.open({ trigger_id: body.trigger_id, view });
+}
+
+const TRIVIAL_RESOLUTION_NOTE_RE = /^(?:ok|okay|done|handled|yes|fixed|na|n\/a|\.+|-+)$/i;
+
+/** view_submission for the ✓ Handled modal (center members + Justin). Returns true when handled (already acked). */
+async function handleCenterFlagModalSubmission(body, ack) {
+    const co = lazy.centerOps();
+    if (body.type !== 'view_submission' || body.view?.callback_id !== co.HANDLED_MODAL_CALLBACK_ID) return false;
+    let meta;
+    try {
+        meta = JSON.parse(body.view.private_metadata || '{}');
+    } catch {
+        meta = {};
+    }
+    const center = meta.centerKey ? co.getCenter(meta.centerKey) : null;
+    const userId = body.user?.id;
+    if (!center || !meta.reportDate || !meta.flagId || !canActInCenter(center, userId)) {
+        await ack();
+        return true;
+    }
+    const values = body.view.state?.values || {};
+    const actionOpt = values.action_taken?.value?.selected_option;
+    const actionType = actionOpt?.value || '';
+    const actionLabel = actionOpt?.text?.text || '';
+    const rawNote = String(values.resolution_note?.value?.value || '').trim();
+    if (rawNote.length < 6 || TRIVIAL_RESOLUTION_NOTE_RE.test(rawNote)) {
+        await ack({
+            response_action: 'errors',
+            errors: { resolution_note: 'Enter a brief 1-line note describing what was updated or scheduled in Apricot.' },
+        });
+        return true;
+    }
+    await ack();
+    try {
+        const flag = co.loadCenterFlags(center.key, meta.reportDate).flags.find((f) => f.id === meta.flagId);
+        const peopleNames = (flag?.people || []).map((p) => p.name);
+        const note = `${actionLabel ? `[${actionLabel}] ` : ''}${rawNote}`;
+        co.resolveFlag({ reportDate: meta.reportDate, flagId: meta.flagId, centerKey: center.key, userId, note, actionType, peopleNames, via: 'modal' });
+        co.appendCenterHitlLog({
+            centerLabel: center.label,
+            kind: 'Flag Handled (Modal)',
+            text: note,
+            userId,
+            reportDate: meta.reportDate,
+            flagTitle: meta.flagTitle,
+        });
+        if (meta.channel) {
+            await reply(
+                meta.channel,
+                meta.messageTs,
+                `✅ *${escapeMrkdwn(meta.flagTitle)}* marked handled by <@${userId}> — _${escapeMrkdwn(rawNote)}_` +
+                    (actionType === 'scheduled_this_week' ? '\n_(Note: this flag will continue firing tomorrow until the record is logged in Apricot.)_' : '')
+            );
+        }
+        await refreshCenterViews(meta.reportDate, center.key);
+    } catch (e) {
+        console.error('[Slack HQ] Flag handled modal submission failed:', e.data?.error || e.message || e);
+    }
+    return true;
 }
 
 /** Exported for sync.js: post/refresh the Combined Roll-Up in #justin-hq and optionally auto-dispatch all 5 center channels. */
@@ -2929,6 +3004,41 @@ async function handleCurriculumPrintCommand(channel, threadTs, text) {
     return false;
 }
 
+/** #justin-hq: "pre-orientation check" → 3-center summary here; "post orientation check" → live cards to 3 center ops channels + #t90-reentry-nav-ops. */
+async function handlePreOrientationCommand(channel, threadTs, text) {
+    if (/^(?:pre[- ]?orientation\s+check|orientation\s+(?:gate\s+)?check|wednesday\s+orientation\s+check)$/i.test(text)) {
+        try {
+            const poc = lazy.preOrientationCheck();
+            const audit = await poc.loadAudit({ refresh: true });
+            if (!audit) {
+                await reply(channel, threadTs, '⚠️ No Pre-Orientation audit found — run the supervision report first.');
+                return true;
+            }
+            const msgs = poc.buildAllMessages(audit, 'manual');
+            for (const c of msgs.centers) await reply(channel, threadTs, `Pre-Orientation Check — ${c.label}`, c.blocks);
+            await reply(channel, threadTs, 'Statewide Pre-Orientation Roll-Up', msgs.statewide.blocks);
+        } catch (e) {
+            await reply(channel, threadTs, `⚠️ Pre-Orientation check failed: ${clip(e.message || String(e), 200)}`);
+        }
+        return true;
+    }
+    if (/^(?:post|send)\s+(?:pre[- ]?)?orientation\s+check$/i.test(text)) {
+        try {
+            const res = await lazy.preOrientationCheck().runPreOrientationCheck({ mode: 'manual', force: true, slackClient: web, includeJustinHq: false });
+            if (res.skipped) {
+                await reply(channel, threadTs, `⚠️ Pre-Orientation check skipped (${res.reason}).`);
+                return true;
+            }
+            const lines = res.posted.map((p) => `✅ ${escapeMrkdwn(p.label)} → <#${p.channel}>`).concat(res.errors.map((e) => `⚠️ ${escapeMrkdwn(e)}`));
+            await reply(channel, threadTs, `🚦 Pre-Orientation Gate 1 & Queue cards posted (report ${escapeMrkdwn(res.reportDate)}):\n${lines.join('\n')}`);
+        } catch (e) {
+            await reply(channel, threadTs, `⚠️ Pre-Orientation post failed: ${clip(e.message || String(e), 200)}`);
+        }
+        return true;
+    }
+    return false;
+}
+
 async function handleCommand(event, text) {
     const channel = event.channel;
     const threadTs = event.thread_ts && event.thread_ts !== event.ts ? event.thread_ts : undefined;
@@ -2939,6 +3049,7 @@ async function handleCommand(event, text) {
     if (await handleRemioCommand(channel, threadTs, text.trim())) return;
     if (await handleFirstShiftRosterCommand(channel, threadTs, text.trim())) return;
     if (await handleCurriculumPrintCommand(channel, threadTs, text.trim())) return;
+    if (await handlePreOrientationCommand(channel, threadTs, text.trim())) return;
     const [tasks, people] = await Promise.all([fetchPendingTasks(), getStaffDirectory()]);
     let intent;
     try {
@@ -3139,6 +3250,8 @@ async function onInteractive({ body, ack }) {
     }
     // First Shift Friday Roster forms — center members (and Justin) only; handled BEFORE the Justin-only gate.
     if (await handleFirstShiftRosterInteraction(body, ack)) return;
+    // ✓ Handled resolution modal — center members (and Justin); handled BEFORE the Justin-only gate.
+    if (await handleCenterFlagModalSubmission(body, ack)) return;
     if (!isJustin(body.user?.id)) {
         // Center Directors may only use ✓ Handled / ✏️ Correct Report on flag cards in their own #t90-*-ops channel.
         await ack();

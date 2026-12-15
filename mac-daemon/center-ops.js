@@ -263,10 +263,18 @@ function flagKey(reportDate, flagId) {
     return `${reportDate}:${flagId}`;
 }
 
-function resolveFlag({ reportDate, flagId, centerKey, userId, note = '', via = 'button' }) {
+function resolveFlag({ reportDate, flagId, centerKey, userId, note = '', actionType = '', peopleNames = [], via = 'modal' }) {
     if (!reportDate || !flagId) throw new Error('resolveFlag requires reportDate + flagId');
     return mutateCenterOverrides((data) => {
-        const entry = { centerKey, by: userId || null, at: new Date().toISOString(), note: clip(note, 1000), via };
+        const entry = {
+            centerKey,
+            by: userId || null,
+            at: new Date().toISOString(),
+            note: clip(note, 1000),
+            actionType: String(actionType || ''),
+            peopleNames: Array.isArray(peopleNames) ? peopleNames.slice(0, 30) : [],
+            via,
+        };
         data.resolvedFlags[flagKey(reportDate, flagId)] = entry;
         return entry;
     });
@@ -1092,6 +1100,99 @@ function applyOverrides(center, flags, reportDate, overrides = readCenterOverrid
     return out;
 }
 
+// ---------------------------------------------------------------------------
+// Repeat / Unresolved-in-Apricot streak tracking
+// ---------------------------------------------------------------------------
+const PRIOR_PARSED_CACHE_MAX = 60;
+const priorParsedCache = new Map(); // `${centerKey}:${date}:${mtimeMs}` → parsed flags (LRU by insertion order)
+const REPEAT_LOOKBACK_DAYS = 7;
+const PRIOR_HANDLED_LOOKBACK = 5;
+
+/** Prior YYYY-MM-DD report directories (< reportDate), newest-first, up to maxDays. */
+function listPriorReportDates(reportDate, maxDays = REPEAT_LOOKBACK_DAYS) {
+    try {
+        return fs
+            .readdirSync(REPORTS_ROOT, { withFileTypes: true })
+            .filter((d) => d.isDirectory() && /^\d{4}-\d{2}-\d{2}$/.test(d.name) && d.name < reportDate)
+            .map((d) => d.name)
+            .sort()
+            .reverse()
+            .slice(0, maxDays);
+    } catch {
+        return [];
+    }
+}
+
+/** Parsed (pre-override) flags for a prior report, or null when that center has no report that day. */
+function getPriorParsedFlags(center, reportDate) {
+    const p = reportPathFor(center, reportDate);
+    let mtimeMs;
+    try {
+        mtimeMs = fs.statSync(p).mtimeMs;
+    } catch {
+        return null;
+    }
+    const key = `${center.key}:${reportDate}:${mtimeMs}`;
+    if (priorParsedCache.has(key)) {
+        const v = priorParsedCache.get(key);
+        priorParsedCache.delete(key);
+        priorParsedCache.set(key, v);
+        return v;
+    }
+    let flags = null;
+    try {
+        flags = parseCenterReport(center, fs.readFileSync(p, 'utf8'), reportDate).flags;
+    } catch (e) {
+        console.warn(`[Center Ops] Could not parse prior report ${center.key} ${reportDate}:`, e.message);
+        flags = [];
+    }
+    priorParsedCache.set(key, flags);
+    while (priorParsedCache.size > PRIOR_PARSED_CACHE_MAX) priorParsedCache.delete(priorParsedCache.keys().next().value);
+    return flags;
+}
+
+function flagProgramSuffix(id) {
+    const m = String(id || '').match(/-(fs|rn)(?:-\d+)?$/);
+    return m ? m[1] : '';
+}
+
+/** Same underlying issue? Same category (+ same id when program-tagged) and ≥1 shared participant (zero_points: category match suffices). */
+function flagsOverlap(currFlag, prevFlag) {
+    if (!currFlag || !prevFlag || currFlag.category !== prevFlag.category) return false;
+    if (flagProgramSuffix(currFlag.id) && currFlag.id !== prevFlag.id) return false;
+    if (currFlag.category === 'zero_points') return true;
+    const prevNames = new Set((prevFlag.people || []).map((p) => normName(p.name)).filter(Boolean));
+    return (currFlag.people || []).some((p) => prevNames.has(normName(p.name)));
+}
+
+/** Annotate flags with repeatDays + priorHandledButUnfixed; escalate severity of open repeat flags. Mutates + returns flags. */
+function annotateRepeatFlags(center, flags, reportDate, overrides = readCenterOverrides()) {
+    const priorDates = listPriorReportDates(reportDate, REPEAT_LOOKBACK_DAYS);
+    const prior = priorDates
+        .map((d) => ({ d, flags: getPriorParsedFlags(center, d) }))
+        .filter((x) => x.flags !== null); // skip days without a report for this center
+    for (const flag of flags) {
+        let repeatDays = 1;
+        let streakOpen = true;
+        let priorHandledButUnfixed = null;
+        prior.forEach(({ d, flags: priorFlags }, idx) => {
+            const matched = priorFlags.find((pf) => flagsOverlap(flag, pf));
+            if (streakOpen) {
+                if (matched) repeatDays += 1;
+                else streakOpen = false;
+            }
+            if (!priorHandledButUnfixed && matched && idx < PRIOR_HANDLED_LOOKBACK) {
+                const entry = overrides.resolvedFlags?.[flagKey(d, matched.id)] || overrides.resolvedFlags?.[flagKey(d, flag.id)];
+                if (entry) priorHandledButUnfixed = { reportDate: d, ...entry };
+            }
+        });
+        flag.repeatDays = repeatDays;
+        flag.priorHandledButUnfixed = priorHandledButUnfixed;
+        if (!flag.resolved && (priorHandledButUnfixed || repeatDays >= 4)) flag.severity = 'high';
+    }
+    return flags;
+}
+
 /** Load + parse + apply overrides for one center. Returns { center, reportDate, found, flags, open, resolved, briefcaseSummary, firstShiftRoster }. */
 function loadCenterFlags(centerKey, reportDate) {
     const center = getCenter(centerKey);
@@ -1100,7 +1201,7 @@ function loadCenterFlags(centerKey, reportDate) {
     if (!md) return { center, reportDate, found: false, flags: [], open: [], resolved: [], briefcaseSummary: [], firstShiftRoster: [] };
     const parsed = parseCenterReport(center, md, reportDate);
     const overrides = readCenterOverrides();
-    const flags = applyOverrides(center, parsed.flags, reportDate, overrides);
+    const flags = annotateRepeatFlags(center, applyOverrides(center, parsed.flags, reportDate, overrides), reportDate, overrides);
     const firstShiftRoster = (parsed.firstShiftRoster || []).filter((p) => {
         const entry = overrides.participantOverrides?.[`${center.key}:${normName(p.name)}`];
         return !(entry && entry.scope === 'permanent' && (entry.categories || []).includes('*'));
@@ -1190,6 +1291,17 @@ function personLine(p) {
     return `• ${s}`;
 }
 
+function repeatBadgeText(flag) {
+    if (flag.priorHandledButUnfixed) {
+        const ph = flag.priorHandledButUnfixed;
+        const who = ph.by ? ` by <@${ph.by}>` : '';
+        const dayTag = flag.repeatDays >= 2 ? ` · Day ${flag.repeatDays}` : '';
+        return `🔁 *Still firing in Apricot* _(marked ✓ Handled on ${escapeMrkdwn(ph.reportDate)}${who}${ph.note ? `: "${escapeMrkdwn(clip(ph.note, 90))}"` : ''}${dayTag})_`;
+    }
+    if (flag.repeatDays >= 3) return `🔁 _Day ${flag.repeatDays} consecutive in Apricot_`;
+    return '';
+}
+
 function flagSectionText(flag) {
     const emoji = FLAG_EMOJI[flag.category] || '🚩';
     const count = flag.people.length;
@@ -1198,6 +1310,8 @@ function flagSectionText(flag) {
         return `✅ ~${escapeMrkdwn(flag.title)}~ — handled by ${who}${flag.resolved.note ? `: _${escapeMrkdwn(clip(flag.resolved.note, 300))}_` : ''}`;
     }
     const lines = [`${flag.severity === 'high' ? '⚠️ ' : ''}*${emoji} ${escapeMrkdwn(flag.title)}* (${count})`];
+    const repeatLine = repeatBadgeText(flag);
+    if (repeatLine) lines.push(repeatLine);
     if (flag.note) lines.push(`_${escapeMrkdwn(flag.note)}_`);
     for (const p of flag.people.slice(0, MAX_PEOPLE_SHOWN)) lines.push(personLine(p));
     if (count > MAX_PEOPLE_SHOWN) lines.push(`_…plus ${count - MAX_PEOPLE_SHOWN} more (see the full report)._`);
@@ -1268,6 +1382,60 @@ function buildCenterFlagCardBlocks({ center, reportDate, flags, briefcaseSummary
     return blocks.slice(0, 50);
 }
 
+// ---------------------------------------------------------------------------
+// ✓ Handled resolution modal
+// ---------------------------------------------------------------------------
+const HANDLED_MODAL_CALLBACK_ID = 'center_flag_handled_modal';
+const HANDLED_ACTION_OPTIONS = [
+    ['updated_apricot', 'Updated in Apricot (entered record / date / note)'],
+    ['contacted_logged', 'Contacted participant & logged Apricot case note'],
+    ['scheduled_this_week', 'Scheduled this week (will log in Apricot)'],
+    ['other_see_note', 'Other (explained in note below)'],
+];
+
+function buildFlagHandledModal({ center, reportDate, flag, channel, messageTs }) {
+    const people = Array.isArray(flag?.people) ? flag.people : [];
+    const title = String(flag?.title || flag?.id || 'Flag');
+    return {
+        type: 'modal',
+        callback_id: HANDLED_MODAL_CALLBACK_ID,
+        private_metadata: JSON.stringify({ channel, messageTs, centerKey: center.key, reportDate, flagId: flag?.id, flagTitle: clip(title, 180) }),
+        title: { type: 'plain_text', text: 'Mark Flag Handled' },
+        submit: { type: 'plain_text', text: 'Mark Handled' },
+        close: { type: 'plain_text', text: 'Cancel' },
+        blocks: [
+            context(
+                `*${escapeMrkdwn(center.label)}* · Report ${escapeMrkdwn(reportDate)}\n*Flag:* ${escapeMrkdwn(clip(title, 160))}` +
+                    (people.length ? `\n*Flagged:* ${escapeMrkdwn(clip(people.slice(0, 6).map((p) => p.name).join(', '), 200))}` : '')
+            ),
+            {
+                type: 'input',
+                block_id: 'action_taken',
+                label: { type: 'plain_text', text: 'What action was taken?' },
+                element: {
+                    type: 'static_select',
+                    action_id: 'value',
+                    placeholder: { type: 'plain_text', text: 'Choose one' },
+                    options: HANDLED_ACTION_OPTIONS.map(([value, text]) => ({ text: { type: 'plain_text', text }, value })),
+                },
+            },
+            {
+                type: 'input',
+                block_id: 'resolution_note',
+                label: { type: 'plain_text', text: 'What was updated or scheduled? (1-line note)' },
+                element: {
+                    type: 'plain_text_input',
+                    action_id: 'value',
+                    multiline: true,
+                    min_length: 6,
+                    max_length: 500,
+                    placeholder: { type: 'plain_text', text: 'e.g. Logged Tuesday CM session note in Apricot; entered RN exit date 12/14' },
+                },
+            },
+        ],
+    };
+}
+
 /** Per-center Roll-Up sections (FS Active seats, open vs. handled flags) shared by #justin-hq and #t90-master-ops. */
 function buildRollupCenterSections({ centersData, channels, dayState, linkChannels = true }) {
     const out = [];
@@ -1279,7 +1447,11 @@ function buildRollupCenterSections({ centersData, channels, dayState, linkChanne
         const status = !c.found ? '_report not found_' : `${c.open.length} open · ${c.resolved.length} handled${fsSnippet}${sent ? ' · 📨 dispatched' : ''}`;
         const top = c.open
             .slice(0, 5)
-            .map((f) => `   ${f.severity === 'high' ? '⚠️' : '•'} ${escapeMrkdwn(f.label)} (${f.people.length})`)
+            .map(
+                (f) =>
+                    `   ${f.severity === 'high' ? '⚠️' : '•'} ${escapeMrkdwn(f.label)} (${f.people.length})` +
+                    (f.priorHandledButUnfixed || f.repeatDays >= 3 ? ` · 🔁 Day ${f.repeatDays}` : '')
+            )
             .join('\n');
         const resolvedLines = c.resolved
             .slice(0, 3)
@@ -1744,6 +1916,9 @@ module.exports = {
     readCenterOverrides,
     writeCenterOverrides,
     resolveFlag,
+    annotateRepeatFlags,
+    flagsOverlap,
+    listPriorReportDates,
     applyTier1Override,
     recordTier2Proposal,
     markTier2ProposalApproved,
@@ -1767,6 +1942,8 @@ module.exports = {
     buildCenterFlagCardBlocks,
     buildCombinedRollupBlocks,
     parseFlagActionValue,
+    HANDLED_MODAL_CALLBACK_ID,
+    buildFlagHandledModal,
     postCombinedRollup,
     updateCombinedRollupInJustinHq,
     refreshCenterFlagCard,

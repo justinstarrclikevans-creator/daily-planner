@@ -99,6 +99,10 @@ function saveState(state) {
             if (onDisk.curriculumPrintReminder) {
                 state.curriculumPrintReminder = onDisk.curriculumPrintReminder;
             }
+            // pre-orientation-check.js owns `preOrientationCheck` (Tue/Wed Gate 1 & queue-check dedupe) and writes it straight to disk.
+            if (onDisk.preOrientationCheck) {
+                state.preOrientationCheck = onDisk.preOrientationCheck;
+            }
             // perfai-security.js owns its alert fingerprint / last-scan timestamp and writes them straight to disk.
             for (const key of ['perfaiLastAlertFingerprint', 'perfaiLastScanAt']) {
                 if (key in onDisk) state[key] = onDisk[key];
@@ -1049,6 +1053,20 @@ async function runFridayCurriculumPrintReminder() {
         console.error("[Curriculum Print] Friday reminder error:", e.message || e);
     }
 }
+
+async function runPreOrientationCheck(mode) {
+    try {
+        const res = await require('./pre-orientation-check').runPreOrientationCheck({ mode, force: false });
+        if (res.skipped) console.log(`[Pre-Orientation] ${mode}: skipped (${res.reason})`);
+        else console.log(`[Pre-Orientation] ${mode}: posted ${res.posted.length} card(s)${res.errors.length ? ` · errors: ${res.errors.join('; ')}` : ''}`);
+    } catch (e) {
+        console.error(`[Pre-Orientation] ${mode} check error:`, e.message || e);
+    }
+}
+
+// Tuesdays 4:00 PM ET + Wednesdays 7:30 AM ET — Pre-Orientation Gate 1 (9/9) & Waitlist Queue-Order check (3 FS centers + statewide).
+cron.schedule('0 16 * * 2', () => runPreOrientationCheck('tuesday_eve'), { timezone: 'America/New_York' });
+cron.schedule('30 7 * * 3', () => runPreOrientationCheck('wednesday_am'), { timezone: 'America/New_York' });
 
 // Fridays 3:00 PM ET — post weekly First Shift curriculum module printing reminder to #program (Modules 1-6, 8, 9).
 cron.schedule('0 15 * * 5', () => runFridayCurriculumPrintReminder(), { timezone: 'America/New_York' });
