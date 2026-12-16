@@ -1167,8 +1167,9 @@ async function syncNeedsYouToSlackHq() {
         // #justin-hq is scoped to Morning Liturgy + Classroom/Program Evals (+ the Center Ops Roll-Up). Personal
         // approvals (Gmail/Slack/blog/Letterly/Rerun/…) live on Trello "Needs Approval (1-Tap)" instead. Only if
         // Trello isn't configured do we fall back to posting them here, so nothing is ever silently dropped.
+        // Daily Liturgy is delivered as a Trello card in "Today" when Trello is configured, so it skips #justin-hq.
         const hqJobTypes = personalApprovalsOnTrello()
-            ? [...BRIEF_JOB_TYPES]
+            ? BRIEF_JOB_TYPES.filter((t) => t !== 'liturgy_brief')
             : [...DRAFT_JOB_TYPES, ...BRIEF_JOB_TYPES, LETTERLY_PROPOSALS_JOB_TYPE, 'rerun_coworker', 'blog_post', 'social_schedule'];
         const { data, error } = await supabase
             .from('agent_jobs')
@@ -3421,7 +3422,7 @@ function startRealtimeListeners() {
             .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'agent_jobs' }, (payload) => {
                 if (payload?.new?.status === 'needs_approval') {
                     setTimeout(() => syncNeedsYouToSlackHq(), 500);
-                    if (!BRIEF_JOB_TYPES.includes(payload.new.job_type)) scheduleTrelloApprovalSync();
+                    if (!BRIEF_JOB_TYPES.includes(payload.new.job_type) || payload.new.job_type === 'liturgy_brief') scheduleTrelloApprovalSync();
                 }
             })
             .on('postgres_changes', { event: 'UPDATE', schema: 'public', table: 'agent_jobs' }, (payload) => {

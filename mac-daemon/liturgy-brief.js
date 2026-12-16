@@ -1,17 +1,22 @@
-// Start Your Day Well — Daily Liturgy ("a few thoughts a day") + Council of Elders check-in.
+// Start Your Day Well — Daily Liturgy (verbatim readings, delivered to Trello "Today").
 // Wraps the local LiturgyApp (`daily_liturgy.py --json`). Read-only: no iMessage/audio side effects in --json mode.
 const { execFile } = require('child_process');
-const fs = require('fs');
-const path = require('path');
-const { callGeminiWithRetry } = require('./gemini-helper');
 
 const LITURGY_PYTHON = '/Users/justinevans/LiturgyApp/venv/bin/python';
 const LITURGY_SCRIPT = '/Users/justinevans/LiturgyApp/daily_liturgy.py';
-const ELDERS_COUNCIL_PATH = path.join(__dirname, 'elders-council.json');
-const MAX_MARKDOWN_CHARS = 1400;
-const FEATURED_ELDER_COUNT = 2;
-const PRE_MEETING_RULE =
-    '**Pre-Meeting Rule:** Before every meeting today, pause 60 seconds, drop your shoulders, and ask your Council how to show up. Reply in this Slack thread anytime before a meeting or decision to confer with your Elders.';
+// Trello card descriptions allow 16,384 chars; leave headroom for the card footer + jobId marker.
+const MAX_MARKDOWN_CHARS = 14000;
+
+const OPENING =
+    'In the name of the Father, the one true source (pray for what I need), the Son, the incarnation of that source (pray to channel that source of love, peace, and strength), and the Holy Spirit, that which connects all things living and unliving (pray to connect to the Spirit and listen for guidance).';
+const CLOSING = 'If I want to see God, I have the means to do it. God is love. God is peace. And peace is God.';
+
+const READING_SECTIONS = [
+    ['commonPrayer', '📖 Common Prayer'],
+    ['thichNhatHanh', '🪷 Thich Nhat Hanh'],
+    ['personalReflection', '✍️ Personal Reflection'],
+    ['cac', '🕊️ Richard Rohr (CAC)'],
+];
 
 function runLiturgyScript() {
     return new Promise((resolve, reject) => {
@@ -49,96 +54,57 @@ function parseLiturgyJson(stdout) {
     throw new Error('daily_liturgy.py --json did not return valid JSON.');
 }
 
-function loadEldersCouncil() {
-    try {
-        const parsed = JSON.parse(fs.readFileSync(ELDERS_COUNCIL_PATH, 'utf8'));
-        return Array.isArray(parsed) ? parsed.filter((e) => e && e.name && e.prompt) : [];
-    } catch (e) {
-        console.warn('[Liturgy] Could not load elders-council.json:', e.message);
-        return [];
+/** Normalize line endings only — the reading text itself is kept verbatim. */
+function cleanReading(text) {
+    return String(text || '')
+        .replace(/\r\n?/g, '\n')
+        .replace(/\n{3,}/g, '\n\n')
+        .trim();
+}
+
+/**
+ * Keep whole paragraphs only, never cutting mid-sentence. Used solely if the full liturgy would exceed
+ * MAX_MARKDOWN_CHARS; returns the paragraphs that fit plus a flag saying whether anything was dropped.
+ */
+function fitParagraphs(text, budget) {
+    if (text.length <= budget) return { text, truncated: false };
+    const kept = [];
+    let used = 0;
+    for (const para of text.split(/\n{2,}/)) {
+        const cost = para.length + (kept.length ? 2 : 0);
+        if (used + cost > budget) break;
+        kept.push(para);
+        used += cost;
     }
+    return { text: kept.join('\n\n'), truncated: true };
 }
 
-/** Day ordinal (days since epoch) for a YYYY-MM-DD date — deterministic rotation per calendar day. */
-function dayOrdinal(dateIso) {
-    const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(dateIso || ''));
-    const ms = m ? Date.UTC(+m[1], +m[2] - 1, +m[3]) : Date.now();
-    return Math.floor(ms / 86400000);
-}
+function buildLiturgyMarkdown(sections) {
+    const head = `**🙏 Opening**\n\n${OPENING}`;
+    const tail = `**🌅 Closing**\n\n${CLOSING}`;
+    const readings = READING_SECTIONS
+        .map(([key, label]) => ({ label, text: cleanReading(sections?.[key]) }))
+        .filter((r) => r.text);
 
-/** Pick N consecutive Elders starting at ordinal % length, so every Elder rotates through. */
-function selectFeaturedElders(elders, dateIso, count = FEATURED_ELDER_COUNT) {
-    if (!elders.length) return [];
-    const n = Math.min(count, elders.length);
-    const start = (dayOrdinal(dateIso) * n) % elders.length;
-    return Array.from({ length: n }, (_, i) => elders[(start + i) % elders.length]);
-}
+    const render = (blocks) =>
+        [head, ...blocks.map((b) => `---\n\n**${b.label}**\n\n${b.text}`), `---\n\n${tail}`].join('\n\n');
 
-function buildCouncilSection(featuredElders) {
-    const lines = ['**🪑 Confer with Your Council of Elders:**'];
-    for (const e of featuredElders) lines.push(`• **Elders** — ${e.prompt}`);
-    lines.push('', PRE_MEETING_RULE);
-    return lines.join('\n');
-}
+    let markdown = render(readings);
+    if (markdown.length <= MAX_MARKDOWN_CHARS) return { markdown, truncated: false };
 
-function clipSentence(text, max) {
-    const t = String(text || '').replace(/\s+/g, ' ').trim();
-    if (t.length <= max) return t;
-    const cut = t.slice(0, max);
-    const lastStop = Math.max(cut.lastIndexOf('. '), cut.lastIndexOf('? '), cut.lastIndexOf('! '));
-    if (lastStop > max * 0.5) return cut.slice(0, lastStop + 1);
-    return `${cut.slice(0, cut.lastIndexOf(' ')).replace(/[,;:\s-]+$/, '')}…`;
-}
-
-function buildFallbackThoughts(data, budget) {
-    const ex = data.shortExtracts || {};
-    const opening = clipSentence(ex.openingPrayer || 'Go before me to show me the way.', 200);
-    const sources = [ex.commonPrayer, ex.thichNhatHanh, ex.cac, ex.personalReflection].filter(Boolean).slice(0, 3);
-    const perThought = Math.max(120, Math.floor((budget - opening.length - 120) / Math.max(1, sources.length)));
-    const bullets = sources.map((s) => `• ${clipSentence(s, perThought)}`);
-    return [
-        '**🙏 Opening Breath:**',
-        opening,
-        '',
-        '**🌿 A Few Thoughts for Today:**',
-        ...(bullets.length ? bullets : ['• Breathe, slow down, and let today unfold one task at a time.']),
-    ].join('\n');
-}
-
-async function buildThoughtsWithGemini(data, budget) {
-    const sections = data.sections || {};
-    const src = (label, text) => (text ? `### ${label}\n${String(text).slice(0, 3500)}` : '');
-    const prompt = `You are distilling Justin's daily liturgy into a short morning Slack note he can read in 30 seconds.
-
-Write EXACTLY this Markdown (no preamble, no code fences, no other sections), under ${budget} characters total:
-**🙏 Opening Breath:**
-<1–2 grounding lines drawn from his Opening Prayer ("Go before me to show me the way...")>
-
-**🌿 A Few Thoughts for Today:**
-• <thought 1: 1–2 sentences>
-• <thought 2: 1–2 sentences>
-• <thought 3: 1–2 sentences>
-
-Rules: draw each thought faithfully from today's readings below (Common Prayer, Thich Nhat Hanh, Personal Reflection, Richard Rohr/CAC); you may name the source briefly in italics; never invent quotes; plain warm language; no exclamation marks.
-
-${src('Opening Prayer', sections.openingPrayer)}
-
-${src('Common Prayer', sections.commonPrayer)}
-
-${src('Thich Nhat Hanh', sections.thichNhatHanh)}
-
-${src('Personal Reflection', sections.personalReflection)}
-
-${src('Richard Rohr (CAC)', sections.cac)}`;
-    const response = await callGeminiWithRetry({
-        model: 'gemini-3.8-flash',
-        contents: prompt,
-        config: { temperature: 0.3 },
+    // Over budget: trim each reading at paragraph boundaries, giving later readings an equal share of what's left.
+    const note = '_(continued in the LiturgyApp)_';
+    const overhead = render(readings.map((r) => ({ ...r, text: '' }))).length;
+    let remaining = MAX_MARKDOWN_CHARS - overhead;
+    const fitted = readings.map((r, i) => {
+        const share = Math.floor(remaining / (readings.length - i));
+        const { text, truncated } = fitParagraphs(r.text, Math.max(0, share - note.length - 2));
+        const out = truncated ? `${text}${text ? '\n\n' : ''}${note}` : text;
+        remaining -= out.length;
+        return { ...r, text: out };
     });
-    let text = String(response?.text || '').trim();
-    text = text.replace(/^```(?:markdown|md)?\s*\n?/i, '').replace(/\n?```\s*$/i, '').trim();
-    if (!text || !/Opening Breath/i.test(text) || !/Few Thoughts/i.test(text) || text.length > budget) return '';
-    return text;
+    markdown = render(fitted);
+    return { markdown, truncated: true };
 }
 
 async function generateLiturgyBrief() {
@@ -148,42 +114,21 @@ async function generateLiturgyBrief() {
         throw new Error('daily_liturgy.py --json returned an empty liturgy.');
     }
 
-    const eldersCouncil = loadEldersCouncil();
-    const featuredElders = selectFeaturedElders(eldersCouncil, dateIso);
-    const councilSection = buildCouncilSection(featuredElders);
-    const thoughtsBudget = MAX_MARKDOWN_CHARS - councilSection.length - 4;
-
-    let thoughts = '';
-    let distilledBy = 'fallback';
-    try {
-        thoughts = await buildThoughtsWithGemini(data, thoughtsBudget);
-        if (thoughts) distilledBy = 'gemini';
-    } catch (e) {
-        console.warn('[Liturgy] Gemini distill unavailable, using shortExtracts fallback:', e.message || e);
-    }
-    if (!thoughts) thoughts = buildFallbackThoughts(data, thoughtsBudget);
-
-    let markdown = `${thoughts}\n\n${councilSection}`;
-    if (markdown.length > MAX_MARKDOWN_CHARS) {
-        // Last-resort guard: trim the thoughts so the Council section always survives intact.
-        const room = MAX_MARKDOWN_CHARS - councilSection.length - 3;
-        markdown = `${thoughts.slice(0, Math.max(0, room)).replace(/\s+\S*$/, '')}…\n\n${councilSection}`;
-    }
+    const { markdown, truncated } = buildLiturgyMarkdown(sections);
 
     return {
-        title: `Start Your Day Well — Liturgy & Council of Elders (${dateLabel || dateIso || ''})`.trim(),
+        title: `Daily Liturgy — ${dateLabel || dateIso || ''}`.trim(),
         markdown,
         payload: {
             briefDate: dateIso,
+            dateIso,
             dateLabel,
             source: 'liturgy_app',
             hasCac: Boolean(sections?.cac),
-            featuredElders,
-            eldersCouncil,
             rawSections: sections,
-            distilledBy,
+            truncated,
         },
     };
 }
 
-module.exports = { generateLiturgyBrief, selectFeaturedElders };
+module.exports = { generateLiturgyBrief, buildLiturgyMarkdown };

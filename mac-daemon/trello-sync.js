@@ -39,13 +39,16 @@ const TASK_ID_RE = /taskId:\s*([0-9a-f-]{36})/i;
 const JOB_ID_RE = /jobId:\s*([0-9a-f-]{36})/i;
 const FETCH_TIMEOUT_MS = 20_000;
 
-// Briefs stay in #justin-hq (Morning Liturgy, Classroom/Program Evals, L10, Friday Admin) — never Trello cards.
-const BRIEF_JOB_TYPES = ['training_brief', 'l10_brief', 'friday_admin_brief', 'liturgy_brief'];
+// Briefs stay in #justin-hq (Classroom/Program Evals, L10, Friday Admin) — never Trello cards.
+// Daily Liturgy is NOT in this list: it is delivered as a read-only card at the top of Trello "Today".
+const BRIEF_JOB_TYPES = ['training_brief', 'l10_brief', 'friday_admin_brief'];
+const LITURGY_JOB_TYPE = 'liturgy_brief';
 const APPROVAL_LISTS = {
     needsApproval: 'Needs Approval (1-Tap)',
     approved: 'Approved / Send',
 };
 const APPROVAL_CARD_DESC_LIMIT = 12_000; // Trello hard limit is 16,384
+const LITURGY_CARD_DESC_LIMIT = 16_000; // verbatim readings (≤14,000) + footer, under Trello's 16,384
 const BOT_COMMENT_PREFIX = '🤖';
 const GEMINI_MODEL = 'gemini-3.8-flash';
 const MAX_APPROVAL_JOBS = 100;
@@ -446,13 +449,38 @@ function igWindowCountdown(p) {
     return `⏳ IG 24h messaging window: ${h}h ${m}m left (closes ${new Date(expires).toISOString().slice(0, 16).replace('T', ' ')} UTC)`;
 }
 
+function liturgyDateLabel(job) {
+    const p = job.output_payload || {};
+    const fromTitle = /Daily Liturgy\s+—\s+(.+)$/.exec(String(job.title || ''))?.[1];
+    return String(p.dateLabel || fromTitle || p.dateIso || p.briefDate || String(job.created_at || '').slice(0, 10) || '').trim();
+}
+
 function approvalCardName(job) {
+    if (job.job_type === LITURGY_JOB_TYPE) return `🌅 Daily Liturgy — ${liturgyDateLabel(job)}`.trim().slice(0, 250);
     const target = approvalTarget(job);
     const title = String(job.title || job.output_payload?.title || 'Untitled').replace(/\s+/g, ' ').trim();
     return `[${job.job_type}] ${title}${target ? ` → ${target}` : ''}`.slice(0, 250);
 }
 
+function liturgyCardDesc(job) {
+    const footer = [
+        '',
+        '---',
+        '✅ Check off this card (mark complete) or move it to **Done** to mark today\'s liturgy as read.',
+        `jobId: ${job.id}`,
+    ].join('\n');
+    let body = String(job.output_markdown || '(liturgy unavailable — open the LiturgyApp)').trim();
+    if (body.length + footer.length > LITURGY_CARD_DESC_LIMIT) {
+        // Only ever cut at a paragraph boundary — never mid-sentence.
+        const room = LITURGY_CARD_DESC_LIMIT - footer.length - 60;
+        const cut = body.slice(0, room).lastIndexOf('\n\n');
+        body = `${body.slice(0, cut > 0 ? cut : room)}\n\n_(continued in the LiturgyApp)_`;
+    }
+    return `${body}\n${footer}`;
+}
+
 function approvalCardDesc(job) {
+    if (job.job_type === LITURGY_JOB_TYPE) return liturgyCardDesc(job);
     const p = job.output_payload || {};
     const parts = [];
     if (isEmailJob(job)) {
@@ -602,6 +630,9 @@ async function approveAndExecuteJob(jobId, { sb = supabase, executeInline = true
 function summarizeExecutedAction(job) {
     const res = job?.execution_result || {};
     const p = job?.output_payload || {};
+    if (job?.job_type === LITURGY_JOB_TYPE || res.action === 'liturgy_brief_read') {
+        return `${BOT_COMMENT_PREFIX} Daily Liturgy marked read${p.dateLabel ? ` (${p.dateLabel})` : ''}. 🙏`;
+    }
     if (res.action === 'slack_file_sent') return `${BOT_COMMENT_PREFIX} Uploaded ${res.filename || 'attachment'} to ${res.recipientName || res.channel || 'Slack'}.`;
     if (res.action === 'slack_sent') return `${BOT_COMMENT_PREFIX} Sent Slack message to ${res.recipientName || res.channel || 'recipient'}.`;
     if (res.action === 'email_sent' || res.action === 'gmail_sent') {
@@ -735,8 +766,12 @@ async function syncNeedsApprovalToTrello({ supabase: sb = supabase, creds = null
     try {
         const boardId = restId(map.board?.objectId || map.board?.id || map.board?.shortLink);
         const doneListId = restId(map.lists?.done);
+        const todayListId = restId(map.lists?.today);
         if (!boardId) return { skipped: true, reason: 'trello_map_incomplete' };
         const lists = await ensureApprovalLists(creds, map, boardId);
+        // Lists where a pending card for this job may live (Liturgy lives in "Today"; everything else in Needs Approval).
+        const isPendingList = (job, idList) =>
+            idList === lists.needsApproval || (job?.job_type === LITURGY_JOB_TYPE && Boolean(todayListId) && idList === todayListId);
 
         const cards = await trelloRequest(creds, 'GET', `/boards/${boardId}/cards`, { filter: 'all', fields: 'id,name,desc,idList,closed,dueComplete' });
         const cardsById = new Map(cards.map((c) => [c.id, c]));
@@ -778,7 +813,11 @@ async function syncNeedsApprovalToTrello({ supabase: sb = supabase, creds = null
                     forget.push(jobId);
                     continue;
                 }
-                const inApproved = card.idList === lists.approved || (doneListId && card.idList === doneListId);
+                const inApproved =
+                    card.idList === lists.approved ||
+                    Boolean(doneListId && card.idList === doneListId) ||
+                    // Liturgy is read-only: checking the card off (dueComplete) anywhere counts as "read".
+                    (job.job_type === LITURGY_JOB_TYPE && card.dueComplete === true);
                 if (job.status === 'needs_approval') {
                     if (card.closed) {
                         const { error } = await sb
@@ -884,9 +923,9 @@ async function syncNeedsApprovalToTrello({ supabase: sb = supabase, creds = null
                     if (!text || text.startsWith(BOT_COMMENT_PREFIX) || !cardId) continue;
                     const jobId = jobIdByCardId.get(cardId);
                     const card = cardsById.get(cardId);
-                    if (!jobId || !card || card.closed || card.idList !== lists.needsApproval) continue;
+                    if (!jobId || !card || card.closed) continue;
                     const [job] = (await fetchJobsByIds(sb, [jobId])).values();
-                    if (!job || job.status !== 'needs_approval') continue;
+                    if (!job || job.status !== 'needs_approval' || !isPendingList(job, card.idList)) continue;
                     try {
                         const r = await applyCommentToJob(sb, job, text);
                         if (r.error) throw new Error(r.error);
@@ -898,7 +937,9 @@ async function syncNeedsApprovalToTrello({ supabase: sb = supabase, creds = null
                         await trelloRequest(creds, 'POST', `/cards/${cardId}/actions/comments`, {
                             text: r.revised
                                 ? `${BOT_COMMENT_PREFIX} Draft revised per your comment — review the description, then move to Approved / Send.`
-                                : `${BOT_COMMENT_PREFIX} Feedback recorded on the job${r.reviseError ? ` (auto-revise unavailable: ${String(r.reviseError).slice(0, 200)})` : ''}. Card stays here until you move it to Approved / Send.`,
+                                : job.job_type === LITURGY_JOB_TYPE
+                                  ? `${BOT_COMMENT_PREFIX} Reflection noted. Check off the card when you're done reading.`
+                                  : `${BOT_COMMENT_PREFIX} Feedback recorded on the job${r.reviseError ? ` (auto-revise unavailable: ${String(r.reviseError).slice(0, 200)})` : ''}. Card stays here until you move it to Approved / Send.`,
                         });
                         result.comments++;
                     } catch (e) {
@@ -932,14 +973,20 @@ async function syncNeedsApprovalToTrello({ supabase: sb = supabase, creds = null
             const card = cardId ? cardsById.get(cardId) : null;
             try {
                 if (card && !card.closed) {
-                    if (card.idList === lists.needsApproval && (card.name !== name || String(card.desc || '').trim() !== desc.trim())) {
+                    if (isPendingList(job, card.idList) && (card.name !== name || String(card.desc || '').trim() !== desc.trim())) {
                         await trelloRequest(creds, 'PUT', `/cards/${card.id}`, { name, desc });
                         result.updated++;
                     }
                     continue;
                 }
                 if (card && card.closed) continue; // rejected above this pass
-                const created = await trelloRequest(creds, 'POST', '/cards', { idList: lists.needsApproval, name, desc, pos: 'bottom' });
+                const isLiturgy = job.job_type === LITURGY_JOB_TYPE;
+                const created = await trelloRequest(creds, 'POST', '/cards', {
+                    idList: isLiturgy ? todayListId || lists.needsApproval : lists.needsApproval,
+                    name,
+                    desc,
+                    pos: isLiturgy ? 'top' : 'bottom',
+                });
                 if (!created || !created.id) throw new Error('create returned no id');
                 newMappings[job.id] = cardRefFor(map, created.id);
                 cardIdByJobId.set(String(job.id), created.id);
