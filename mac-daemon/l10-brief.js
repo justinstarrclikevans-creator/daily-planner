@@ -1,4 +1,5 @@
 // Dual L10 Pre-Meeting Briefs (Program L10 — Tuesdays, Leadership L10 — Wednesdays 12:00–13:30).
+const fs = require('fs');
 const path = require('path');
 require('dotenv').config({ path: path.join(__dirname, '.env') });
 
@@ -8,6 +9,7 @@ const { getRecentSlackMessages } = require('./slack');
 const { getL10AgendaNote, todayEastern } = require('./vault-notes');
 const { extractTrainingBriefPayload, stripOuterMarkdownFence } = require('./training-brief');
 const { detectRecurringIssues, prependRecurringIssuesSection } = require('./brief-history');
+const { runScorecardAutofill, formatScorecardMarkdownForL10 } = require('./scorecard-autofill');
 
 const L10_SCOPES = {
     leadership: {
@@ -250,6 +252,16 @@ async function generateL10Brief(l10Type = 'program', { currentJobId = null } = {
     ]);
     const briefcaseReport = type === 'program' ? readActiveBriefcaseReportSnippet() : '';
 
+    // Auto-fill the EOS scorecards first; a Sheets / Apricot hiccup must never break brief generation.
+    let scorecardResult = null;
+    try {
+        scorecardResult = await runScorecardAutofill({ mode: type });
+    } catch (e) {
+        console.warn(`[L10 Brief] Scorecard auto-fill failed (non-fatal): ${e.message || e}`);
+        scorecardResult = { error: String(e.message || e) };
+    }
+    const scorecardMarkdown = formatScorecardMarkdownForL10(scorecardResult, type);
+
     const slackDigest = (slackMessages || [])
         .sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0))
         .slice(0, 40)
@@ -278,6 +290,9 @@ FORMAT:
 
 RUNNING AGENDA NOTE ("${agendaNote?.title || 'none yet'}"):
 ${String(agendaNote?.content || '(empty)').slice(0, 12000)}
+
+LIVE AUTO-FILLED SCORECARD METRICS (authoritative — use these exact numbers in Scorecard & Compliance Watch / Rocks, Finance & People):
+${scorecardMarkdown}
 
 OPEN TASKS:
 ${JSON.stringify(openTasks)}
@@ -325,6 +340,7 @@ ${type === 'program' ? `RECENT TRAINING / SUPERVISION HIGHLIGHTS:\n${JSON.string
             agendaNoteId: agendaNote?.id || null,
             l10HitlItems,
             recurringIssues,
+            scorecardAutofill: scorecardResult,
             sourceCounts: {
                 openTasks: openTasks.length,
                 slackMessages: slackDigest.length,

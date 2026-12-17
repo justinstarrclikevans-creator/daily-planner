@@ -1083,6 +1083,22 @@ async function runPreOrientationCheck(mode) {
 cron.schedule('0 16 * * 2', () => runPreOrientationCheck('tuesday_eve'), { timezone: 'America/New_York' });
 cron.schedule('30 7 * * 3', () => runPreOrientationCheck('wednesday_am'), { timezone: 'America/New_York' });
 
+async function runScheduledScorecardAutofill() {
+    try {
+        const res = await require('./scorecard-autofill').runScorecardAutofill({ mode: 'scheduled' });
+        const summary = (res.sheets || []).map((sh) => `${sh.label}: ${sh.status}${sh.writes?.length ? ` (${sh.writes.length} write(s))` : ''}`).join(' · ');
+        console.log(`[Scorecard Autofill] ${res.weeks.map((w) => w.weekMonday).join(', ')} → ${summary}${res.warnings?.length ? ` · warnings: ${res.warnings.join('; ')}` : ''}`);
+    } catch (e) {
+        console.error("[Scorecard Autofill] Scheduled run error:", e.message || e);
+    }
+}
+
+// EOS L10 scorecard auto-fill (Leadership / Center Director / Program — tab "Q3 2026"):
+// Mon 4:45 PM ET · Tue 11:45 AM ET (30 min before Program L10 brief) · Wed 10:30 AM ET (30 min before Leadership L10 brief).
+cron.schedule('45 16 * * 1', () => runScheduledScorecardAutofill(), { timezone: 'America/New_York' });
+cron.schedule('45 11 * * 2', () => runScheduledScorecardAutofill(), { timezone: 'America/New_York' });
+cron.schedule('30 10 * * 3', () => runScheduledScorecardAutofill(), { timezone: 'America/New_York' });
+
 // Fridays 3:00 PM ET — post weekly First Shift curriculum module printing reminder to #program (Modules 1-6, 8, 9).
 cron.schedule('0 15 * * 5', () => runFridayCurriculumPrintReminder(), { timezone: 'America/New_York' });
 // Fridays 3:45 PM ET — refresh Apricot Report #486 + roster cache and drain any queued SkillCat actions.
@@ -1119,6 +1135,7 @@ console.log("- Turn90 NudgeForMe unanswered sent-email follow-ups weekdays 8:40 
 console.log("- Remio local vault & huddle indexer every 15 minutes (~/Desktop/Remio, SOPS, T90 App Skills, SYNAPSE, Huddles)");
 console.log("- PerfAI Security cross-tenant & leak sweep daily 6:45 ET (+ pre-push release gates)");
 console.log("- First Shift Friday Roster: Apricot/cache prep Fri 15:45 ET · roster cards Fri 16:00 ET · SkillCat queue retry weekdays :25/:55");
+console.log("- EOS L10 scorecard auto-fill Mon 16:45 · Tue 11:45 · Wed 10:30 ET (empty cells only)");
 
 try {
     const { startAgentWorker } = require('./agent-worker');
@@ -1173,6 +1190,7 @@ module.exports = {
     runFirstShiftRosterPrep,
     runFirstShiftRosterPrompts,
     runFirstShiftSkillcatDrain,
+    runScheduledScorecardAutofill,
     syncWebCompletionsToAppleReminders,
     syncAppleCompletionsToSupabase
 };

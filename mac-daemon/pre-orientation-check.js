@@ -27,6 +27,11 @@ const STATE_PATH = path.join(__dirname, 'state.json');
 const JUSTIN_HQ_CHANNEL_ID = 'C0CPZMR1B9A';
 const AMY_USER_ID = 'U02AGAUDSFL';
 const GATE1_TOTAL = 9;
+const RELIABILITY_SCRIPT = 'waitlist_reliability.py';
+const OVER_INVITE_PROTOCOL =
+    '📞 *~3:1 Over-Invite & Call→VM→SMS Rule:* Work top-down (#1→#2→#3) to ~3:1 invite target (e.g. 12 for 4 seats). ' +
+    'No answer → leave 20s VM + immediate SMS with 24h / Tue 2:00 PM deadline & log Apricot note before advancing. ' +
+    'Positive drug screen → free Recovery Unplugged assessment (Chris Cherry) + non-conflicting treatment plan to re-enroll.';
 
 const FS_CENTERS = Object.freeze([
     { key: 'charleston', label: 'Charleston', auditKey: 'Charleston' },
@@ -100,6 +105,17 @@ function isStale(audit, today = todayEt()) {
     return !audit || !audit.report_date || audit.report_date < today;
 }
 
+/** Score waitlist reliability into AUDIT_PATH via waitlist_reliability.py. Non-fatal (script may not exist yet or may error). */
+function runReliabilityScoring() {
+    return new Promise((resolve) => {
+        if (!fs.existsSync(path.join(SUPERVISION_DIR, RELIABILITY_SCRIPT))) return resolve(false);
+        execFile(PYTHON_BIN, [RELIABILITY_SCRIPT], { cwd: SUPERVISION_DIR, timeout: 60_000, maxBuffer: 16 * 1024 * 1024 }, (err, _stdout, stderr) => {
+            if (err) console.warn('[Pre-Orientation] Reliability scoring failed (non-fatal):', clip(err.message || stderr, 400));
+            resolve(!err);
+        });
+    });
+}
+
 function refreshAudit() {
     return new Promise((resolve) => {
         execFile(
@@ -111,6 +127,9 @@ function refreshAudit() {
                 resolve(!err);
             }
         );
+    }).then(async (ok) => {
+        await runReliabilityScoring();
+        return ok;
     });
 }
 
@@ -121,12 +140,25 @@ async function loadAudit({ refresh = true } = {}) {
         await refreshAudit();
         audit = readAudit();
     }
+    if (audit && !audit.reliability_scored) {
+        await runReliabilityScoring();
+        audit = readAudit() || audit;
+    }
     return audit;
 }
 
 // ---------------------------------------------------------------------------
 // Block builders
 // ---------------------------------------------------------------------------
+function reliabilityBadge(score) {
+    if (score === undefined || score === null || score === '') return '';
+    const n = Number(score);
+    if (!Number.isFinite(n)) return '';
+    if (n >= 75) return ` · 🟢 Reliability ${n}/100 (High)`;
+    if (n >= 50) return ` · 🟡 Reliability ${n}/100 (Mod)`;
+    return ` · 🔴 Reliability ${n}/100 (At-Risk — double-confirm)`;
+}
+
 function candidatePasses(c) {
     return Boolean(c.gate1_ready) && Boolean(c.queue_order_pass);
 }
@@ -135,10 +167,11 @@ function candidateLines(c) {
     const name = `*${esc(c.fullname || 'Unknown')}*${c.record_id ? ` (#${esc(c.record_id)})` : ''}`;
     const wl = c.waitlist_position ? ` · WL #${esc(c.waitlist_position)}${c.waitlist_added ? ` (${esc(c.waitlist_added)})` : ''}` : '';
     const src = c.source ? `\n   _${esc(clip(c.source, 160))}_` : '';
+    const rel = reliabilityBadge(c.reliability_score);
     if (candidatePasses(c)) {
-        return `✅ *PASS* — ${name}${wl} · Gate 1 ${gateText(c.gate1_met, c.gate1_total)} · Queue Order OK${src}`;
+        return `✅ *PASS* — ${name}${wl} · Gate 1 ${gateText(c.gate1_met, c.gate1_total)} · Queue Order OK${rel}${src}`;
     }
-    const lines = [`🛑 *HOLD / FIX BEFORE ORIENTATION* — ${name}${wl}${src}`];
+    const lines = [`🛑 *HOLD / FIX BEFORE ORIENTATION* — ${name}${wl}${rel}${src}`];
     const missing = (c.gate1_missing || []).map(esc).join(', ');
     lines.push(`   • Gate 1: *${gateText(c.gate1_met, c.gate1_total)}*${c.gate1_ready ? ' ✅' : missing ? ` — missing: ${missing}` : ''}`);
     if (!c.queue_order_pass) {
@@ -159,14 +192,18 @@ function queueLine(q) {
     const status = q.excused_or_contacted
         ? `Status: Excused (${esc(clip(q.excuse_reason || 'contacted', 120))})`
         : '⚠️ Must contact / log no-response note before skipping';
-    return `• ${name}${q.in_reentry_nav ? ' · _in Reentry Nav_' : ''} — ${gate} · ${status}`;
+    return `• ${name}${q.in_reentry_nav ? ' · _in Reentry Nav_' : ''} — ${gate} · ${status}${reliabilityBadge(q.reliability_score)}`;
 }
 
 function centerSummary(c) {
     const open = Number(c.open_seats) || 0;
+    const seatsToFill = open + (Number(c.week7_8_exiting_count) || 0);
+    const inviteTarget = c.recommended_invite_count ?? Math.max(1, seatsToFill) * 3;
     return (
         `Active First Shift: *${c.active_first_shift_count ?? 0}/${c.seat_cap ?? '?'}* (*${open}* open seat${open === 1 ? '' : 's'}) · ` +
-        `Active Waitlist: *${c.active_waitlist_count ?? 0}*`
+        `Active Waitlist: *${c.active_waitlist_count ?? 0}*\n` +
+        `Week 7–8 Upcoming Exits: *${c.week7_8_exiting_count ?? 0}* · ` +
+        `~3:1 Invite Target: *${inviteTarget}* candidates (for ${seatsToFill} open + exiting seats) · Wed Afternoon Orientation Only`
     );
 }
 
@@ -201,6 +238,7 @@ function buildCenterPreOrientationBlocks(centerDef, centerAudit, mode = 'manual'
                 'Enter the waitlist removal date once a participant is enrolled.'
         )
     );
+    blocks.push(context(OVER_INVITE_PROTOCOL));
     return blocks.slice(0, 50);
 }
 
