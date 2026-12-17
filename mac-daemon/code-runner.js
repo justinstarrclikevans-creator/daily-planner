@@ -26,8 +26,13 @@ const REPO_LABELS = {
 
 const TODO_WEBAPP_CONSTRAINT = 'IMPORTANT: The iOS ToDo Companion app is permanently retired and deleted. All development in this repository targets ONLY the Next.js webapp (render-webapp/) and macOS daemon (mac-daemon/). Never create, build, or reference iOS/Swift companion files.';
 
-function todoRepoConstraint(repoLabel) {
-    return repoLabel === REPO_LABELS.todo ? `\n\n${TODO_WEBAPP_CONSTRAINT}` : '';
+const TURN90_PLATFORM_CONSTRAINT = 'IMPORTANT: The live Turn90 First Shift & LS/CMI web platform lives at apps/first-shift/ (server.js, public/index.html, public/app.js, public/workspace_portal.js, services/). NEVER edit docs/lscmi/audio-interview-app/ — that directory is a retired legacy copy ignored by Turn90 git and Render.';
+
+/** Repo-specific hard constraints appended to every code-runner prompt. */
+function repoConstraint(repoLabel) {
+    if (repoLabel === REPO_LABELS.todo) return `\n\n${TODO_WEBAPP_CONSTRAINT}`;
+    if (repoLabel === REPO_LABELS.turn90) return `\n\n${TURN90_PLATFORM_CONSTRAINT}`;
+    return '';
 }
 
 const PERFAI_GATE_REPOS = new Set(['todo', 'turn90', 'synapse']);
@@ -124,7 +129,7 @@ async function buildArchitecturalFraming(job, repoLabel) {
     try {
         const res = await callGeminiWithRetry({
             model: 'gemini-3.8-flash',
-            contents: `You are a senior architect. In <= 12 bullet points, frame how to implement this change in the "${repoLabel}" codebase: likely files/areas to inspect, risks, and verification steps. Do not write code.${todoRepoConstraint(repoLabel)}\n\nChange title: ${job.title}\nJustin's spec (verbatim):\n${job.output_payload?.verbatimSpec || job.prompt}`,
+            contents: `You are a senior architect. In <= 12 bullet points, frame how to implement this change in the "${repoLabel}" codebase: likely files/areas to inspect, risks, and verification steps. Do not write code.${repoConstraint(repoLabel)}\n\nChange title: ${job.title}\nJustin's spec (verbatim):\n${job.output_payload?.verbatimSpec || job.prompt}`,
             config: { temperature: 0.2 },
         });
         return String(res.text || '').trim();
@@ -136,7 +141,7 @@ async function buildArchitecturalFraming(job, repoLabel) {
 function buildClaudePrompt(job, repoLabel, framing) {
     const spec = job.output_payload?.verbatimSpec || job.prompt || job.title;
     const feedback = String(job.revision_feedback || '').trim();
-    return `You are working inside the "${repoLabel}" repository on Justin Evans's machine as a headless coding agent.${todoRepoConstraint(repoLabel)}
+    return `You are working inside the "${repoLabel}" repository on Justin Evans's machine as a headless coding agent.${repoConstraint(repoLabel)}
 
 TASK: ${job.title}
 

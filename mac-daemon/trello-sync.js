@@ -41,7 +41,7 @@ const FETCH_TIMEOUT_MS = 20_000;
 
 // Briefs stay in #justin-hq (Classroom/Program Evals, L10, Friday Admin) — never Trello cards.
 // Daily Liturgy is NOT in this list: it is delivered as a read-only card at the top of Trello "Today".
-const BRIEF_JOB_TYPES = ['training_brief', 'l10_brief', 'friday_admin_brief'];
+const BRIEF_JOB_TYPES = ['training_brief', 'l10_brief', 'friday_admin_brief', 'friday_lscmi_brief'];
 const LITURGY_JOB_TYPE = 'liturgy_brief';
 const APPROVAL_LISTS = {
     needsApproval: 'Needs Approval (1-Tap)',

@@ -22,6 +22,7 @@ const { drainPendingHitlQuestions } = require('./hitl-qa');
 const { generateL10Brief, buildL10HitlItems, L10_SCOPES } = require('./l10-brief');
 const { generateLiturgyBrief } = require('./liturgy-brief');
 const { generateFridayAdminBrief } = require('./friday-admin-brief');
+const { generateFridayLscmiBrief } = require('./friday-lscmi-brief');
 const { sendApprovedSocialReply, BANNED_TERMS_RE: SOCIAL_BANNED_TERMS_RE } = require('./social-responder');
 const { handleKnowledgePromoteDraft, executeKnowledgePromote, fixSttSpellings } = require('./knowledge-promote');
 const { runCodeChangeJob, approveCodeChangeJob, estimateCodeChangeCredits } = require('./code-runner');
@@ -1627,6 +1628,15 @@ async function processQueuedJob(job) {
         };
         break;
       }
+      case 'friday_lscmi_brief': {
+        const lscmiBrief = await generateFridayLscmiBrief({ days: currentJob.output_payload?.days || 7 });
+        result = {
+          title: lscmiBrief.title,
+          output_markdown: lscmiBrief.markdown,
+          output_payload: { ...(currentJob.output_payload || {}), ...lscmiBrief.payload },
+        };
+        break;
+      }
       case 'knowledge_promote':
         result = await handleKnowledgePromoteDraft(currentJob);
         break;
@@ -2151,6 +2161,12 @@ async function executeApprovedJob(job) {
     // 0c0b. Friday Admin Inbox Sweep — read-only acknowledgement. No emails sent.
     if (currentJob.job_type === 'friday_admin_brief') {
       await markJobExecuted(currentJob.id, { action: 'friday_admin_brief_reviewed', acknowledgedAt: new Date().toISOString() });
+      return;
+    }
+
+    // 0c0b2. Weekly LS/CMI & Center Director Scoring Report — read-only acknowledgement. Nothing sent to staff.
+    if (currentJob.job_type === 'friday_lscmi_brief') {
+      await markJobExecuted(currentJob.id, { action: 'friday_lscmi_brief_reviewed', acknowledgedAt: new Date().toISOString() });
       return;
     }
 

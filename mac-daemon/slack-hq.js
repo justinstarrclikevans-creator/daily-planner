@@ -49,7 +49,7 @@ const DIRECTORY_TTL_MS = 6 * 3600_000;
 const TASK_SOURCE = 'justin-hq'; // deliberately NOT containing "slack" so classifyTaskArea doesn't force the Slack area
 
 const DRAFT_JOB_TYPES = ['slack_message', 'email_draft', 'email_outreach'];
-const BRIEF_JOB_TYPES = ['training_brief', 'l10_brief', 'liturgy_brief', 'friday_admin_brief'];
+const BRIEF_JOB_TYPES = ['training_brief', 'l10_brief', 'liturgy_brief', 'friday_admin_brief', 'friday_lscmi_brief'];
 const ELDERS_COUNCIL_PATH = path.join(__dirname, 'elders-council.json');
 const EMAIL_JOB_TYPES = new Set(['email_draft', 'email_outreach']);
 const LETTERLY_PROPOSALS_JOB_TYPE = 'letterly_todo_proposals';
@@ -971,6 +971,7 @@ function buildBriefCardBlocks(job) {
     const isTraining = job.job_type === 'training_brief';
     const isLiturgy = job.job_type === 'liturgy_brief';
     const isFridayAdmin = job.job_type === 'friday_admin_brief';
+    const isFridayLscmi = job.job_type === 'friday_lscmi_brief';
     let markdown = String(job.output_markdown || p.briefMarkdown || '').trim();
     if (isLiturgy) {
         markdown = normalizeCouncilMarkdown(markdown);
@@ -986,7 +987,9 @@ function buildBriefCardBlocks(job) {
         ? `🌅 ${job.title || 'Start Your Day Well'}`
         : isFridayAdmin
           ? `📬 ${job.title || 'Friday Admin Inbox Sweep'}`
-          : `${isTraining ? '🎓' : '🗓️'} ${job.title || (isTraining ? 'Training Brief' : 'L10 Brief')}`;
+          : isFridayLscmi
+            ? `📋 ${job.title || 'Weekly LS/CMI & Scoring Feedback Report'}`
+            : `${isTraining ? '🎓' : '🗓️'} ${job.title || (isTraining ? 'Training Brief' : 'L10 Brief')}`;
     const blocks = [{ type: 'header', text: plain(clip(headerText, 150)) }];
     if (isLiturgy) {
         blocks.push(mrkdwnSection(`<@${JUSTIN_USER_ID}> _Good morning — pause 60 seconds to start your day well._`));
@@ -1022,7 +1025,9 @@ function buildBriefCardBlocks(job) {
                 ? '🪑 Reply in this thread before any meeting or hard conversation today to confer with your Council of Elders (or ask for the full reading).'
                 : isFridayAdmin
                   ? 'Reply in this thread to draft a reply or create a follow-up task.'
-                  : 'Reply in this thread to ask for [MM:SS] transcript examples or details.'
+                  : isFridayLscmi
+                    ? 'Reply in this thread to ask about any participant\'s LS/CMI domain scores or Center Director feedback.'
+                    : 'Reply in this thread to ask for [MM:SS] transcript examples or details.'
         )
     );
     return blocks.slice(0, MESSAGE_BLOCK_LIMIT);
@@ -1900,11 +1905,23 @@ Answer:`;
 
 async function answerL10BriefQuestion(job, question, threadContext) {
     const isFridayAdmin = job.job_type === 'friday_admin_brief';
-    const prompt = `You are Justin's ${isFridayAdmin ? 'executive assistant for his Friday Admin Inbox Sweep. If he asks you to draft a reply, write a short ready-to-send draft grounded in the brief' : 'L10 meeting assistant'}. Answer his follow-up question ONLY from the ${isFridayAdmin ? 'inbox sweep' : 'L10 brief'} below. If the brief doesn't contain the answer, say so plainly. Format for Slack: concise, "• " bullets, *single asterisks* for bold. No preamble.
+    const isFridayLscmi = job.job_type === 'friday_lscmi_brief';
+    const role = isFridayAdmin
+        ? 'executive assistant for his Friday Admin Inbox Sweep. If he asks you to draft a reply, write a short ready-to-send draft grounded in the brief'
+        : isFridayLscmi
+          ? 'LS/CMI quality assistant for his Weekly LS/CMI & Center Director Scoring Report. Explain domain score changes (AI draft → final), risk levels, item flips, and Center Director feedback exactly as recorded; never invent scores or feedback, and never draft messages to staff unless he explicitly asks'
+          : 'L10 meeting assistant';
+    const sourceLabel = isFridayAdmin ? 'inbox sweep' : isFridayLscmi ? 'LS/CMI scoring report' : 'L10 brief';
+    const defaultTitle = isFridayAdmin ? 'Friday Admin Inbox Sweep' : isFridayLscmi ? 'Weekly LS/CMI & Scoring Feedback Report' : 'L10 Brief';
+    const lscmiData =
+        isFridayLscmi && job.output_payload
+            ? `\n## Structured report data (JSON)\n${clip(JSON.stringify({ finalized: job.output_payload.finalized || [], pending: job.output_payload.pending || [] }), 20000)}\n`
+            : '';
+    const prompt = `You are Justin's ${role}. Answer his follow-up question ONLY from the ${sourceLabel} below. If the brief doesn't contain the answer, say so plainly. Format for Slack: concise, "• " bullets, *single asterisks* for bold. No preamble.
 
-## Brief: ${job.title || (isFridayAdmin ? 'Friday Admin Inbox Sweep' : 'L10 Brief')}
+## Brief: ${job.title || defaultTitle}
 ${clip(job.output_markdown || '', 30000)}
-
+${lscmiData}
 ${threadContext ? `## Earlier in this thread\n${threadContext}\n` : ''}
 ## Justin's question
 ${question}

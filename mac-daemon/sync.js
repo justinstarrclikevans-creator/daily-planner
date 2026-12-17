@@ -166,7 +166,7 @@ async function hasJobToday(jobType, matchPayload = null) {
     });
 }
 
-const SUPERSEDABLE_BRIEF_JOB_TYPES = new Set(['training_brief', 'l10_brief', 'liturgy_brief', 'friday_admin_brief']);
+const SUPERSEDABLE_BRIEF_JOB_TYPES = new Set(['training_brief', 'l10_brief', 'liturgy_brief', 'friday_admin_brief', 'friday_lscmi_brief']);
 
 /**
  * Auto-archive older unreviewed brief drafts (needs_approval) of the same jobType (and same l10Type for
@@ -305,6 +305,17 @@ function queueFridayAdminBrief() {
         title: `Friday Admin Inbox Sweep — ${todayEastern()}`,
         prompt: 'Generate the Friday Admin Inbox Sweep across connected Gmail accounts.',
         outputPayload: { briefDate: todayEastern() },
+        dedupeKey: null
+    });
+}
+
+/** Weekly LS/CMI Assessments & Center Director Scoring Feedback Report — Friday mornings. */
+function queueFridayLscmiBrief() {
+    return queueScheduledJob({
+        jobType: 'friday_lscmi_brief',
+        title: `Weekly LS/CMI & Center Director Scoring Report — ${todayEastern()}`,
+        prompt: 'Generate the weekly report of LS/CMIs completed this week and the feedback Center Directors gave the scoring.',
+        outputPayload: { briefDate: todayEastern(), days: 7 },
         dedupeKey: null
     });
 }
@@ -908,6 +919,9 @@ cron.schedule('0 7 * * *', () => queueDailyLiturgyBrief(), { timezone: 'America/
 // Friday Admin Inbox Sweep — Fridays 1:00 PM Eastern
 cron.schedule('0 13 * * 5', () => queueFridayAdminBrief(), { timezone: 'America/New_York' });
 
+// Weekly LS/CMI & Center Director Scoring Feedback Report — Fridays 8:00 AM Eastern
+cron.schedule('0 8 * * 5', () => queueFridayLscmiBrief(), { timezone: 'America/New_York' });
+
 // Turn90 Combined Issues Roll-Up — weekdays every 30 min 7:15–11:45 AM Eastern until today's supervision
 // report exists (posts once per report date; #justin-hq only — staff channels only on Justin's Dispatch tap).
 cron.schedule('15,45 7-11 * * 1-5', () => runCenterOpsRollup(), { timezone: 'America/New_York' });
@@ -1149,6 +1163,7 @@ module.exports = {
     queueL10Brief,
     queueDailyLiturgyBrief,
     queueFridayAdminBrief,
+    queueFridayLscmiBrief,
     runFastReminderSync,
     runCenterOpsRollup,
     runTurn90EmailTriage,

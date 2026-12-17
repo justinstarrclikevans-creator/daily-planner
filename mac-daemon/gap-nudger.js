@@ -191,7 +191,7 @@ async function fetchTodaysBusyCandidates(nowMs, workdayEndMs) {
 const APPROVAL_TASK_RE = /^\s*(?:approve|needs?\s+approval|review\s+(?:and|&)\s+approve)\b/i;
 const JOB_ID_MARKER_RE = /jobId:\s*[0-9a-f-]{36}/i;
 // Same set trello-sync.js keeps out of Trello (briefs stay in #justin-hq).
-const BRIEF_JOB_TYPES = ['training_brief', 'l10_brief', 'friday_admin_brief', 'liturgy_brief'];
+const BRIEF_JOB_TYPES = ['training_brief', 'l10_brief', 'friday_admin_brief', 'liturgy_brief', 'friday_lscmi_brief'];
 
 /** Approval items belong on Trello "Needs Approval (1-Tap)", never in a gap nudge. */
 function isApprovalTask(row) {
