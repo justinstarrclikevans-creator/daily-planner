@@ -85,8 +85,8 @@ function weekBounds(weekMonday) {
 }
 
 /**
- * Default targets: the just-completed week (what the L10 reviews) gets every metric;
- * the current week gets snapshot metrics only (all metrics on Friday) and only if its column already exists.
+ * Default target: strictly the prior completed Monday–Friday week reviewed at the upcoming meeting
+ * (Monday for Program L10, Tuesday for Leadership L10, Thursday for Center Director Meeting).
  */
 function resolveTargetWeeks({ week = null, today = todayEt() } = {}) {
     if (week) return [{ weekMonday: mondayOf(week), role: 'explicit', snapshotOnly: false, createColumn: true }];
@@ -95,10 +95,7 @@ function resolveTargetWeeks({ week = null, today = todayEt() } = {}) {
     if (wd === 0 || wd === 6) {
         return [{ weekMonday: thisMonday, role: 'lastCompleted', snapshotOnly: false, createColumn: true }];
     }
-    return [
-        { weekMonday: addDays(thisMonday, -7), role: 'lastCompleted', snapshotOnly: false, createColumn: true },
-        { weekMonday: thisMonday, role: 'current', snapshotOnly: wd !== 5, createColumn: wd >= 4 },
-    ];
+    return [{ weekMonday: addDays(thisMonday, -7), role: 'lastCompleted', snapshotOnly: false, createColumn: true }];
 }
 
 // ---------------------------------------------------------------------------
@@ -813,8 +810,10 @@ if (require.main === module) {
     (async () => {
         const res = await runScorecardAutofill({ mode: 'cli', week: weekArg, dryRun: args.includes('--dry-run'), force: args.includes('--force') });
         console.log(JSON.stringify(res, null, 2));
-        console.log('\n--- L10 (program) ---\n' + formatScorecardMarkdownForL10(res, 'program'));
-        console.log('\n--- L10 (leadership) ---\n' + formatScorecardMarkdownForL10(res, 'leadership'));
+        if (!args.includes('--json-only')) {
+            console.log('\n--- L10 (program) ---\n' + formatScorecardMarkdownForL10(res, 'program'));
+            console.log('\n--- L10 (leadership) ---\n' + formatScorecardMarkdownForL10(res, 'leadership'));
+        }
     })()
         .catch((e) => {
             console.error('[Scorecard Autofill] Error:', e.message || e);
