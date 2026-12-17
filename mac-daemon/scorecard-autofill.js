@@ -589,6 +589,35 @@ function headerLabelFor(weekMonday, existingHeaders) {
     return `${Number(mm)}/${Number(dd)}`;
 }
 
+async function ensureSheetColumns(api, spreadsheetId, tabTitle, minColumns) {
+    const meta = await api.spreadsheets.get({
+        spreadsheetId,
+        fields: 'sheets.properties(sheetId,title,gridProperties.columnCount)',
+    });
+    const sheet = (meta.data.sheets || []).find((s) => s.properties?.title === tabTitle);
+    const currentCols = sheet?.properties?.gridProperties?.columnCount || 0;
+    if (!sheet || currentCols >= minColumns) return;
+    const endIndex = Math.max(minColumns + 4, currentCols + 8);
+    await api.spreadsheets.batchUpdate({
+        spreadsheetId,
+        requestBody: {
+            requests: [
+                {
+                    insertDimension: {
+                        range: {
+                            sheetId: sheet.properties.sheetId,
+                            dimension: 'COLUMNS',
+                            startIndex: currentCols,
+                            endIndex,
+                        },
+                        inheritFromBefore: currentCols > 0,
+                    },
+                },
+            ],
+        },
+    });
+}
+
 async function syncOneScorecard(api, def, weeks, { force = false, dryRun = false } = {}) {
     const result = { key: def.key, label: def.label, spreadsheetId: def.spreadsheetId, status: 'ok', writes: [], skipped: [], computedValues: [] };
     for (const w of weeks) {
@@ -616,6 +645,7 @@ async function syncOneScorecard(api, def, weeks, { force = false, dryRun = false
     const firstDateIdx = goalIdx >= 0 ? goalIdx + 1 : 4;
 
     const updates = [];
+    let maxColUsed = 0;
     for (const w of weeks) {
         let col = -1;
         let lastDateCol = firstDateIdx - 1;
@@ -637,6 +667,7 @@ async function syncOneScorecard(api, def, weeks, { force = false, dryRun = false
             updates.push({ range: `'${SHEET_TAB}'!${colLetter(col)}${headerRowNum}`, values: [[label]] });
             result.writes.push({ week: w.weekMonday, cell: `${colLetter(col)}${headerRowNum}`, value: label, kind: 'header' });
         }
+        if (col > maxColUsed) maxColUsed = col;
         for (const row of scorecardRowValues(def.key, w)) {
             if (w.snapshotOnly && !row.snapshot) continue;
             if (row.value === null || row.value === undefined) {
@@ -667,6 +698,7 @@ async function syncOneScorecard(api, def, weeks, { force = false, dryRun = false
     if (!updates.length) return { ...result, status: 'up_to_date' };
     if (dryRun) return { ...result, status: 'dry_run' };
     try {
+        await ensureSheetColumns(api, def.spreadsheetId, SHEET_TAB, maxColUsed + 1);
         await api.spreadsheets.values.batchUpdate({
             spreadsheetId: def.spreadsheetId,
             requestBody: { valueInputOption: 'USER_ENTERED', data: updates },
