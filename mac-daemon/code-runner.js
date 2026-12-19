@@ -78,7 +78,7 @@ function isAntigravityApiReady() {
 
 function run(cmd, args, { cwd, timeout = 60000, maxBuffer = 32 * 1024 * 1024 } = {}) {
     return new Promise((resolve) => {
-        execFile(cmd, args, { cwd, timeout, maxBuffer, env: process.env }, (err, stdout, stderr) => {
+        const child = execFile(cmd, args, { cwd, timeout, maxBuffer, env: process.env }, (err, stdout, stderr) => {
             resolve({
                 ok: !err,
                 code: err ? (err.code ?? 1) : 0,
@@ -88,6 +88,8 @@ function run(cmd, args, { cwd, timeout = 60000, maxBuffer = 32 * 1024 * 1024 } =
                 error: err ? err.message : null,
             });
         });
+        // Close stdin immediately so headless CLIs (e.g. `claude -p`) never stall waiting on input.
+        if (child.stdin) child.stdin.end();
     });
 }
 
@@ -128,7 +130,7 @@ function resolveRepo(job) {
 async function buildArchitecturalFraming(job, repoLabel) {
     try {
         const res = await callGeminiWithRetry({
-            model: 'gemini-3.8-flash',
+            model: 'gemini-helium',
             contents: `You are a senior architect. In <= 12 bullet points, frame how to implement this change in the "${repoLabel}" codebase: likely files/areas to inspect, risks, and verification steps. Do not write code.${repoConstraint(repoLabel)}\n\nChange title: ${job.title}\nJustin's spec (verbatim):\n${job.output_payload?.verbatimSpec || job.prompt}`,
             config: { temperature: 0.2 },
         });
@@ -263,19 +265,26 @@ async function runCodeChangeJob(job) {
     const claudeSummary = (claudeRes.stdout || '').trim() || (claudeRes.stderr || '').trim();
 
     const after = await gitSnapshot(dir);
-    const changedFiles = [];
+    const specText = String(payload.verbatimSpec || job.prompt || job.title || '');
+    const isDaemonRuntimeState = (file) =>
+        file === 'mac-daemon/state.json' ||
+        file.startsWith('mac-daemon/data/') ||
+        file === 'render-webapp/src/lib/fallback-todos.json' ||
+        file === 'render-webapp/src/lib/fallback-calendar.json';
+    const rawChangedFiles = [];
     for (const [file, status] of after.map.entries()) {
         if (!before.map.has(file)) {
-            changedFiles.push(file);
+            rawChangedFiles.push(file);
         } else {
             const h = await fileHash(dir, file);
-            if (h !== beforeHashes[file]) changedFiles.push(file);
+            if (h !== beforeHashes[file]) rawChangedFiles.push(file);
         }
     }
     // Files that were dirty before and are now clean were reverted by the agent
     for (const file of before.map.keys()) {
-        if (!after.map.has(file)) changedFiles.push(file);
+        if (!after.map.has(file)) rawChangedFiles.push(file);
     }
+    const changedFiles = rawChangedFiles.filter((file) => !isDaemonRuntimeState(file) || specText.includes(file));
 
     const statusShort = (await run('git', ['status', '--short'], { cwd: dir })).stdout.trim();
     const diffStat = changedFiles.length

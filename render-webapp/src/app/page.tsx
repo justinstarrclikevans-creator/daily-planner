@@ -28,6 +28,7 @@ import {
 import NotesWorkspace from '@/components/NotesWorkspace';
 import AICeoWorkspace from '@/components/AICeoWorkspace';
 import AgendaWorkspace from '@/components/AgendaWorkspace';
+import SnapshotsWorkspace from '@/components/SnapshotsWorkspace';
 import SynapseAnchorBanner from '@/components/SynapseAnchorBanner';
 import {
   Check,
@@ -59,6 +60,7 @@ import {
   Home,
   Inbox,
   Timer,
+  Camera,
 } from 'lucide-react';
 
 function renderAreaIcon(areaId: WorkAreaId, className: string = 'h-3.5 w-3.5') {
@@ -187,7 +189,7 @@ export default function ProjectPlannerWorkspace() {
   const [syncStatus, setSyncStatus] = useState<'connected' | 'syncing' | 'error'>('syncing');
 
   // Navigation & Filters
-  const [activeWorkspace, setActiveWorkspace] = useState<'tasks' | 'notes' | 'ai_ceo' | 'agenda'>('tasks');
+  const [activeWorkspace, setActiveWorkspace] = useState<'tasks' | 'notes' | 'ai_ceo' | 'agenda' | 'snapshots'>('tasks');
   const [mobileTab, setMobileTab] = useState<'tasks' | 'schedule' | 'notes' | 'ai_ceo'>('tasks');
   const [mobileMenuOpen, setMobileMenuOpen] = useState<boolean>(false);
   const [agentVentures, setAgentVentures] = useState<AgentVenture[]>([]);
@@ -2016,6 +2018,7 @@ export default function ProjectPlannerWorkspace() {
                 { id: 'ai_ceo', label: 'Briefs & Approvals', Icon: Bot },
                 { id: 'notes', label: 'Notes', Icon: FileText },
                 { id: 'agenda', label: 'Agenda Generator', Icon: Timer },
+                { id: 'snapshots', label: 'Snapshots', Icon: Camera },
               ] as const
             ).map(({ id, label, Icon }) => (
               <button
@@ -2066,6 +2069,8 @@ export default function ProjectPlannerWorkspace() {
         />
       ) : activeWorkspace === 'agenda' ? (
         <AgendaWorkspace />
+      ) : activeWorkspace === 'snapshots' ? (
+        <SnapshotsWorkspace />
       ) : activeWorkspace === 'notes' ? (
         <NotesWorkspace
           notes={notes}
@@ -3326,6 +3331,20 @@ export default function ProjectPlannerWorkspace() {
               >
                 <Timer className="h-4 w-4" aria-hidden="true" />
                 <span>Agenda Generator</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setActiveWorkspace('snapshots');
+                  setMobileMenuOpen(false);
+                }}
+                className={`w-full min-h-[44px] flex items-center gap-2 px-3 rounded-xl text-sm font-medium ${
+                  activeWorkspace === 'snapshots' ? 'bg-indigo-600 text-white' : 'bg-white/[0.04] text-slate-300 hover:bg-white/[0.08]'
+                }`}
+              >
+                <Camera className="h-4 w-4" aria-hidden="true" />
+                <span>Page Snapshots</span>
               </button>
 
               {renderSidebarSections('mobile')}

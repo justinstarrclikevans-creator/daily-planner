@@ -1,0 +1,37 @@
+{
+  "_comment": "Recurring staff check-ins (Card P5). Each due check-in stages one needs_approval slack_message card per recipient in Trello 'Needs Approval (1-Tap)' — nothing is ever auto-sent. schedule.type: weekly | biweekly (anchorDate = any Monday of an 'on' week) | monthly_nth_weekday. weekday: 0=Sun … 6=Sat. Times are America/New_York. Recipients resolve via slack.js resolveSlackRecipient() (tagging-rules.json labels).",
+  "checkins": [
+    {
+      "id": "vr_headset_weekly",
+      "label": "Transfr VR Headset Weekly Check-In",
+      "enabled": true,
+      "schedule": { "type": "weekly", "weekday": 4, "time": "09:00" },
+      "recipients": ["TB", "Terrance", "Matt"],
+      "message": "Hey {firstName} — quick weekly Transfr VR check-in:\n• How many VR headsets were checked out this week?\n• Any hand-controller or Wi-Fi issues I should know about?\n• Where are participants on Transfr Trek / Train modules, and any learner feedback worth passing along?\nThanks!"
+    },
+    {
+      "id": "macdougall_employment_biweekly",
+      "label": "MacDougall / Pre-Release Employment Bi-Weekly Check-In",
+      "enabled": true,
+      "schedule": { "type": "biweekly", "weekday": 1, "time": "09:00", "anchorDate": "2026-12-14" },
+      "recipients": ["Kat"],
+      "message": "Hey {firstName} — bi-weekly MacDougall / pre-release employment check-in:\n• Any new job placements since the last check-in?\n• Are hourly wages logged in Apricot Form #42 for each placement?\n• Are the 30/60/90-day employment check-ins (Form #84) up to date?\nThanks!"
+    },
+    {
+      "id": "reentry_nav_cap_weekly",
+      "label": "Reentry Navigation Caseload Cap Weekly Check-In",
+      "enabled": true,
+      "schedule": { "type": "weekly", "weekday": 1, "time": "09:15" },
+      "recipients": ["Kat"],
+      "message": "Hey {firstName} — weekly Reentry Navigation check-in:\n• What's the active RN caseload right now vs. our cap of 35?\n• Any 9/9 First Shift Waitlist conversions this week?\n• Anyone coming up on a 90-day offramp we should plan for?\nThanks!"
+    },
+    {
+      "id": "facility_closing_monthly",
+      "label": "Workcenter & Warehouse Closing Checklist (Monthly)",
+      "enabled": true,
+      "schedule": { "type": "monthly_nth_weekday", "weekday": 1, "nth": 1, "time": "09:00" },
+      "recipients": ["Brenda", "TB", "Terrance", "Matt"],
+      "message": "Hey {firstName} — monthly closing-checklist reminder for the workcenter & warehouse:\n• Doors locked and never left propped open\n• HVAC and lights off at close\n• Floor clean and tour-ready\nAnything getting in the way of that? Thanks!"
+    }
+  ]
+}

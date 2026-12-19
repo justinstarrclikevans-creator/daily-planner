@@ -73,7 +73,13 @@ const { pollTurn90FollowupNudges } = require('./turn90-followup-nudger');
 const { runRemioSync } = require('./remio-vault');
 const { runScheduledPerfaiSweep } = require('./perfai-security');
 
+const { execFile } = require('child_process');
+const { callGeminiWithRetry } = require('./gemini-helper');
 const STATE_FILE = path.join(__dirname, 'state.json');
+const RERUN_OPTIMIZER_SCRIPT = '/Users/justinevans/Desktop/Assistant/scripts/apply_rerun_optimizations.js';
+const SATURDAY_AUDIT_SCRIPT = '/Users/justinevans/Desktop/Assistant/scripts/saturday_ultra_stack_audit.js';
+const SATURDAY_AUDIT_REPORTS_DIR = '/Users/justinevans/Desktop/Assistant/reports';
+const SATURDAY_AUDIT_PAYLOAD_PATH = '/Users/justinevans/Desktop/Assistant/data/latest_saturday_audit_payload.json';
 
 function normalizeTitle(str) {
     return (str || '')
@@ -491,6 +497,14 @@ async function syncAppleCompletionsToSupabase() {
 
 async function runHourlySync() {
     console.log(`[${new Date().toLocaleString()}] Starting Hourly Sync (Emails, Slack/Huddles)...`);
+    // Non-blocking, idempotent Rerun optimizer (no-op once state.applied === true).
+    try {
+        if (fs.existsSync(RERUN_OPTIMIZER_SCRIPT)) {
+            execFile('node', [RERUN_OPTIMIZER_SCRIPT, '--if-pending'], { timeout: 25000 }, () => {});
+        }
+    } catch (e) {
+        console.error('[Rerun Optimizer] Failed to spawn:', e.message || e);
+    }
     await syncWebCompletionsToAppleReminders();
     const state = loadState();
     state.completedTaskTitles = state.completedTaskTitles || [];
@@ -1269,6 +1283,9 @@ async function runDailyChangelog() {
         const res = await require('./daily-changelog').stageDailyChangelog();
         if (res?.created || res?.updated) {
             syncNeedsApprovalToTrello({ executeInline: false }).catch(() => {});
+            try {
+                require('./slack-hq').syncNeedsYouToSlackHq().catch(() => {});
+            } catch {}
         } else if (res?.skipped) {
             console.log(`[Daily Changelog] Skipped (${res.reason}).`);
         }
@@ -1310,6 +1327,89 @@ cron.schedule('30 18 * * *', () => runDailyChangelog(), { timezone: 'America/New
 // Weekdays 9:05 AM ET — recurring VR headset & staff check-ins → 1-tap Slack cards (never auto-sent).
 cron.schedule('5 9 * * 1-5', () => runDueStaffCheckins(), { timezone: 'America/New_York' });
 
+// Saturday 8:30 AM ET — safety net for the Saturday Ultra, Stack & Credits Audit (skips if today's report exists).
+function execFileAsync(cmd, args, opts = {}) {
+    return new Promise((resolve, reject) => {
+        execFile(cmd, args, { maxBuffer: 32 * 1024 * 1024, ...opts }, (err, stdout, stderr) => {
+            if (err) {
+                err.stderr = String(stderr || '');
+                return reject(err);
+            }
+            resolve(String(stdout || ''));
+        });
+    });
+}
+
+function sanitizeSaturdayAuditMarkdown(markdown) {
+    return String(markdown || '')
+        .split('\n')
+        .filter((line) => !/^\s*(\*\*)?To:(\*\*)?\s*\S+@\S+/i.test(line))
+        .filter((line) => !/\*\*Build Free With Claude Code\*\*/i.test(line))
+        .filter((line) => !/AppSumo/i.test(line))
+        .join('\n')
+        .trim();
+}
+
+async function runSaturdayAuditSafetyNet() {
+    const todayEt = new Intl.DateTimeFormat('en-CA', {
+        timeZone: 'America/New_York', year: 'numeric', month: '2-digit', day: '2-digit',
+    }).format(new Date());
+    const reportPath = path.join(SATURDAY_AUDIT_REPORTS_DIR, `saturday-ultra-audit-${todayEt}.md`);
+    if (fs.existsSync(reportPath)) {
+        console.log(`[Saturday Audit Safety-Net] skipped: already_ran_today (${reportPath})`);
+        return { skipped: 'already_ran_today' };
+    }
+    if (!fs.existsSync(SATURDAY_AUDIT_SCRIPT)) {
+        console.error(`[Saturday Audit Safety-Net] Audit script missing: ${SATURDAY_AUDIT_SCRIPT}`);
+        return { skipped: 'script_missing' };
+    }
+    try {
+        console.log(`[Saturday Audit Safety-Net] No report for ${todayEt}; collecting stack state...`);
+        const collected = await execFileAsync('node', [SATURDAY_AUDIT_SCRIPT, '--collect'], { timeout: 120000 });
+        const collectedTrimmed = collected.length > 60000 ? collected.slice(0, 60000) + '\n...[truncated]' : collected;
+
+        const prompt = `You are K2, Justin's assistant, writing the weekly "Saturday Ultra, Stack & Credits Audit" for ${todayEt}.
+Using ONLY the collected JSON below, return a single JSON object (no code fences) with exactly these keys:
+- "date": "${todayEt}"
+- "title": "Saturday Ultra, Stack & Credits Audit — ${todayEt}"
+- "studioCreditsSummary": 1–3 sentences on Gemini/AI Studio credit and budget posture.
+- "ultraRecommendations": array of 3–6 short, concrete recommendations.
+- "stackOptimizations": array of 3–6 short, concrete stack/cron/agent optimizations.
+- "markdown": the full Markdown report (headings, bullets; flag failing runs, disabled/duplicate schedules, pending cards, and missing env keys).
+Rules: Never include email header lines (e.g. "To: <email>"), never include "**Build Free With Claude Code**", never mention AppSumo, and never print secret values.
+
+=== COLLECTED STATE ===
+${collectedTrimmed}`;
+
+        const res = await callGeminiWithRetry({ model: 'gemini-helium', contents: prompt, config: { temperature: 0.2, responseMimeType: 'application/json' } });
+        const raw = String(res?.text || '').trim().replace(/^```(?:json)?\s*/i, '').replace(/```\s*$/, '');
+        let report;
+        try {
+            report = JSON.parse(raw);
+        } catch {
+            report = { markdown: raw };
+        }
+        report.date = todayEt;
+        report.title = `Saturday Ultra, Stack & Credits Audit — ${todayEt}`;
+        report.markdown = sanitizeSaturdayAuditMarkdown(report.markdown);
+        report.studioCreditsSummary = sanitizeSaturdayAuditMarkdown(report.studioCreditsSummary);
+        report.ultraRecommendations = (Array.isArray(report.ultraRecommendations) ? report.ultraRecommendations : []).map(sanitizeSaturdayAuditMarkdown).filter(Boolean);
+        report.stackOptimizations = (Array.isArray(report.stackOptimizations) ? report.stackOptimizations : []).map(sanitizeSaturdayAuditMarkdown).filter(Boolean);
+        if (!report.markdown) throw new Error('Gemini returned an empty audit report');
+
+        fs.mkdirSync(path.dirname(SATURDAY_AUDIT_PAYLOAD_PATH), { recursive: true });
+        fs.writeFileSync(SATURDAY_AUDIT_PAYLOAD_PATH, JSON.stringify(report, null, 2) + '\n');
+
+        const saved = await execFileAsync('node', [SATURDAY_AUDIT_SCRIPT, '--save-report', SATURDAY_AUDIT_PAYLOAD_PATH, '--post-trello'], { timeout: 120000 });
+        console.log(`[Saturday Audit Safety-Net] Saved report: ${saved.trim().slice(0, 500)}`);
+        return { ok: true, reportPath };
+    } catch (e) {
+        console.error('[Saturday Audit Safety-Net] Failed:', e.message || e, e.stderr ? String(e.stderr).slice(0, 500) : '');
+        return { ok: false, error: e.message || String(e) };
+    }
+}
+cron.schedule('30 8 * * 6', () => runSaturdayAuditSafetyNet(), { timezone: 'America/New_York' });
+
 // Fast 20s poll for Trello 1-Tap Approvals ("Approved / Send" drags → instant execution & move to Done).
 const trelloApprovalPoll = setInterval(() => {
     syncNeedsApprovalToTrello({ executeInline: true }).catch((e) => {
@@ -1332,8 +1432,9 @@ console.log("- First Shift Friday Roster: Apricot/cache prep Fri 15:45 ET · ros
 console.log("- First Shift Monday Points & Pay Sign-Off: center cards Mon 08:00 ET · unsigned reminders Mon 11:30 ET");
 console.log("- EOS L10 scorecard auto-fill Mon/Tue/Thu 08:25 ET (prior completed week, empty cells only)");
 console.log("- 843FC Crowded donation watcher every 15 min (:10/:25/:40/:55) → receipt + 1-tap thank-you");
-console.log("- Daily Changelog 18:30 ET (Trello Today) · Recurring staff check-ins weekdays 09:05 ET (1-tap Slack cards)");
+console.log("- K2 Daily Digest 18:30 ET (#justin-hq + Trello Today) · Recurring staff check-ins weekdays 09:05 ET (1-tap Slack cards)");
 console.log("- Logged-in page snapshots every 3h 07:20–19:20 ET (headless Chrome → Snapshots dashboard)");
+console.log("- Saturday Ultra audit safety-net Sat 08:30 ET (skips if today's report exists) · Rerun optimizer hourly until applied");
 
 try {
     const { startAgentWorker } = require('./agent-worker');

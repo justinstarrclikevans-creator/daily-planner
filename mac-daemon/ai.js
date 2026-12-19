@@ -64,7 +64,9 @@ async function extractTodos(slackMessages = [], emails = [], existingTodos = [],
     [
       {
         "title": "Active imperative task title starting with action verb (NO hashtags, NO project names, NO time estimates, NO exclamation marks)",
-        "description": "Short 1-2 sentence context or quote from the source if helpful, NO checklist steps, subtasks, or exclamation marks",
+        "whyAndContext": "2-3 clear sentences explaining WHO raised/requested this, WHY it matters (background), and WHAT concrete outcome is needed. NO checklist steps or exclamation marks",
+        "sourceWhere": "Specific origin, using the item's exact dateEt. e.g. 'Slack #channel (@sender · Dec 18, 11:05 AM ET)', 'Slack Huddle: <title> (Dec 18, 9:30 AM ET)', or 'Email from <Name> (<email>) — Subject: \"<subject>\" (<account> · Dec 18)'",
+        "sourceQuote": "Verbatim 1-3 sentence quote/excerpt from the message, huddle, or email (use bodyExcerpt for emails). NO exclamation marks (replace ! with .)",
         "source": "slack" | "email" | "letterly"
       }
     ]
@@ -109,7 +111,14 @@ async function extractTodos(slackMessages = [], emails = [], existingTodos = [],
                 .replace(/#\w[\w-]*/g, '')
                 .replace(/\[⏱\s*\d+m\]/g, '')
                 .trim();
-            const cleanDesc = (item.description || '')
+            const sanitizeLine = (v) => String(v || '').replace(/\s+/g, ' ').replace(/!+/g, '.').trim();
+            const why = sanitizeLine(item.whyAndContext);
+            // Keep Slack channel names readable while removing the "#" so they never become tags.
+            const where = sanitizeLine(item.sourceWhere).replace(/#(\w[\w-]*)/g, '$1');
+            const quote = sanitizeLine(item.sourceQuote).replace(/^"+|"+$/g, '');
+            const sourceBlock = [where ? `Source: ${where}` : '', quote ? `Quote: "${quote}"` : ''].filter(Boolean).join('\n');
+            const richDesc = [why ? `Why / Context: ${why}` : '', sourceBlock].filter(Boolean).join('\n\n');
+            const cleanDesc = (richDesc || item.description || '')
                 .replace(/!+/g, '.')
                 .replace(/#\w[\w-]*/g, '')
                 .replace(/\[⏱\s*\d+m\]/g, '')

@@ -41,3 +41,7 @@ __pycache__/
 */__pycache__/
 *.pyc
 supabase/.temp/
+
+# Logged-in page snapshot job: target list (may name private URLs) + local screenshot copies
+mac-daemon/page-snapshots-config.json
+mac-daemon/data/page-snapshots/

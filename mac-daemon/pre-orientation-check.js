@@ -1,9 +1,11 @@
 /**
  * Pre-Orientation Gate 1 (9/9) & Waitlist Queue-Order Pass/Fail Check.
  *
- * Reads Pre_Orientation_Audit_Latest.json (written by Turn90 generate_combined_report.py) and posts:
+ * Reads Pre_Orientation_Audit_Latest.json (written by Turn90 generate_combined_report.py).
+ * Scheduled runs post a private preview to #justin-hq ONLY and stage a 1-tap `report_dispatch` card
+ * (report-approval.js). Once Justin approves, dispatchApprovedPreOrientation() posts:
  *  - a per-center card to #t90-charleston-ops, #t90-columbia-ops, #t90-spartanburg-ops
- *  - a statewide roll-up to #t90-reentry-nav-ops and #justin-hq
+ *  - a statewide roll-up to #t90-reentry-nav-ops
  *
  * Schedules (wired in sync.js, America/New_York): Tuesdays 4:00 PM (tuesday_eve) · Wednesdays 7:30 AM (wednesday_am).
  * Dedupe lives in state.json → preOrientationCheck { lastTueSentDate, lastWedSentDate } (sync.js saveState preserves it).
@@ -11,7 +13,7 @@
  *
  * CLI:
  *   node pre-orientation-check.js --preview [--refresh]   → prints JSON + formatted text, ZERO Slack calls
- *   node pre-orientation-check.js --send-now              → posts live (force: true)
+ *   node pre-orientation-check.js --send-now              → posts live to the center channels (force: true, bypasses the gate)
  */
 const fs = require('fs');
 const path = require('path');
@@ -20,10 +22,11 @@ require('dotenv').config({ path: path.join(__dirname, '.env') });
 
 const TZ = 'America/New_York';
 const SUPERVISION_DIR = '/Users/justinevans/Desktop/Turn90/pipelines/supervision-report';
-const AUDIT_PATH = path.join(SUPERVISION_DIR, 'reports', 'Pre_Orientation_Audit_Latest.json');
+// Env overrides let unit tests use temp copies (never set in the daemon).
+const AUDIT_PATH = process.env.PRE_ORIENTATION_AUDIT_PATH || path.join(SUPERVISION_DIR, 'reports', 'Pre_Orientation_Audit_Latest.json');
 const APRICOT_LATEST_PATH = path.join(SUPERVISION_DIR, 'apricot_exports', 'apricot_latest.xlsx');
 const PYTHON_BIN = '/Library/Frameworks/Python.framework/Versions/3.14/bin/python3';
-const STATE_PATH = path.join(__dirname, 'state.json');
+const STATE_PATH = process.env.MAC_DAEMON_STATE_PATH || path.join(__dirname, 'state.json');
 const JUSTIN_HQ_CHANNEL_ID = 'C0CPZMR1B9A';
 const AMY_USER_ID = 'U02AGAUDSFL';
 const GATE1_TOTAL = 9;
@@ -349,22 +352,8 @@ function resolveChannels() {
     };
 }
 
-/**
- * Post the per-center cards + statewide roll-up. mode: 'tuesday_eve' | 'wednesday_am' | 'manual'.
- * Dedupes per day for scheduled modes unless force.
- */
-async function runPreOrientationCheck({ mode = 'manual', force = false, slackClient = null, refresh = true, includeJustinHq = true } = {}) {
-    const today = todayEt();
-    const stateKey = mode === 'tuesday_eve' ? 'lastTueSentDate' : mode === 'wednesday_am' ? 'lastWedSentDate' : null;
-    if (!force && stateKey) {
-        const prev = (readState() || {}).preOrientationCheck || {};
-        if (prev[stateKey] === today) return { skipped: true, reason: 'already_sent', mode, date: today };
-    }
-    const audit = await loadAudit({ refresh });
-    if (!audit) return { skipped: true, reason: 'no_audit', mode };
-    const web = getSlackClient(slackClient);
-    const channels = resolveChannels();
-    const msgs = buildAllMessages(audit, mode);
+/** Post the per-center cards (+ statewide roll-up to #t90-reentry-nav-ops) to the listed center channels. */
+async function postToCenterChannels({ web, channels, msgs, centerKeys = null, includeStatewideRn = true, includeJustinHq = false }) {
     const posted = [];
     const errors = [];
     const post = async (channel, label, blocks, text) => {
@@ -379,10 +368,113 @@ async function runPreOrientationCheck({ mode = 'manual', force = false, slackCli
             errors.push(`${label}: ${e.data?.error || e.message}`);
         }
     };
-    for (const c of msgs.centers) await post(channels[c.centerKey], c.label, c.blocks, `Pre-Orientation Gate 1 & Queue Check — ${c.label}`);
-    await post(channels.reentry_nav, 'Reentry Navigation (statewide)', msgs.statewide.blocks, 'Statewide Pre-Orientation Gate 1 & Queue Roll-Up');
+    for (const c of msgs.centers) {
+        if (centerKeys && !centerKeys.includes(c.centerKey)) continue;
+        await post(channels[c.centerKey], c.label, c.blocks, `Pre-Orientation Gate 1 & Queue Check — ${c.label}`);
+    }
+    if (includeStatewideRn) await post(channels.reentry_nav, 'Reentry Navigation (statewide)', msgs.statewide.blocks, 'Statewide Pre-Orientation Gate 1 & Queue Roll-Up');
     if (includeJustinHq) await post(channels.justin_hq, '#justin-hq (statewide)', msgs.statewide.blocks, 'Statewide Pre-Orientation Gate 1 & Queue Roll-Up');
-    if (stateKey && posted.length) writeCheckState({ [stateKey]: today, lastSentAt: new Date().toISOString(), lastMode: mode });
+    return { posted, errors };
+}
+
+/** Concise text summary used on the Trello 1-tap approval card. */
+function buildAuditSummaryText(audit) {
+    const lines = [];
+    for (const def of FS_CENTERS) {
+        const c = audit?.centers?.[def.auditKey];
+        if (!c) {
+            lines.push(`- **${def.label}:** no audit data`);
+            continue;
+        }
+        const s = summarizeCenter(c);
+        lines.push(
+            `- **${def.label}:** ${s.candidates.length} candidate(s) · ${s.pass} pass · ${s.hold} hold · top-5 queue: ${s.readyInQueue} Gate-1 ready, ${s.needsOutreach} need outreach note`
+        );
+    }
+    lines.push(`- **Wednesday orientation:** ${audit?.wednesday_orientation_date || '?'} · Apricot report ${audit?.report_date || '?'}`);
+    return scrubAmy(lines.join('\n'));
+}
+
+/**
+ * Scheduled / on-demand Pre-Orientation check. mode: 'tuesday_eve' | 'wednesday_am' | 'manual'.
+ * Default (force=false): preview → #justin-hq ONLY + stage a 1-tap `report_dispatch` approval card; the
+ * center channels are posted only once Justin approves (dispatchApprovedPreOrientation).
+ * force=true (CLI --send-now / Justin's explicit "post orientation check" command): posts live immediately.
+ * Dedupes per day for scheduled modes unless force.
+ */
+async function runPreOrientationCheck({ mode = 'manual', force = false, slackClient = null, refresh = true, includeJustinHq = true, supabase = null } = {}) {
+    const today = todayEt();
+    const stateKey = mode === 'tuesday_eve' ? 'lastTueSentDate' : mode === 'wednesday_am' ? 'lastWedSentDate' : null;
+    if (!force && stateKey) {
+        const prev = (readState() || {}).preOrientationCheck || {};
+        if (prev[stateKey] === today) return { skipped: true, reason: 'already_sent', mode, date: today };
+    }
+    const audit = await loadAudit({ refresh });
+    if (!audit) return { skipped: true, reason: 'no_audit', mode };
+    const web = getSlackClient(slackClient);
+    const channels = resolveChannels();
+    const msgs = buildAllMessages(audit, mode);
+
+    if (force) {
+        const { posted, errors } = await postToCenterChannels({ web, channels, msgs, includeJustinHq });
+        if (stateKey && posted.length) writeCheckState({ [stateKey]: today, lastSentAt: new Date().toISOString(), lastMode: mode });
+        return { ok: errors.length === 0, mode, reportDate: audit.report_date, posted, errors };
+    }
+
+    // 1-tap gate: private preview in #justin-hq, staff channels wait for Justin's approval.
+    const posted = [];
+    const errors = [];
+    try {
+        const blocks = [
+            ...msgs.statewide.blocks.slice(0, 48),
+            context('🔒 Preview only — center channel cards are staged in Trello *Needs Approval (1-Tap)*. Move to Approved / Send to post them.'),
+        ];
+        const res = await web.chat.postMessage({
+            channel: channels.justin_hq,
+            text: clip(scrubAmy(`Pre-Orientation preview (awaiting 1-tap approval) — ${audit.report_date || today}`), 3000),
+            blocks,
+            unfurl_links: false,
+            unfurl_media: false,
+        });
+        posted.push({ label: '#justin-hq (preview)', channel: channels.justin_hq, ts: res.ts });
+    } catch (e) {
+        errors.push(`#justin-hq: ${e.data?.error || e.message}`);
+    }
+    let staged = null;
+    try {
+        staged = await require('./report-approval').stagePreOrientationReportApproval({
+            mode,
+            reportDate: audit.report_date || today,
+            previewText: scrubAmy(msgs.centers.map((c) => c.text).join('\n\n')),
+            auditSummary: buildAuditSummaryText(audit),
+            supabase,
+        });
+    } catch (e) {
+        errors.push(`stage approval: ${e.message || e}`);
+    }
+    if (stateKey && (posted.length || staged?.staged)) writeCheckState({ [stateKey]: today, lastSentAt: new Date().toISOString(), lastMode: mode, gated: true });
+    return { ok: errors.length === 0, mode, reportDate: audit.report_date, posted, errors, staged };
+}
+
+/**
+ * Executed by agent-worker.js once Justin approves a `report_dispatch` (subType pre_orientation_audit) card.
+ * centers: labels (Charleston, Columbia, Spartanburg, Reentry Navigation). Reentry Navigation → statewide roll-up.
+ */
+async function dispatchApprovedPreOrientation({ mode = 'manual', centers = null, slackClient = null, refresh = false } = {}) {
+    const audit = await loadAudit({ refresh });
+    if (!audit) return { skipped: true, reason: 'no_audit', mode };
+    const { centerKeysFromLabels, PRE_ORIENTATION_CENTERS } = require('./report-approval');
+    const labels = Array.isArray(centers) ? centers : [...PRE_ORIENTATION_CENTERS];
+    const keys = centerKeysFromLabels(labels);
+    const web = getSlackClient(slackClient);
+    const { posted, errors } = await postToCenterChannels({
+        web,
+        channels: resolveChannels(),
+        msgs: buildAllMessages(audit, mode),
+        centerKeys: keys.filter((k) => FS_CENTERS.some((c) => c.key === k)),
+        includeStatewideRn: keys.includes('reentry_nav'),
+        includeJustinHq: false,
+    });
     return { ok: errors.length === 0, mode, reportDate: audit.report_date, posted, errors };
 }
 
@@ -397,7 +489,9 @@ module.exports = {
     buildAllMessages,
     blocksToText,
     formatSummaryText,
+    buildAuditSummaryText,
     runPreOrientationCheck,
+    dispatchApprovedPreOrientation,
 };
 
 // ---------------------------------------------------------------------------

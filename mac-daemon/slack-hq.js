@@ -49,7 +49,7 @@ const DIRECTORY_TTL_MS = 6 * 3600_000;
 const TASK_SOURCE = 'justin-hq'; // deliberately NOT containing "slack" so classifyTaskArea doesn't force the Slack area
 
 const DRAFT_JOB_TYPES = ['slack_message', 'email_draft', 'email_outreach'];
-const BRIEF_JOB_TYPES = ['training_brief', 'l10_brief', 'liturgy_brief', 'friday_admin_brief', 'friday_lscmi_brief'];
+const BRIEF_JOB_TYPES = ['training_brief', 'l10_brief', 'liturgy_brief', 'friday_admin_brief', 'friday_lscmi_brief', 'daily_changelog'];
 const ELDERS_COUNCIL_PATH = path.join(__dirname, 'elders-council.json');
 const EMAIL_JOB_TYPES = new Set(['email_draft', 'email_outreach']);
 const LETTERLY_PROPOSALS_JOB_TYPE = 'letterly_todo_proposals';
@@ -977,6 +977,7 @@ function buildBriefCardBlocks(job) {
     const isLiturgy = job.job_type === 'liturgy_brief';
     const isFridayAdmin = job.job_type === 'friday_admin_brief';
     const isFridayLscmi = job.job_type === 'friday_lscmi_brief';
+    const isDailyChangelog = job.job_type === 'daily_changelog';
     let markdown = String(job.output_markdown || p.briefMarkdown || '').trim();
     if (isLiturgy) {
         markdown = normalizeCouncilMarkdown(markdown);
@@ -994,10 +995,15 @@ function buildBriefCardBlocks(job) {
           ? `📬 ${job.title || 'Friday Admin Inbox Sweep'}`
           : isFridayLscmi
             ? `📋 ${job.title || 'Weekly LS/CMI & Scoring Feedback Report'}`
-            : `${isTraining ? '🎓' : '🗓️'} ${job.title || (isTraining ? 'Training Brief' : 'L10 Brief')}`;
+            : isDailyChangelog
+              ? `🤖 ${job.title || 'K2 Daily Digest'}`
+              : `${isTraining ? '🎓' : '🗓️'} ${job.title || (isTraining ? 'Training Brief' : 'L10 Brief')}`;
     const blocks = [{ type: 'header', text: plain(clip(headerText, 150)) }];
     if (isLiturgy) {
         blocks.push(mrkdwnSection(`<@${JUSTIN_USER_ID}> _Good morning — pause 60 seconds to start your day well._`));
+    }
+    if (isDailyChangelog) {
+        blocks.push(mrkdwnSection(`<@${JUSTIN_USER_ID}> _Here is your daily K2 wrap-up — everything you asked, what shipped, and what's waiting on you._`));
     }
     const chunks = splitIntoChunks(markdownToMrkdwn(markdown) || '_(empty brief)_', SECTION_TEXT_LIMIT);
     const checkins = (Array.isArray(p.proposedSlackCheckins) ? p.proposedSlackCheckins : [])
@@ -1032,7 +1038,9 @@ function buildBriefCardBlocks(job) {
                   ? 'Reply in this thread to draft a reply or create a follow-up task.'
                   : isFridayLscmi
                     ? 'Reply in this thread to ask about any participant\'s LS/CMI domain scores or Center Director feedback.'
-                    : 'Reply in this thread to ask for [MM:SS] transcript examples or details.'
+                    : isDailyChangelog
+                      ? '💬 Reply in this thread to ask K2 about any chat, commit, open loop, or pending 1-tap approval (or type "k2 update" anytime).'
+                      : 'Reply in this thread to ask for [MM:SS] transcript examples or details.'
         )
     );
     return blocks.slice(0, MESSAGE_BLOCK_LIMIT);
@@ -1119,6 +1127,8 @@ async function postJobCard(job, channel) {
         ? `Suggested To-Dos from Letterly — ${job.output_payload?.recordingTitle || job.title || ''}`
         : job.job_type === 'liturgy_brief'
         ? `<@${JUSTIN_USER_ID}> 🌅 ${job.title || 'Start Your Day Well'}`
+        : job.job_type === 'daily_changelog'
+        ? `<@${JUSTIN_USER_ID}> 🤖 ${job.title || 'K2 Daily Digest'}`
         : isBrief
         ? `${job.title || 'Brief'} — ready for review`
         : job.job_type === 'blog_post'
@@ -1911,13 +1921,22 @@ Answer:`;
 async function answerL10BriefQuestion(job, question, threadContext) {
     const isFridayAdmin = job.job_type === 'friday_admin_brief';
     const isFridayLscmi = job.job_type === 'friday_lscmi_brief';
+    const isDailyChangelog = job.job_type === 'daily_changelog';
     const role = isFridayAdmin
         ? 'executive assistant for his Friday Admin Inbox Sweep. If he asks you to draft a reply, write a short ready-to-send draft grounded in the brief'
         : isFridayLscmi
           ? 'LS/CMI quality assistant for his Weekly LS/CMI & Center Director Scoring Report. Explain domain score changes (AI draft → final), risk levels, item flips, and Center Director feedback exactly as recorded; never invent scores or feedback, and never draft messages to staff unless he explicitly asks'
-          : 'L10 meeting assistant';
-    const sourceLabel = isFridayAdmin ? 'inbox sweep' : isFridayLscmi ? 'LS/CMI scoring report' : 'L10 brief';
-    const defaultTitle = isFridayAdmin ? 'Friday Admin Inbox Sweep' : isFridayLscmi ? 'Weekly LS/CMI & Scoring Feedback Report' : 'L10 Brief';
+          : isDailyChangelog
+            ? 'personal assistant K2 answering follow-up questions about his K2 Daily Digest. Answer concisely from the digest below; never auto-send outbound messages to staff or contacts'
+            : 'L10 meeting assistant';
+    const sourceLabel = isFridayAdmin ? 'inbox sweep' : isFridayLscmi ? 'LS/CMI scoring report' : isDailyChangelog ? 'K2 Daily Digest' : 'L10 brief';
+    const defaultTitle = isFridayAdmin
+        ? 'Friday Admin Inbox Sweep'
+        : isFridayLscmi
+          ? 'Weekly LS/CMI & Scoring Feedback Report'
+          : isDailyChangelog
+            ? 'K2 Daily Digest'
+            : 'L10 Brief';
     const lscmiData =
         isFridayLscmi && job.output_payload
             ? `\n## Structured report data (JSON)\n${clip(JSON.stringify({ finalized: job.output_payload.finalized || [], pending: job.output_payload.pending || [] }), 20000)}\n`
@@ -3119,7 +3138,7 @@ async function handlePreOrientationCommand(channel, threadTs, text) {
 
 /** #justin-hq: "changelog" / "daily changelog" / "today's changelog" → today's bulleted changelog. */
 async function handleChangelogCommand(channel, threadTs, text) {
-    if (!/^(?:(?:today'?s\s+)?(?:daily\s+)?change\s?log|what\s+changed\s+today\??)$/i.test(text)) return false;
+    if (!/^(?:k2\s+(?:daily\s+)?(?:update|digest|brief|recap|status)|(?:today'?s\s+)?(?:daily\s+)?(?:change\s?log|update|digest|recap)|what\s+(?:changed|did\s+we\s+do|did\s+you\s+work\s+on)\s+today\??)$/i.test(text)) return false;
     try {
         const res = await lazy.dailyChangelog().buildDailyChangelog({});
         const md = String(res.markdown || '').trim() || '_No changes recorded in the last 24h._';
@@ -3567,7 +3586,7 @@ function startRealtimeListeners() {
             .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'agent_jobs' }, (payload) => {
                 if (payload?.new?.status === 'needs_approval') {
                     setTimeout(() => syncNeedsYouToSlackHq(), 500);
-                    if (!BRIEF_JOB_TYPES.includes(payload.new.job_type) || payload.new.job_type === 'liturgy_brief') scheduleTrelloApprovalSync();
+                    if (!BRIEF_JOB_TYPES.includes(payload.new.job_type) || payload.new.job_type === 'liturgy_brief' || payload.new.job_type === 'daily_changelog') scheduleTrelloApprovalSync();
                 }
             })
             .on('postgres_changes', { event: 'UPDATE', schema: 'public', table: 'agent_jobs' }, (payload) => {

@@ -4,6 +4,7 @@ require('dotenv').config({ path: path.join(__dirname, '.env') });
 const { GoogleGenAI } = require('@google/genai');
 
 const FALLBACK_MODELS = [
+    'gemini-helium',
     'gemini-3.8-flash',
     'gemini-flash-latest',
     'gemini-3.5-flash'
@@ -31,8 +32,8 @@ function currentMonthUtc() {
 }
 
 function getMonthlyBudgetUsd() {
-    const parsed = parseFloat(process.env.GEMINI_MONTHLY_BUDGET_USD || '10.00');
-    return Number.isFinite(parsed) && parsed >= 0 ? parsed : 10;
+    const parsed = parseFloat(process.env.GEMINI_MONTHLY_BUDGET_USD || '20.00');
+    return Number.isFinite(parsed) && parsed >= 0 ? parsed : 20;
 }
 
 function freshBudgetState() {
@@ -143,8 +144,8 @@ function isHttpStatus(error, code) {
 async function callGeminiWithRetry(options, retries = 3) {
     const ai = new GoogleGenAI({ apiKey: getActiveApiKey() });
 
-    // Determine model list starting with gemini-3.8-flash or requested non-2.x model
-    const requestedModel = options.model && !options.model.startsWith('gemini-2.') ? options.model : 'gemini-3.8-flash';
+    // Determine model list starting with gemini-helium or requested non-2.x model
+    const requestedModel = options.model && !options.model.startsWith('gemini-2.') ? options.model : 'gemini-helium';
     const modelsToTry = [requestedModel, ...FALLBACK_MODELS.filter(m => m !== requestedModel)];
 
     let lastError = null;

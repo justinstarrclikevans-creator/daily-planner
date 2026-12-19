@@ -325,6 +325,10 @@ function is843fcSponsorProposalBlocked(job, venture, project = null) {
   // itself is validated against BANNED_TERMS_RE before sending.
   if (job?.job_type === 'social_reply') return false;
   if (!job || !is843fcJob(job, venture, project)) return false;
+  if (job.job_type === 'code_change') {
+    const specText = `${job?.title || ''} ${job?.prompt || ''} ${job?.output_payload?.verbatimSpec || ''}`;
+    return SPONSOR_PROPOSAL_RE.test(specText);
+  }
   return SPONSOR_PROPOSAL_RE.test(`${job?.title || ''} ${job?.prompt || ''} ${JSON.stringify(job?.output_payload || {})}`);
 }
 
@@ -837,7 +841,7 @@ async function handleSlackMessagePrep(job) {
 }
 
 /** Job types that send something external and therefore must NEVER run without Justin's explicit approval. */
-const EXTERNAL_SEND_JOB_TYPES = new Set(['social_reply', 'slack_message', 'email_outreach', 'email_draft', 'blog_post', 'social_schedule']);
+const EXTERNAL_SEND_JOB_TYPES = new Set(['social_reply', 'slack_message', 'email_outreach', 'email_draft', 'blog_post', 'social_schedule', 'report_dispatch']);
 
 /** False for any job that would send externally (e.g. social_reply) — those only run after 1-tap approval. */
 function isAutoExecutableWithoutExternalSend(job) {
@@ -1930,6 +1934,96 @@ async function executeDirectorRuleProposal(currentJob, payload) {
   console.log(`[Agent Worker] Applied ${center.label} director rule proposal (${scope}) → ${files.length} file(s).`);
 }
 
+/**
+ * Approved report_dispatch:
+ *  - daily_supervision_and_evals → #t90-master-ops (if includeMasterOps) + listed #t90-*-ops center channels
+ *    (classroom evals only if includeClassroomEvals; rejected training_brief jobs are never sent).
+ *  - pre_orientation_audit → pre-orientation-check.js dispatchApprovedPreOrientation(payload).
+ */
+async function executeReportDispatch(currentJob, payload, deps = {}) {
+  const ra = require('./report-approval');
+  const subType = payload.subType || ra.SUBTYPE_DAILY;
+  try {
+    if (subType === ra.SUBTYPE_PRE_ORIENTATION) {
+      const poc = deps.preOrientationCheck || require('./pre-orientation-check');
+      const res = await poc.dispatchApprovedPreOrientation({ ...payload, slackClient: deps.slackClient || null });
+      if (res.skipped) {
+        await markJobFailed(currentJob.id, `Pre-Orientation dispatch skipped (${res.reason}).`);
+        return;
+      }
+      await markJobExecuted(currentJob.id, {
+        action: 'report_dispatched',
+        subType,
+        posted: (res.posted || []).map((x) => x.label),
+        ...(res.errors?.length ? { errors: res.errors } : {}),
+      });
+      return;
+    }
+
+    const centerOps = deps.centerOps || require('./center-ops');
+    let slack = deps.slackClient || null;
+    if (!slack) {
+      if (!process.env.SLACK_BOT_TOKEN) {
+        await markJobFailed(currentJob.id, 'SLACK_BOT_TOKEN not configured — cannot dispatch the report.');
+        return;
+      }
+      const { WebClient } = require('@slack/web-api');
+      slack = new WebClient(process.env.SLACK_BOT_TOKEN);
+    }
+    const reportDate = payload.reportDate || centerOps.findLatestReportDate();
+    if (!reportDate) {
+      await markJobFailed(currentJob.id, 'No supervision report date found to dispatch.');
+      return;
+    }
+    const errors = [];
+    let masterOps = null;
+    if (payload.includeMasterOps !== false) {
+      try {
+        masterOps = await centerOps.postMasterOpsReport({ slackClient: slack, reportDate });
+      } catch (e) {
+        errors.push(`Master Ops: ${e.data?.error || e.message}`);
+      }
+    }
+    const centerKeys = Array.isArray(payload.centers) ? ra.centerKeysFromLabels(payload.centers) : null;
+    let dispatch = { posted: [], skipped: [], errors: [] };
+    if (!centerKeys || centerKeys.length) {
+      let stripScoresFn = null;
+      try {
+        stripScoresFn = require('./training-brief').stripScores || null;
+      } catch {
+        /* optional */
+      }
+      dispatch = await centerOps.dispatchCenterFlags({
+        slackClient: slack,
+        reportDate,
+        stripScoresFn,
+        auto: true, // approved by Justin via the 1-tap gate
+        centers: centerKeys,
+        includeClassroomEvals: payload.includeClassroomEvals !== false,
+      });
+      if (masterOps) await centerOps.updateMasterOpsInSlack({ slackClient: slack, reportDate }).catch(() => {});
+    }
+    const allErrors = [...errors, ...(dispatch.errors || [])];
+    if (!masterOps?.posted && !masterOps?.updated && !(dispatch.posted || []).length && !(dispatch.skipped || []).length && allErrors.length) {
+      await markJobFailed(currentJob.id, `Report dispatch failed: ${allErrors.join(' · ')}`);
+      return;
+    }
+    await markJobExecuted(currentJob.id, {
+      action: 'report_dispatched',
+      subType,
+      reportDate,
+      masterOps: Boolean(masterOps && (masterOps.posted || masterOps.updated)),
+      posted: dispatch.posted || [],
+      skipped: dispatch.skipped || [],
+      includeClassroomEvals: payload.includeClassroomEvals !== false,
+      ...(allErrors.length ? { errors: allErrors } : {}),
+    });
+    console.log(`[Agent Worker] Dispatched approved ${reportDate} report → ${[masterOps ? '#t90-master-ops' : '', ...(dispatch.posted || [])].filter(Boolean).join(', ') || 'nothing new'}.`);
+  } catch (e) {
+    await markJobFailed(currentJob.id, `Report dispatch failed: ${e.data?.error || e.message || e}`);
+  }
+}
+
 async function executeApprovedJob(job) {
   if (!supabase || !job?.id || inFlightIds.has(job.id)) return;
   inFlightIds.add(job.id);
@@ -2073,9 +2167,9 @@ async function executeApprovedJob(job) {
       for (const item of proposedTasks) {
         if (!item || item.status !== 'pending' || !String(item.title || '').trim()) continue;
         const title = String(item.title).trim();
-        const description = `Verbatim (Letterly): "${String(item.verbatimQuote || '').trim()}"\n[Letterly #${noteId}]`;
+        const description = `Source: Letterly Voice Note "${payload.recordingTitle || `Letterly #${noteId}`}"${payload.recordedAtEt ? ` (${payload.recordedAtEt})` : ''} [Letterly #${noteId}]\nYour Verbatim Words: "${String(item.verbatimQuote || '').trim()}"`;
         try {
-          await addReminder('General', title, description, 'none').catch(() => false);
+          // Supabase row first, so the Reminders poll links onto it instead of inserting a duplicate.
           await syncTaskToSupabase({
             title,
             description,
@@ -2087,6 +2181,7 @@ async function executeApprovedJob(job) {
             priority: 'none',
             source: 'letterly',
           });
+          await addReminder('General', title, description, 'none').catch(() => false);
           item.status = 'added';
           addedCount++;
         } catch (e) {
@@ -2155,6 +2250,18 @@ async function executeApprovedJob(job) {
     // 0c0. Daily Liturgy — read-only acknowledgement. No external side effects.
     if (currentJob.job_type === 'liturgy_brief') {
       await markJobExecuted(currentJob.id, { action: 'liturgy_brief_read', acknowledgedAt: new Date().toISOString() });
+      return;
+    }
+
+    // 0c0a. Daily Changelog — read-only acknowledgement (top of Trello "Today", same as the liturgy).
+    if (currentJob.job_type === 'daily_changelog') {
+      await markJobExecuted(currentJob.id, { action: 'daily_changelog_read', acknowledgedAt: new Date().toISOString() });
+      return;
+    }
+
+    // 0c0a2. Staff report dispatch (Card A6) — runs ONLY after Justin's 1-tap approval in Trello / webapp.
+    if (currentJob.job_type === 'report_dispatch') {
+      await executeReportDispatch(currentJob, payload);
       return;
     }
 
@@ -2314,6 +2421,8 @@ async function executeApprovedJob(job) {
         inReplyTo: payload.inReplyTo || '',
         references: payload.references || '',
         threadId: payload.threadId || '',
+        attachments: Array.isArray(payload.attachments) ? payload.attachments : [],
+        accountEmail: payload.accountEmail || payload.account || '',
       });
 
       if (!sendRes.ok) {
@@ -2343,6 +2452,8 @@ async function executeApprovedJob(job) {
             messageId: sendRes.messageId,
             threadId: sendRes.threadId,
             tokenFile: sendRes.tokenFile,
+            ...(sendRes.fromAccount ? { fromAccount: sendRes.fromAccount } : {}),
+            ...(sendRes.attachmentCount ? { attachmentCount: sendRes.attachmentCount } : {}),
             to,
             ...(cc ? { cc } : {}),
             subject,
@@ -2512,13 +2623,28 @@ async function executeApprovedJob(job) {
       Boolean(String(payload.webhookUrl || '').trim());
     if (currentJob.job_type === 'rerun_coworker' && !isOutboundRerunHandoff) {
       const parsedEmail = parseRerunEmailDraft(currentJob);
+      // Trello in-card edits are synced into output_payload.to/subject/body — those always win.
+      if (payload.to || payload.subject || payload.body) {
+        const editedTo = String(payload.to || '').trim();
+        if (editedTo) parsedEmail.to = editedTo;
+        if (String(payload.subject || '').trim()) parsedEmail.subject = String(payload.subject).trim();
+        if (String(payload.body || '').trim()) parsedEmail.body = String(payload.body).trim();
+        if (editedTo && /@/.test(editedTo)) parsedEmail.isEmail = true;
+      }
       if (parsedEmail.isEmail) {
         if (is843fcColdEmailBlocked(currentJob, venture, project)) {
           await markJobSkippedByPolicy(currentJob, { to: parsedEmail.to });
           return;
         }
         console.log(`[Agent Worker] Sending approved Rerun email draft to ${parsedEmail.to}...`);
-        const sendRes = await sendGmailEmail({ to: parsedEmail.to, subject: parsedEmail.subject, body: parsedEmail.body });
+        const sendRes = await sendGmailEmail({
+          to: parsedEmail.to,
+          subject: parsedEmail.subject,
+          body: parsedEmail.body,
+          cc: String(payload.cc || '').trim(),
+          attachments: Array.isArray(payload.attachments) ? payload.attachments : [],
+          accountEmail: payload.accountEmail || payload.account || '',
+        });
         if (!sendRes.ok) {
           const friendlyErr = sendRes.needsReauth
             ? 'Gmail auto-send requires one-time OAuth permission. Run: node "/Users/justinevans/Desktop/ToDo App/mac-daemon/auth-gmail-send.js"'
@@ -2735,7 +2861,11 @@ async function drainAgentJobs() {
 
     for (const job of queuedJobs || []) {
       // External-send jobs that somehow landed in 'queued' (e.g. a webapp re-run) go back to approval, never auto-run.
-      if (job.job_type === 'social_reply' && !isAutoExecutableWithoutExternalSend(job)) {
+      if (
+        (job.job_type === 'social_reply' && !isAutoExecutableWithoutExternalSend(job)) ||
+        job.job_type === 'report_dispatch' ||
+        job.job_type === 'daily_changelog'
+      ) {
         await supabase
           .from('agent_jobs')
           .update({ status: 'needs_approval', updated_at: new Date().toISOString() })
@@ -2825,4 +2955,5 @@ module.exports = {
   is843fcSponsorProposalBlocked,
   isAutoExecutableWithoutExternalSend,
   stageSlackApprovalCard,
+  executeReportDispatch,
 };

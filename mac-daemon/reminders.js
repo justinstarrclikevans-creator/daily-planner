@@ -1,10 +1,14 @@
-const { exec, execFile } = require('child_process');
+const { execFile } = require('child_process');
 const path = require('path');
+
+// execFile (no shell) with a large buffer: `get_reminders --completed` can emit 4MB+ of JSON,
+// which overflows the 1MB default maxBuffer (ERR_CHILD_PROCESS_STDIO_MAXBUFFER).
+const EXEC_OPTS = { maxBuffer: 32 * 1024 * 1024, timeout: 25000 };
 
 async function getIncompleteReminders() {
     const binPath = path.join(__dirname, 'get_reminders');
     return new Promise((resolve, reject) => {
-        exec(`"${binPath}"`, (error, stdout, stderr) => {
+        execFile(binPath, [], EXEC_OPTS, (error, stdout, stderr) => {
             if (error) {
                 console.error("Swift get_reminders error:", stderr);
                 return resolve([]);
@@ -32,7 +36,7 @@ async function getIncompleteReminders() {
 async function getRecentCompletedReminders() {
     const binPath = path.join(__dirname, 'get_reminders');
     return new Promise((resolve) => {
-        exec(`"${binPath}" --completed`, (error, stdout, stderr) => {
+        execFile(binPath, ["--completed"], EXEC_OPTS, (error, stdout, stderr) => {
             if (error) {
                 console.error("Swift get_reminders --completed error:", stderr);
                 return resolve([]);
@@ -61,7 +65,7 @@ async function getRecentCompletedReminders() {
 async function getAllReminders() {
     const binPath = path.join(__dirname, 'get_reminders');
     return new Promise((resolve) => {
-        exec(`"${binPath}" --all`, (error, stdout, stderr) => {
+        execFile(binPath, ["--all"], EXEC_OPTS, (error, stdout, stderr) => {
             if (error) {
                 console.error("Swift get_reminders --all error:", stderr);
                 return resolve([]);
@@ -90,7 +94,7 @@ async function getAllReminders() {
 async function completeReminder(id) {
     const binPath = path.join(__dirname, 'complete_reminder');
     return new Promise((resolve, reject) => {
-        exec(`"${binPath}" "${id}"`, (error, stdout, stderr) => {
+        execFile(binPath, [String(id)], EXEC_OPTS, (error, stdout, stderr) => {
             if (error) {
                 return resolve({success: false});
             }
@@ -167,7 +171,7 @@ async function moveReminderToSomeday(id, title, notes = "") {
 async function updateReminderNotes(id, notes) {
     const binPath = path.join(__dirname, 'update_reminder_notes');
     return new Promise((resolve, reject) => {
-        exec(`"${binPath}" "${id}" "${notes.replace(/"/g, '\\"')}"`, (error, stdout, stderr) => {
+        execFile(binPath, [String(id), String(notes ?? "")], EXEC_OPTS, (error, stdout, stderr) => {
             if (error) {
                 return resolve({success: false});
             }
@@ -183,7 +187,7 @@ async function updateReminderNotes(id, notes) {
 async function getActivityStatus() {
     const binPath = path.join(__dirname, 'get_activity_status');
     return new Promise((resolve) => {
-        exec(`"${binPath}"`, (error, stdout) => {
+        execFile(binPath, [], EXEC_OPTS, (error, stdout) => {
             if (error) return resolve({ lastAppOpened: 0, lastTaskCompleted: 0, openCount: 0 });
             try {
                 resolve(JSON.parse(stdout.trim()));

@@ -35,7 +35,8 @@ const JUSTIN_HQ_CHANNEL_ID = 'C0CPZMR1B9A';
 const REPORTS_ROOT = '/Users/justinevans/Desktop/Turn90/pipelines/supervision-report/reports';
 const CHANNELS_PATH = path.join(__dirname, 'center-ops-channels.json');
 const OVERRIDES_PATH = path.join(__dirname, 'center-overrides.json');
-const STATE_PATH = path.join(__dirname, 'state.json');
+// MAC_DAEMON_STATE_PATH lets unit tests use a temp state file (never set in the daemon).
+const STATE_PATH = process.env.MAC_DAEMON_STATE_PATH || path.join(__dirname, 'state.json');
 const HITL_FEEDBACK_LOG_PATH =
     '/Users/justinevans/Desktop/Training-Agent/.agents/skills/turn90-synapse-trainer/references/hitl-feedback-log.md';
 const GEMINI_MODEL = 'gemini-3.8-flash';
@@ -437,6 +438,7 @@ const FLAG_CATEGORY_LABELS = {
     missing_cm: 'Missing Case Management session',
     missing_drug_test: 'Missing drug test',
     missing_case_plan: 'Missing Case Plan',
+    incomplete_case_plan: 'Case Plan incomplete (specific fields missing)',
     missing_briefcase: 'Missing / light Briefcase',
     briefcase_pace: 'Briefcase not on pace (Week 4)',
     skillcat_stall: 'SkillCat stalled (0 lessons last 5 days)',
@@ -461,6 +463,7 @@ const FLAG_EMOJI = {
     missing_cm: '🗂️',
     missing_drug_test: '🧪',
     missing_case_plan: '📋',
+    incomplete_case_plan: '📝',
     missing_briefcase: '💼',
     briefcase_pace: '⏳',
     skillcat_stall: '🐢',
@@ -488,7 +491,10 @@ const TITLE_RULES = [
     { re: /missing\s*>?\s*\d+%.*points/i, category: 'missing_points' },
     { re: /missing\s+cm\s+session/i, category: 'missing_cm' },
     { re: /missing\s+drug\s+test/i, category: 'missing_drug_test' },
-    { re: /missing\s+case\s+plan/i, category: 'missing_case_plan' },
+    // "Case Plan Incomplete (Specific Fields Missing)" must match before the missing-case-plan rule.
+    { re: /case\s+plan\s+incomplete/i, category: 'incomplete_case_plan' },
+    { re: /no\s+case\s+plan\s+on\s+file|missing\s+case\s+plan/i, category: 'missing_case_plan' },
+    { re: /bio\s+info\s+incomplete/i, category: 'bio_info_payroll' },
     { re: /missing\s+briefcase/i, category: 'missing_briefcase' },
     { re: /not\s+on\s+pace.*briefcase/i, category: 'briefcase_pace' },
     { re: /no\s+contact\s+in\s+last\s+7\s+days/i, category: 'rn_no_contact' },
@@ -605,18 +611,21 @@ function parseOperationalFlagSections(center, sections, reportDate) {
             .filter(Boolean);
         if (!people.length) continue;
         let severity = 'normal';
-        let note = '';
+        let displayTitle = title;
         if (category === 'missing_cm' || category === 'missing_drug_test') {
-            if (weekday >= 2 && weekday <= 5) {
+            // Mid-week noise reduction: CM sessions / drug tests are due by Friday.
+            if (weekday >= 1 && weekday <= 3) continue; // Mon–Wed: omit from daily Slack cards
+            const isCm = category === 'missing_cm';
+            if (weekday === 4) {
+                displayTitle = isCm ? 'CM session still needed by Friday' : 'Drug test still needed by Friday';
+            } else if (weekday === 5) {
                 severity = 'high';
-                note = 'Tue/Wed+ — still not logged this week.';
-            } else {
-                note = 'Early week — becomes urgent Tue/Wed.';
+                displayTitle = isCm ? 'Missing CM session this week' : 'Missing drug test this week';
             }
         }
         if (HIGH_SEVERITY_INTEGRITY_CATEGORIES.has(category)) severity = 'high';
         const tag = programTag(title);
-        flags.push(makeFlag(center, { idBase: `${category}${tag ? `-${tag}` : ''}`, category, title, people, note, severity }));
+        flags.push(makeFlag(center, { idBase: `${category}${tag ? `-${tag}` : ''}`, category, title: displayTitle, people, severity }));
     }
     return flags;
 }
@@ -677,7 +686,6 @@ function parseDashboardFlags(center, sections, reportDate) {
                     title: 'Bio Info incomplete in Apricot',
                     people,
                     severity: 'normal',
-                    note: 'Update Client Intake / Bio Info fields in Apricot.',
                 })
             );
         }
@@ -970,6 +978,60 @@ function parsePrisonReport(center, md) {
     return flags;
 }
 
+/** Strip redundant prefixes from a person's flag detail ("Case Plan on file (FA1: …) — ", "First Shift — "). */
+function cleanPersonDetail(detail) {
+    let s = String(detail ?? '').trim();
+    for (let i = 0; i < 3; i++) {
+        const next = s
+            .replace(/^Case\s+Plan\s+on\s+file\b(?:\s*\((?:[^()]|\([^()]*\))*\))?\s*—\s*/i, '')
+            .replace(/^(?:First\s+Shift|Reentry\s+Nav(?:igation)?)\s*—\s*/i, '')
+            .trim();
+        if (next === s) break;
+        s = next;
+    }
+    return s;
+}
+
+/**
+ * The Bio Info flag can come from both the FS dashboard "Bio Info" column and the "Bio Info Incomplete in Apricot"
+ * Operational Flags section. Merge them into one card entry per center, keeping the richer (longer) detail per person.
+ */
+function mergeBioInfoFlags(flags) {
+    const bio = flags.filter((f) => f.category === 'bio_info_payroll');
+    if (bio.length < 2) return flags;
+    const primary = bio[0];
+    const byName = new Map();
+    for (const f of bio) {
+        for (const p of f.people) {
+            const key = normName(p.name);
+            const prev = byName.get(key);
+            if (!prev) {
+                byName.set(key, { ...p });
+                continue;
+            }
+            const prevDetail = cleanPersonDetail(prev.detail);
+            const nextDetail = cleanPersonDetail(p.detail);
+            const merged = { ...p, ...prev };
+            merged.detail = nextDetail.length > prevDetail.length ? p.detail : prev.detail;
+            if (!merged.recordId && p.recordId) merged.recordId = p.recordId;
+            byName.set(key, merged);
+        }
+    }
+    const mergedFlag = {
+        ...primary,
+        title: 'Bio Info incomplete in Apricot',
+        people: [...byName.values()],
+        severity: bio.some((f) => f.severity === 'high') ? 'high' : primary.severity,
+        note: '',
+    };
+    const out = [];
+    for (const f of flags) {
+        if (f.category !== 'bio_info_payroll') out.push(f);
+        else if (f === primary) out.push(mergedFlag);
+    }
+    return out;
+}
+
 function dedupeFlagIds(flags) {
     const seen = new Map();
     for (const f of flags) {
@@ -1013,6 +1075,9 @@ function parseCenterReport(center, md, reportDate) {
         if (activeNames.length > 0) flags.push(...parseRelocationFlags(center, sections, activeNames));
         const firstShiftRoster = center.key === 'reentry_nav' ? [] : parseFirstShiftRoster(sections);
         flags.push(...parsePortalCasePlanFlags(center, firstShiftRoster, reportDate));
+        // The 9/9 Gate 1 waitlist wall belongs on the Reentry Nav card only — First Shift center cards omit it.
+        if (FIRST_SHIFT_CENTER_KEYS.includes(center.key)) flags = flags.filter((f) => f.category !== 'waitlist_unready_gate1');
+        flags = mergeBioInfoFlags(flags);
     }
     if (activeNameSet.size > 0) {
         flags = flags
@@ -1265,7 +1330,7 @@ function getUniversalReportContext(reportDate, maxChars = 28000) {
 // ---------------------------------------------------------------------------
 const SECTION_LIMIT = 2900;
 const MAX_FLAGS_PER_CARD = 20; // header + context + 20×(section+actions) + overflow + footer ≤ 50
-const MAX_PEOPLE_SHOWN = 15;
+const MAX_PEOPLE_SHOWN = 6;
 
 function section(text, blockId) {
     const b = { type: 'section', text: { type: 'mrkdwn', text: clip(text, SECTION_LIMIT) || ' ' } };
@@ -1285,13 +1350,25 @@ function btn(text, actionId, value, style) {
     return b;
 }
 
+/** `• *Name* (#id · CM: X) — missing …` */
 function personLine(p) {
-    const bits = [escapeMrkdwn(p.name)];
-    if (p.recordId) bits.push(`#${escapeMrkdwn(p.recordId)}`);
-    if (p.cm) bits.push(`CM: ${escapeMrkdwn(p.cm)}`);
-    let s = bits.join(' · ');
-    if (p.detail) s += ` — _${escapeMrkdwn(clip(p.detail, 220))}_`;
+    const meta = [];
+    if (p.recordId) meta.push(`#${escapeMrkdwn(p.recordId)}`);
+    if (p.cm) meta.push(`CM: ${escapeMrkdwn(p.cm)}`);
+    let s = `*${escapeMrkdwn(p.name)}*${meta.length ? ` (${meta.join(' · ')})` : ''}`;
+    const detail = cleanPersonDetail(p.detail);
+    if (detail) s += ` — ${escapeMrkdwn(clip(detail, 160))}`;
     return `• ${s}`;
+}
+
+/** Compact inline "Who (exact what)" for Roll-Up lines: up to 4 people. */
+function rollupWhoText(people, maxPeople = 4) {
+    const list = Array.isArray(people) ? people : [];
+    const shown = list.slice(0, maxPeople).map((p) => {
+        const detail = cleanPersonDetail(p.detail);
+        return `${p.name}${detail ? ` (${clip(detail, 60)})` : ''}`;
+    });
+    return shown.join(', ') + (list.length > maxPeople ? ` +${list.length - maxPeople} more` : '');
 }
 
 function repeatBadgeText(flag) {
@@ -1315,9 +1392,8 @@ function flagSectionText(flag) {
     const lines = [`${flag.severity === 'high' ? '⚠️ ' : ''}*${emoji} ${escapeMrkdwn(flag.title)}* (${count})`];
     const repeatLine = repeatBadgeText(flag);
     if (repeatLine) lines.push(repeatLine);
-    if (flag.note) lines.push(`_${escapeMrkdwn(flag.note)}_`);
     for (const p of flag.people.slice(0, MAX_PEOPLE_SHOWN)) lines.push(personLine(p));
-    if (count > MAX_PEOPLE_SHOWN) lines.push(`_…plus ${count - MAX_PEOPLE_SHOWN} more (see the full report)._`);
+    if (count > MAX_PEOPLE_SHOWN) lines.push(`_+${count - MAX_PEOPLE_SHOWN} more in the full report._`);
     if (flag.hiddenPeople?.length) lines.push(`_${flag.hiddenPeople.length} corrected by staff and hidden._`);
     return lines.join('\n');
 }
@@ -1377,10 +1453,7 @@ function buildCenterFlagCardBlocks({ center, reportDate, flags, briefcaseSummary
         blocks.push(context(`…plus ${flags.length - MAX_FLAGS_PER_CARD} more flags — see the full supervision report.`));
     }
     blocks.push(
-        context(
-            '💬 Reply in this thread to ask a question, mark something handled, or correct the report. ' +
-                'Factual fixes (discharged, CM held, points entered under X) apply right away; rule/standard changes go to Justin for 1-tap approval.'
-        )
+        context('💬 Reply in thread to ask, mark handled, or correct the report.')
     );
     return blocks.slice(0, 50);
 }
@@ -1450,11 +1523,15 @@ function buildRollupCenterSections({ centersData, channels, dayState, linkChanne
         const status = !c.found ? '_report not found_' : `${c.open.length} open · ${c.resolved.length} handled${fsSnippet}${sent ? ' · 📨 dispatched' : ''}`;
         const top = c.open
             .slice(0, 5)
-            .map(
-                (f) =>
-                    `   ${f.severity === 'high' ? '⚠️' : '•'} ${escapeMrkdwn(f.label)} (${f.people.length})` +
+            .map((f) => {
+                // Compact "Who (exact what)": e.g. "• Bio Info incomplete in Apricot (1): Willie Brown (Missing: SSN)"
+                const who = rollupWhoText(f.people);
+                const line = clip(`${f.label} (${f.people.length})${who ? `: ${who}` : ''}`, 160);
+                return (
+                    `   ${f.severity === 'high' ? '⚠️' : '•'} ${escapeMrkdwn(line)}` +
                     (f.priorHandledButUnfixed || f.repeatDays >= 3 ? ` · 🔁 Day ${f.repeatDays}` : '')
-            )
+                );
+            })
             .join('\n');
         const resolvedLines = c.resolved
             .slice(0, 3)
@@ -1699,14 +1776,20 @@ function buildCenterEvalBlocks(job, stripScoresFn) {
 
 /**
  * Post each center's open flag card (+ center-scoped classroom eval) to its #t90-*-ops channel.
- * Idempotent per center per reportDate. Accepts auto=true for scheduled morning runs. Returns { posted, skipped, errors }.
+ * Idempotent per center per reportDate. auto=true is used by the approved 1-tap report_dispatch job.
+ * Optional centers: array of center keys (or labels) to limit the dispatch; includeClassroomEvals=false skips evals.
+ * Returns { posted, skipped, errors }.
  */
-async function dispatchCenterFlags({ slackClient, reportDate, userId = JUSTIN_USER_ID, stripScoresFn = null, auto = false }) {
+async function dispatchCenterFlags({ slackClient, reportDate, userId = JUSTIN_USER_ID, stripScoresFn = null, auto = false, centers = null, includeClassroomEvals = true }) {
     if (!slackClient) throw new Error('dispatchCenterFlags requires slackClient');
     if (!auto && userId !== JUSTIN_USER_ID) throw new Error('Only Justin can dispatch center flags.');
     const channels = readCenterChannels();
     const result = { posted: [], skipped: [], errors: [] };
+    const wanted = Array.isArray(centers)
+        ? new Set(centers.map((c) => String(c).trim().toLowerCase()))
+        : null;
     for (const center of CENTERS) {
+        if (wanted && !wanted.has(center.key) && !wanted.has(center.label.toLowerCase())) continue;
         const ch = channels[center.key];
         if (!ch?.channelId) {
             result.errors.push(`${center.label}: channel not provisioned`);
@@ -1736,7 +1819,7 @@ async function dispatchCenterFlags({ slackClient, reportDate, userId = JUSTIN_US
             });
             result.posted.push(center.label);
 
-            for (const job of await fetchCenterEvalJobs(center)) {
+            for (const job of includeClassroomEvals === false ? [] : await fetchCenterEvalJobs(center)) {
                 const evalRes = await slackClient.chat.postMessage({
                     channel: ch.channelId,
                     text: `🎓 ${job.title || 'Classroom Feedback'}`,

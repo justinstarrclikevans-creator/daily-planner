@@ -159,6 +159,57 @@ function shouldSkipEmail({ from = '', subject = '', snippet = '', labelIds = [],
     return { skip: false, reason: null };
 }
 
+function decodeBase64Url(data) {
+    try {
+        return Buffer.from(String(data || '').replace(/-/g, '+').replace(/_/g, '/'), 'base64').toString('utf8');
+    } catch (e) {
+        return '';
+    }
+}
+
+/** Plain-text body excerpt (text/plain preferred, tag-stripped text/html fallback), whitespace-collapsed, capped. */
+function extractEmailBodyExcerpt(payload, maxChars = 800) {
+    let plain = '';
+    let html = '';
+    const walk = (part, depth = 0) => {
+        if (!part || depth > 8) return;
+        const mime = String(part.mimeType || '').toLowerCase();
+        const data = part.body && part.body.data;
+        if (data && mime === 'text/plain' && !plain) plain = decodeBase64Url(data);
+        else if (data && mime === 'text/html' && !html) html = decodeBase64Url(data);
+        for (const child of part.parts || []) walk(child, depth + 1);
+    };
+    walk(payload);
+    let text = plain;
+    if (!text.trim() && html) {
+        text = html
+            .replace(/<(script|style)[^>]*>[\s\S]*?<\/\1>/gi, ' ')
+            .replace(/<[^>]+>/g, ' ')
+            .replace(/&nbsp;/gi, ' ')
+            .replace(/&amp;/gi, '&')
+            .replace(/&lt;/gi, '<')
+            .replace(/&gt;/gi, '>')
+            .replace(/&#39;|&apos;/gi, "'")
+            .replace(/&quot;/gi, '"');
+    }
+    text = String(text || '').replace(/\s+/g, ' ').trim();
+    return text.length > maxChars ? `${text.slice(0, maxChars)}…` : text;
+}
+
+/** e.g. "Dec 18, 2026 11:05 AM ET" (America/New_York). */
+function formatEmailDateEt(ms) {
+    const n = Number(ms);
+    if (!Number.isFinite(n) || n <= 0) return '';
+    try {
+        const d = new Date(n);
+        const date = d.toLocaleDateString('en-US', { timeZone: 'America/New_York', month: 'short', day: 'numeric', year: 'numeric' });
+        const time = d.toLocaleTimeString('en-US', { timeZone: 'America/New_York', hour: 'numeric', minute: '2-digit' });
+        return `${date} ${time} ET`;
+    } catch (e) {
+        return '';
+    }
+}
+
 async function getRecentEmails(sinceMap = {}) {
     const auths = await getAllGoogleAuths();
     if (auths.length === 0) return [];
@@ -203,6 +254,8 @@ async function getRecentEmails(sinceMap = {}) {
                     subject, 
                     from, 
                     snippet,
+                    bodyExcerpt: extractEmailBodyExcerpt(payload, 800),
+                    dateEt: formatEmailDateEt(timestamp),
                     timestamp: timestamp,
                     account: authObj.account
                 });
@@ -507,7 +560,40 @@ function sanitizeHeaderValue(val) {
     return String(val || '').replace(/[\r\n]+/g, ' ').trim();
 }
 
-function buildRawEmailMessage({ to, subject, body, cc, bcc, replyTo, inReplyTo, references }) {
+function wrapBase64(b64, width = 76) {
+    const out = [];
+    for (let i = 0; i < b64.length; i += width) out.push(b64.slice(i, i + width));
+    return out.join('\r\n');
+}
+
+/** RFC 2047 encoded-word for non-ASCII filenames/subjects; plain ASCII passes through unchanged. */
+function encodeMimeWord(val) {
+    const s = sanitizeHeaderValue(val);
+    // eslint-disable-next-line no-control-regex
+    if (/^[\x20-\x7e]*$/.test(s)) return s;
+    return `=?UTF-8?B?${Buffer.from(s, 'utf8').toString('base64')}?=`;
+}
+
+/**
+ * Normalize [{ filePath, filename, mimeType }] → readable attachments. Missing files throw so an approved
+ * email never silently goes out without the receipt/attachment Justin approved.
+ */
+function loadEmailAttachments(attachments) {
+    if (!Array.isArray(attachments) || attachments.length === 0) return [];
+    return attachments
+        .filter((a) => a && String(a.filePath || '').trim())
+        .map((a) => {
+            const filePath = String(a.filePath).trim();
+            if (!fs.existsSync(filePath)) throw new Error(`Email attachment not found: ${filePath}`);
+            return {
+                filename: sanitizeHeaderValue(a.filename || path.basename(filePath)).replace(/"/g, "'"),
+                mimeType: sanitizeHeaderValue(a.mimeType || 'application/octet-stream'),
+                content: fs.readFileSync(filePath),
+            };
+        });
+}
+
+function buildRawEmailMessage({ to, subject, body, cc, bcc, replyTo, inReplyTo, references, attachments }) {
     const cleanTo = sanitizeHeaderValue(to);
     const cleanSubject = sanitizeHeaderValue(subject);
     if (!cleanTo) throw new Error('Recipient email ("to") is required.');
@@ -523,10 +609,40 @@ function buildRawEmailMessage({ to, subject, body, cc, bcc, replyTo, inReplyTo, 
     if (inReplyTo && sanitizeHeaderValue(inReplyTo)) headers.push(`In-Reply-To: ${sanitizeHeaderValue(inReplyTo)}`);
     if (references && sanitizeHeaderValue(references)) headers.push(`References: ${sanitizeHeaderValue(references)}`);
     headers.push('MIME-Version: 1.0');
-    headers.push('Content-Type: text/plain; charset="UTF-8"');
 
     const normalizedBody = String(body || '').replace(/\r?\n/g, '\r\n');
-    const mime = `${headers.join('\r\n')}\r\n\r\n${normalizedBody}`;
+    const files = loadEmailAttachments(attachments);
+    let mime;
+    if (files.length === 0) {
+        headers.push('Content-Type: text/plain; charset="UTF-8"');
+        mime = `${headers.join('\r\n')}\r\n\r\n${normalizedBody}`;
+    } else {
+        const boundary = `----=_mac_daemon_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+        headers.push(`Content-Type: multipart/mixed; boundary="${boundary}"`);
+        const parts = [
+            [
+                `--${boundary}`,
+                'Content-Type: text/plain; charset="UTF-8"',
+                'Content-Transfer-Encoding: base64',
+                '',
+                wrapBase64(Buffer.from(normalizedBody, 'utf8').toString('base64')),
+            ].join('\r\n'),
+        ];
+        for (const f of files) {
+            const name = encodeMimeWord(f.filename);
+            parts.push(
+                [
+                    `--${boundary}`,
+                    `Content-Type: ${f.mimeType}; name="${name}"`,
+                    `Content-Disposition: attachment; filename="${name}"`,
+                    'Content-Transfer-Encoding: base64',
+                    '',
+                    wrapBase64(f.content.toString('base64')),
+                ].join('\r\n')
+            );
+        }
+        mime = `${headers.join('\r\n')}\r\n\r\nThis is a multi-part message in MIME format.\r\n\r\n${parts.join('\r\n')}\r\n--${boundary}--\r\n`;
+    }
 
     return Buffer.from(mime, 'utf8')
         .toString('base64')
@@ -535,14 +651,91 @@ function buildRawEmailMessage({ to, subject, body, cc, bcc, replyTo, inReplyTo, 
         .replace(/=+$/, '');
 }
 
-async function sendGmailEmail({ to, subject, body, cc, bcc, replyTo, inReplyTo, references, threadId }) {
+const gmailSendProfileEmailCache = new Map(); // tokenFile → lowercased Gmail address ('' = unknown)
+
+/** Send-capable token files, priority order first, then any other token_N.json. */
+function listGmailSendTokenFiles() {
+    let extra = [];
     try {
-        const { client: gmail, tokenFile, needsReauth, error } = getGmailSendClient();
+        extra = fs.readdirSync(__dirname).filter((f) => /^token(_\d+)?\.json$/.test(f) && !GMAIL_SEND_TOKEN_PRIORITY.includes(f));
+    } catch {
+        /* ignore */
+    }
+    return [...GMAIL_SEND_TOKEN_PRIORITY, ...extra].filter((f) => {
+        try {
+            return tokenHasSendScope(JSON.parse(fs.readFileSync(path.join(__dirname, f), 'utf8')));
+        } catch {
+            return false;
+        }
+    });
+}
+
+/**
+ * Find a gmail.send-capable client whose Gmail profile matches accountEmail
+ * (token.json / token_2.json / token_3.json / token_gmail_send.json …). Returns null if none matches.
+ */
+async function getGmailSendClientForAccount(accountEmail) {
+    const target = String(accountEmail || '').trim().toLowerCase();
+    if (!target) return null;
+    const credPath = path.join(__dirname, 'credentials.json');
+    if (!fs.existsSync(credPath)) return null;
+    let installed;
+    try {
+        installed = JSON.parse(fs.readFileSync(credPath, 'utf8')).installed;
+    } catch {
+        return null;
+    }
+    const { client_secret, client_id, redirect_uris } = installed || {};
+    for (const tokenFile of listGmailSendTokenFiles()) {
+        try {
+            const token = JSON.parse(fs.readFileSync(path.join(__dirname, tokenFile), 'utf8'));
+            const auth = new OAuth2Client(client_id, client_secret, redirect_uris?.[0]);
+            auth.setCredentials(token);
+            const gmail = getGmailClient({ version: 'v1', auth });
+            let email = gmailSendProfileEmailCache.get(tokenFile);
+            if (email === undefined) {
+                email = String(token.email || token.account || '').trim().toLowerCase();
+                if (!email) {
+                    try {
+                        const profile = await gmail.users.getProfile({ userId: 'me' });
+                        email = String(profile.data?.emailAddress || '').toLowerCase();
+                    } catch {
+                        email = ''; // send-only tokens can't read the profile
+                    }
+                }
+                gmailSendProfileEmailCache.set(tokenFile, email);
+            }
+            if (email && email === target) return { client: gmail, tokenFile, email };
+        } catch {
+            /* try next token */
+        }
+    }
+    return null;
+}
+
+async function sendGmailEmail({ to, subject, body, cc, bcc, replyTo, inReplyTo, references, threadId, attachments, accountEmail }) {
+    try {
+        let gmail = null;
+        let tokenFile = null;
+        let fromAccount = '';
+        if (accountEmail) {
+            const match = await getGmailSendClientForAccount(accountEmail);
+            if (match) {
+                gmail = match.client;
+                tokenFile = match.tokenFile;
+                fromAccount = match.email;
+            }
+        }
         if (!gmail) {
-            return { ok: false, needsReauth: Boolean(needsReauth), error };
+            const fallback = getGmailSendClient();
+            if (!fallback.client) {
+                return { ok: false, needsReauth: Boolean(fallback.needsReauth), error: fallback.error };
+            }
+            gmail = fallback.client;
+            tokenFile = fallback.tokenFile;
         }
 
-        const raw = buildRawEmailMessage({ to, subject, body, cc, bcc, replyTo, inReplyTo, references });
+        const raw = buildRawEmailMessage({ to, subject, body, cc, bcc, replyTo, inReplyTo, references, attachments });
         const cleanThreadId = threadId ? String(threadId).trim() : '';
         const res = await gmail.users.messages.send({
             userId: 'me',
@@ -553,7 +746,10 @@ async function sendGmailEmail({ to, subject, body, cc, bcc, replyTo, inReplyTo, 
             ok: true,
             messageId: res.data?.id || null,
             threadId: res.data?.threadId || null,
-            tokenFile
+            tokenFile,
+            ...(fromAccount ? { fromAccount } : {}),
+            ...(accountEmail && !fromAccount ? { accountFallback: true } : {}),
+            attachmentCount: Array.isArray(attachments) ? attachments.length : 0
         };
     } catch (e) {
         const msg = e?.message || String(e);
@@ -799,6 +995,8 @@ async function createTurn90CalendarEvent({
 
 module.exports = {
     getAllGoogleAuths,
+    extractEmailBodyExcerpt,
+    formatEmailDateEt,
     getRecentEmails,
     shouldSkipEmail,
     getTodaysCalendarEvents,
@@ -812,5 +1010,6 @@ module.exports = {
     hasGmailSendScope,
     buildRawEmailMessage,
     sendGmailEmail,
+    getGmailSendClientForAccount,
     getTurn90GmailClient
 };

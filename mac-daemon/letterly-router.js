@@ -91,6 +91,18 @@ async function insertAgentJob(row) {
  * Stage all of a recording's suggested to-dos as ONE 'needs_approval' agent job (1-tap approval in
  * Slack HQ / AI CEO). Nothing is added to Reminders until Justin approves.
  */
+/** e.g. "Dec 18, 2026, 9:42 AM ET" — empty string if the timestamp is unparseable. */
+function formatRecordedAtEt(value) {
+    let d = value instanceof Date ? value : null;
+    if (!d) {
+        const n = Number(value);
+        // Letterly timestamps may be epoch seconds, epoch ms, or ISO strings.
+        d = Number.isFinite(n) && String(value).trim() !== '' ? new Date(n < 1e12 ? n * 1000 : n) : new Date(String(value || ''));
+    }
+    if (Number.isNaN(d.getTime())) return '';
+    return `${d.toLocaleString('en-US', { timeZone: 'America/New_York', month: 'short', day: 'numeric', year: 'numeric', hour: 'numeric', minute: '2-digit' })} ET`;
+}
+
 async function stageLetterlyTodoProposals(taskItems, note, ctx) {
     const seen = new Set();
     const filtered = [];
@@ -120,6 +132,7 @@ async function stageLetterlyTodoProposals(taskItems, note, ctx) {
         output_payload: {
             letterlyNoteId: String(note.id),
             recordingTitle: String(note.title || 'Letterly #' + note.id),
+            recordedAtEt: formatRecordedAtEt(note.timestamp || note.created_at || new Date()),
             proposedTasks: filtered.map((t, i) => ({
                 id: 'lt-' + (i + 1),
                 title: t.title,

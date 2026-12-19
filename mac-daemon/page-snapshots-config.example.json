@@ -1,0 +1,26 @@
+{
+  "_comment": "Copy to page-snapshots-config.json (gitignored). expectSelector = a CSS selector that only exists when logged in (strongest signal). loginUrlPatterns = extra URL fragments that mean 'bounced to login'. fullPage captures up to maxFullPageHeight px.",
+  "retentionDays": 14,
+  "keepPerTarget": 60,
+  "jpegQuality": 65,
+  "viewport": { "width": 1440, "height": 900 },
+  "targets": [
+    {
+      "id": "trello-board",
+      "label": "Trello — Today board",
+      "url": "https://trello.com/u/me/boards",
+      "expectSelector": "[data-testid='header-member-menu-button']",
+      "loginUrlPatterns": ["trello.com/login", "id.atlassian.com"],
+      "fullPage": false,
+      "waitMs": 3000
+    },
+    {
+      "id": "gmail-inbox",
+      "label": "Gmail — Turn90 inbox",
+      "url": "https://mail.google.com/mail/u/0/#inbox",
+      "expectSelector": "div[role='main']",
+      "waitMs": 4000,
+      "enabled": false
+    }
+  ]
+}

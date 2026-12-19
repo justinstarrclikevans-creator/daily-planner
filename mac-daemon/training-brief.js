@@ -508,9 +508,16 @@ const BASE_GROUNDING_RULES = `GROUNDING RULES (non-negotiable):
 - Be specific and practical; reference what actually happened.
 - PLAIN INFORMATION ONLY: Never output code blocks, backticks, JSON, database/table names, eval IDs, or file paths. Write in clear everyday English. This applies to the written brief and check-in text itself; the required structured response format is still used. Keep verbatim quotes with their [MM:SS] timestamps exactly as they appear in the source.`;
 
-/** Grounding rules + Justin's saved supervisor coaching rules (re-read on every brief so new rules apply immediately). */
+/** 2026-12-17 supervisor calibration for classroom facilitation coaching (talk-time, MI probes, skill-step coaching). */
+const FACILITATION_CALIBRATION_RULES = `
+CLASSROOM FACILITATION CALIBRATION (non-negotiable):
+- 50/50 NON-VIDEO TALK-TIME: The talk-time target is 50% Facilitator / 50% Participants measured ONLY on live human speech. NEVER count curriculum video audio (e.g., Amy's instructional videos) as facilitator talk-time. Facilitators are required to read scripted workbook passages and scenarios aloud — NEVER call scripted delivery "monologuing", "lecturing" or "talking too much". Only flag talk-time when non-video facilitator speech clearly exceeds ~55%, and then coach toward short reflective listening statements.
+- MI PROBES & CLARIFYING QUESTIONS ARE ALLOWED: Probing characterizations or clarifying questions that test a point and invite the participant or group to clarify or push back (e.g., characterizing a case-study character's reaction and asking "right?", or a neutral question about details) are valid Motivational Interviewing probes and pivots back to the group. NEVER flag them as "debating", "correcting participant comments" or "failing to pivot". Only coach question phrasing when a real-life probe was harsh or accusatory instead of open and neutral.
+- SKILL-STEP COACHING IS ALLOWED: Facilitators SHOULD directly coach and correct how participants follow the concrete steps of a CBT skill, thinking report or worksheet. NEVER flag skill-step procedural corrections as "debating", "overdirecting" or "rigid correction". (Do still affirm a participant's recall of another positive CBT tool, like Stop & Think, before redirecting to today's target skill.)`;
+
+/** Grounding rules + calibration + Justin's saved supervisor coaching rules (re-read on every brief so new rules apply immediately). */
 function groundingRules() {
-    return `${BASE_GROUNDING_RULES}${coachingRulesPromptBlock()}`;
+    return `${BASE_GROUNDING_RULES}${FACILITATION_CALIBRATION_RULES}${coachingRulesPromptBlock()}`;
 }
 
 const CHECKIN_INSTRUCTIONS = `Also propose 1-3 OPTIONAL Slack coaching check-ins to specific staff mentioned in the data, written in Justin's supportive, direct voice (first person, short, specific, no exclamation points, no scores).
@@ -536,7 +543,7 @@ const CM_SECTIONS = `## Case Management & Briefcase Trends
 (which of the 9 Briefcase/Apricot waitlist items are being missed or done well)`;
 
 const AM_PM_ROLEPLAY_RULE =
-    "TURN90 DAILY SCHEDULE RULE (AM vs. PM ROLE-PLAYS): Morning (9:00–10:30 AM, Q1 CBT Core) covers homework review and core CBT lesson instruction — role-plays are NOT scheduled in the Morning block. Role-plays belong to Afternoon (2:00–3:00 PM, Q3 Workplace Success). NEVER write 'Roleplays did not happen' or criticize missing/skipped role-plays for a Morning (AM) session or on a day where no Afternoon (PM) session was uploaded! Only flag missing role-plays when an Afternoon (PM) session is present and lacked role-plays.";
+    "ROLE-PLAY DISCERNMENT RULE (AM & PM): Many Turn90 classroom sessions — both Morning (Q1 CBT Core) and Afternoon (Q3 Workplace Success) — do NOT include role-plays. NEVER write 'Roleplays did not happen' or criticize missing/skipped role-plays for ANY session, Morning or Afternoon, unless the source evaluation's coaching feedback or summary explicitly flags that the lesson scheduled a behavioral role-play and the facilitator skipped it.";
 
 /** True when a line complains that role-plays did not happen / were skipped / missing / compressed. */
 function isMissingRoleplayComplaint(line) {
@@ -546,12 +553,30 @@ function isMissingRoleplayComplaint(line) {
 }
 
 /**
- * Deterministic post-filter: when only Morning (AM) sessions are present (no PM upload), remove any bullet under a
- * "Don'ts" heading that complains role-plays did not happen / were skipped / were missing. Role-plays are a PM block.
+ * True when source evaluation text (coachingFeedback / summary) explicitly flags a SCHEDULED role-play that was skipped
+ * (e.g. "the lesson scheduled a role-play but the facilitator skipped it"). Generic "no role-plays" remarks do not count.
  */
-function stripAmOnlyRoleplayDonts(markdown, { hasAm = false, hasPm = false } = {}) {
+function sourceFlagsSkippedScheduledRoleplay(sourceText) {
+    const chunks = String(sourceText || '')
+        .split(/\n|(?<=[.!?])\s+/)
+        .map((c) => c.trim())
+        .filter(Boolean);
+    return chunks.some(
+        (c) =>
+            isMissingRoleplayComplaint(c) &&
+            /\b(?:scheduled|planned|announced|assigned|expected|called\s+for|required|was\s+supposed\s+to|ran\s+out\s+of\s+time)\b/i.test(c) &&
+            !/\b(?:not|no|never)\s+(?:been\s+)?(?:scheduled|planned|expected|assigned|required)\b|\bunscheduled\b/i.test(c)
+    );
+}
+
+/**
+ * Deterministic post-filter: remove any bullet under a "Don'ts" / "How to Improve" heading that complains role-plays did
+ * not happen / were skipped / were missing — for AM AND PM sessions — unless the source evaluation's coachingFeedback /
+ * summary (sourceText) explicitly flagged a skipped scheduled role-play.
+ */
+function stripUnscheduledRoleplayDonts(markdown, { sourceText = '' } = {}) {
     const text = String(markdown || '');
-    if (!hasAm || hasPm || !text) return text;
+    if (!text || sourceFlagsSkippedScheduledRoleplay(sourceText)) return text;
     const lines = text.split('\n');
     const out = [];
     let inDonts = false;
@@ -561,17 +586,18 @@ function stripAmOnlyRoleplayDonts(markdown, { hasAm = false, hasPm = false } = {
     const isHeading = (l) => /^\s*#{1,6}\s/.test(l) || /^\s*\*\*[^*]+\*\*:?\s*$/.test(l);
     const closeSection = () => {
         if (inDonts && removedInSection > 0 && keptInSection === 0 && dontsHeaderIdx >= 0) {
-            out.splice(dontsHeaderIdx + 1, 0, '- No role-play concerns — Morning Q1 CBT Core block (role-plays are scheduled for the PM block)');
+            out.splice(dontsHeaderIdx + 1, 0, '- No major flags today.');
         }
         inDonts = false;
         dontsHeaderIdx = -1;
         keptInSection = 0;
         removedInSection = 0;
     };
+    const isImproveHeading = (l) => /don[’']ts|how\s+to\s+improve|needs\s+work/i.test(l);
     for (const line of lines) {
-        if (isHeading(line) || (/don[’']ts/i.test(line) && /^\s*(?:#|\*\*)/.test(line))) {
+        if (isHeading(line) || (isImproveHeading(line) && /^\s*(?:#|\*\*)/.test(line))) {
             closeSection();
-            if (/don[’']ts/i.test(line)) {
+            if (isImproveHeading(line)) {
                 inDonts = true;
                 dontsHeaderIdx = out.length;
             }
@@ -614,20 +640,16 @@ FORMAT "briefMarkdown" EXACTLY with this structure (keep the first four lines ve
 - **Morning (AM):** ${amLine}
 - **Afternoon (PM):** ${pmLine}
 
-## Overview
-(2-3 plain-English sentences summarizing both classes)
+## What Went Well
+- (max 2–3 short plain-English bullets, 1 line each)
 
-## Do's (What Went Well)
-- (short, simple plain-English statements — 1 line each)
+## How to Improve
+- (max 1–2 short plain-English bullets, 1 line each — or exactly "- No major flags today." if clean)
 
-## Don'ts (What Needs Work)
-- (short, simple plain-English statements — 1 line each)
+Use ONLY the header lines and the two sections above — no Overview, no Quick Coaching Focus, no other sections.
 
-## Quick Coaching Focus for Today
-(1 short sentence)
-
-STYLE RULES FOR DO'S AND DON'TS:
-- Write each Do and Don't as a single short, plain statement (roughly 4–12 words) naming what happened directly — e.g., "Diyoung spoke too much", "Roleplays did not happen in PM class", "Facilitator used confusing questions", "Facilitator did not pivot to group".
+STYLE RULES FOR WHAT WENT WELL / HOW TO IMPROVE:
+- Write each bullet as a single short, plain statement (roughly 4–12 words) naming what happened directly — e.g., "Used reflective statements after participant shares", "Facilitator used confusing questions", "Facilitator did not pivot to group".
 - Do NOT include quotes, [MM:SS] timestamps, multi-sentence explanations, or specific dialogue examples.
 - Ground every bullet strictly in the evaluations below: evaluate Neutrality / Group Pivot, Script Adherence, SYNAPSE Core Practices, Pro-Social Modeling (Classroom Facilitation vs. Role-Play), and Facilitator Talk-Time when evidenced; never invent issues.
 - ${AM_PM_ROLEPLAY_RULE}
@@ -832,6 +854,8 @@ async function synthesizeFullDayFeedback(sorted) {
     const hasAm = sessions.some((s) => s.shift === 'AM');
     const hasPm = sessions.some((s) => s.shift === 'PM');
     const isMulti = sessions.length > 1;
+    // Source evaluation text — the only thing that can justify a skipped-role-play critique.
+    const roleplaySourceText = sessions.map((sess) => `${sess.summary}\n${sess.coachingFeedback}`).join('\n');
     const taskLead = isMulti
         ? 'Combine all classes taught by this facilitator on this date into ONE unified full-day coaching overview.'
         : 'Summarize this class evaluation into ONE concise coaching overview.';
@@ -852,7 +876,7 @@ OUTPUT:
   - (short, simple plain-English statements — 1 line each)
 
   **Don'ts (What Needs Work):**
-  - (short, simple plain-English statements — 1 line each, e.g., "Diyoung spoke too much", "Roleplays did not happen in PM class", "Facilitator used confusing questions", "Facilitator did not pivot to group")
+  - (short, simple plain-English statements — 1 line each, e.g., "Facilitator used confusing questions", "Facilitator did not pivot to group")
 - Keep every bullet to one short, plain statement (roughly 4-12 words). Do NOT include transcript quotes, [MM:SS] timestamps, specific examples, multi-sentence explanations, or "Try Asking This Next Time" scripts.
 
 SOURCE SESSIONS (${sessions.length}):
@@ -879,9 +903,9 @@ ${sess.coachingFeedback || '(none)'}`
         });
         const parsed = tryParseObject(response.text || '') || {};
         const summary = scrubClassroomScores(stripScores(String(parsed.summary || ''))).trim();
-        const coachingFeedback = stripAmOnlyRoleplayDonts(
+        const coachingFeedback = stripUnscheduledRoleplayDonts(
             scrubClassroomScores(stripScores(String(parsed.coachingFeedback || ''))).trim(),
-            { hasAm, hasPm }
+            { sourceText: roleplaySourceText }
         );
         if (summary && coachingFeedback && timestampsGrounded(`${summary}\n${coachingFeedback}`, sessions)) {
             return { summary, coachingFeedback };
@@ -891,7 +915,7 @@ ${sess.coachingFeedback || '(none)'}`
         console.error('[Training Brief] Full-day synthesis failed — using deterministic merge:', e.message);
     }
     const fallback = deterministicFullDayFeedback(sessions);
-    return { ...fallback, coachingFeedback: stripAmOnlyRoleplayDonts(fallback.coachingFeedback, { hasAm, hasPm }) };
+    return { ...fallback, coachingFeedback: stripUnscheduledRoleplayDonts(fallback.coachingFeedback, { sourceText: roleplaySourceText }) };
 }
 
 /**
@@ -1005,6 +1029,8 @@ async function generateDailyTrainingBrief({
     };
     // One card per facilitator per center per day (AM + PM classes merged into a single full-day evaluation).
     const rawClassroomCount = classroom.rows.length;
+    // Raw per-session summary + coachingFeedback (pre-merge): a skipped-role-play critique must be grounded here.
+    const rawRoleplaySourceText = classroom.rows.map((r) => `${r.summary || ''}\n${r.coachingFeedback || ''}`).join('\n');
     if (scope !== 'case_management' && classroom.rows.length > 0) {
         classroom.rows = await combineClassroomRowsByFacilitatorDay(classroom.rows);
     }
@@ -1092,10 +1118,7 @@ async function generateDailyTrainingBrief({
 
     briefMarkdown = scrubClassroomScores(briefMarkdown);
     if (scope === 'classroom_center') {
-        briefMarkdown = stripAmOnlyRoleplayDonts(briefMarkdown, {
-            hasAm: shiftCoverage.amCount > 0,
-            hasPm: shiftCoverage.pmCount > 0,
-        });
+        briefMarkdown = stripUnscheduledRoleplayDonts(briefMarkdown, { sourceText: rawRoleplaySourceText });
     }
 
     const built = buildHitlItems(classroom.rows, caseMgmt.rows, HITL_ITEM_LIMIT);
@@ -1223,7 +1246,8 @@ module.exports = {
         combineClassroomRowsByFacilitatorDay,
         detectShiftLabel,
         extractModuleLabel,
-        stripAmOnlyRoleplayDonts,
+        stripUnscheduledRoleplayDonts,
+        sourceFlagsSkippedScheduledRoleplay,
         isMissingRoleplayComplaint,
         AM_PM_ROLEPLAY_RULE,
         isPrisonProgramLocation,

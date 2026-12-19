@@ -20,6 +20,24 @@ async function downloadSlackCanvasText(url) {
     }
 }
 
+/** Exact Eastern date/time label for a Slack epoch-seconds timestamp, e.g. "Dec 18, 2026, 11:05 AM ET". */
+function formatSlackDateEt(epochSeconds) {
+    const ms = Number(epochSeconds) * 1000;
+    if (!Number.isFinite(ms) || ms <= 0) return '';
+    try {
+        return `${new Date(ms).toLocaleString('en-US', {
+            timeZone: 'America/New_York',
+            month: 'short',
+            day: 'numeric',
+            year: 'numeric',
+            hour: 'numeric',
+            minute: '2-digit',
+        })} ET`;
+    } catch (e) {
+        return '';
+    }
+}
+
 async function getRecentSlackMessages(sinceTimestamp) {
     if (!process.env.SLACK_USER_TOKEN) {
         console.error("Missing SLACK_USER_TOKEN");
@@ -191,7 +209,8 @@ async function getRecentSlackMessages(sinceTimestamp) {
         console.error("[Slack] Error checking conversations:", dmErr.message);
     }
     
-    return messages;
+    // Exact Eastern date/time on every item so extractTodos can cite precise sources.
+    return messages.map((m) => ({ ...m, dateEt: formatSlackDateEt(m.timestamp) }));
 }
 
 async function sendSlackDM(text) {
