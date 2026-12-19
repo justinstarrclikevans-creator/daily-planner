@@ -58,6 +58,7 @@ const MAX_SOCIAL_EDIT_POSTS = 6;
 const LETTERLY_PROPOSALS_MAX_ITEMS = 12; // 1 header + 12×2 + overflow + bulk + status ≤ MESSAGE_BLOCK_LIMIT
 
 let web = null;
+const getHqWebClient = () => web;
 let socket = null;
 let started = false;
 let hqChannelId = null;
@@ -99,13 +100,17 @@ const lazy = {
     centerOps: () => require('./center-ops'),
     remio: () => require('./remio-vault'),
     firstShiftRoster: () => require('./first-shift-roster'),
+    mondayPaySignoff: () => require('./monday-pay-signoff'),
     curriculumPrintReminder: () => require('./curriculum-print-reminder'),
     preOrientationCheck: () => require('./pre-orientation-check'),
     programExitAlerts: () => require('./program-exit-alerts'),
+    reportApproval: () => require('./report-approval'),
+    dailyChangelog: () => require('./daily-changelog'),
 };
 
 const FS_ROSTER_CENTER_KEYS = new Set(['charleston', 'columbia', 'spartanburg']);
 const FS_ROSTER_TRIGGER_RE = /^(?:friday\s+(?:form|roster)|roster(?:\s+form|\s+changes)?|new\s+participant(?:\s+form)?|skillcat\s+form)$/i;
+const FS_PAY_SIGNOFF_TRIGGER_RE = /^(?:monday|pay)\s+sign[\s-]?off$/i;
 
 // ---------------------------------------------------------------------------
 // Small helpers
@@ -1530,7 +1535,7 @@ async function handleLetterlyTaskAction(body, action) {
                 try {
                     const row = await createTask({
                         title: item.title,
-                        description: 'Verbatim (Letterly): "' + item.verbatimQuote + '"\n[Letterly #' + (payload.letterlyNoteId || '') + ']',
+                        description: `Source: Letterly Voice Note "${payload.recordingTitle || `Letterly #${payload.letterlyNoteId || ''}`}"${payload.recordedAtEt ? ` (${payload.recordedAtEt})` : ''} [Letterly #${payload.letterlyNoteId || ''}]\nYour Verbatim Words: "${String(item.verbatimQuote || '').trim()}"`,
                     });
                     item.status = 'added';
                     item.taskId = row.id;
@@ -2215,6 +2220,9 @@ async function handleCenterThreadReply(event, text, channelCenter, thread = null
     const co = lazy.centerOps();
     const ct = thread || co.findCenterThread(event.channel, event.thread_ts);
     const botMentioned = String(event.text || '').includes(`<@${co.BOT_USER_ID}>`);
+    const otherHumanMentioned = [...String(event.text || '').matchAll(/<@(U[A-Z0-9]+)>/g)].some((m) => m[1] !== co.BOT_USER_ID);
+    // Human-to-human @mentions in ops threads are never hijacked by the bot.
+    if (otherHumanMentioned && !botMentioned) return false;
     if (!ct && !botMentioned) return false; // staff side-conversations stay untouched
     const center = ct?.centerKey ? co.getCenter(ct.centerKey) : channelCenter || null;
     const reportDate = ct?.reportDate || co.findLatestReportDate();
@@ -2331,15 +2339,34 @@ async function handleDispatchCenterFlags(body, action) {
     const co = lazy.centerOps();
     const reportDate = action.value || co.findLatestReportDate();
     if (!reportDate) return;
+    // Justin's button tap IS the approval: post Master Ops too, then close the matching Trello 1-tap card.
+    let masterRes = null;
+    try {
+        masterRes = await co.postMasterOpsReport({ slackClient: web, reportDate });
+    } catch (e) {
+        masterRes = { error: e.data?.error || e.message || String(e) };
+    }
     const res = await co.dispatchCenterFlags({
         slackClient: web,
         reportDate,
         userId: body.user.id,
         stripScoresFn: lazy.trainingBrief().stripScores,
     });
+    await co.updateMasterOpsInSlack({ slackClient: web, reportDate }).catch(() => {});
+    const closedCards = await lazy
+        .reportApproval()
+        .markReportDispatchExecuted({
+            reportDate,
+            via: 'justin_hq_button',
+            result: { masterOps: Boolean(masterRes?.posted || masterRes?.updated), posted: res.posted, skipped: res.skipped, errors: res.errors },
+        })
+        .catch(() => 0);
+    if (closedCards) lazy.trelloSync().syncNeedsApprovalToTrello({ executeInline: false }).catch(() => {});
     const channel = body.channel?.id || body.container?.channel_id;
     const ts = body.message?.ts || body.container?.message_ts;
     const lines = [
+        masterRes?.posted || masterRes?.updated ? '🧭 Master Ops Roll-Up posted to #t90-master-ops' : '',
+        masterRes?.error ? `⚠️ Master Ops: ${escapeMrkdwn(masterRes.error)}` : '',
         res.posted.length ? `📨 Dispatched to: ${res.posted.join(', ')}` : '',
         res.skipped.length ? `↩️ Already dispatched: ${res.skipped.join(', ')}` : '',
         res.errors.length ? `⚠️ ${res.errors.map(escapeMrkdwn).join(' · ')}` : '',
@@ -2449,8 +2476,14 @@ async function handleCenterFlagModalSubmission(body, ack) {
     return true;
 }
 
-/** Exported for sync.js: post/refresh the Combined Roll-Up in #justin-hq and optionally auto-dispatch all 5 center channels. */
-async function postCenterOpsRollup({ reportDate = null, onlyIfRecent = true, autoDispatch = true } = {}) {
+/**
+ * Exported for sync.js: post/refresh the private Combined Roll-Up in #justin-hq ONLY and stage a 1-tap
+ * `report_dispatch` approval card (Trello Needs Approval) for #t90-master-ops + the 5 center channels.
+ * Staff channels are only posted after approval (or Justin's "🚀 Dispatch" button). autoDispatch=true is a
+ * legacy explicit opt-in kept for manual use; nothing calls it by default.
+ */
+async function postCenterOpsRollup({ reportDate = null, onlyIfRecent = true, autoDispatch = false, slackClient = null } = {}) {
+    const web = slackClient || getHqWebClient();
     if (!web) return { skipped: true, reason: 'slack_hq_not_started' };
     const co = lazy.centerOps();
     const date = reportDate || co.findLatestReportDate();
@@ -2463,13 +2496,24 @@ async function postCenterOpsRollup({ reportDate = null, onlyIfRecent = true, aut
         rollupRes = await co.postCombinedRollup({ slackClient: web, reportDate: date });
     }
     let masterRes = null;
-    const masterDay = co.getDayState(date);
-    if (!masterDay.masterRollup?.ts || !masterDay.masterFilesUploaded) {
+    let approvalRes = null;
+    if (autoDispatch) {
+        const masterDay = co.getDayState(date);
+        if (!masterDay.masterRollup?.ts || !masterDay.masterFilesUploaded) {
+            try {
+                masterRes = await co.postMasterOpsReport({ slackClient: web, reportDate: date });
+            } catch (e) {
+                console.error('[Slack HQ] Master Ops post failed:', e.data?.error || e.message || e);
+                masterRes = { error: e.data?.error || e.message || String(e) };
+            }
+        }
+    } else if (!co.getDayState(date).dispatched) {
         try {
-            masterRes = await co.postMasterOpsReport({ slackClient: web, reportDate: date });
+            approvalRes = await lazy.reportApproval().stageDailySupervisionReportApproval({ reportDate: date });
+            if (approvalRes?.staged) lazy.trelloSync().syncNeedsApprovalToTrello({ executeInline: false }).catch(() => {});
         } catch (e) {
-            console.error('[Slack HQ] Master Ops post failed:', e.data?.error || e.message || e);
-            masterRes = { error: e.data?.error || e.message || String(e) };
+            console.error('[Slack HQ] Staging report approval failed:', e.message || e);
+            approvalRes = { error: e.message || String(e) };
         }
     }
     let dispatchResult = null;
@@ -2483,7 +2527,7 @@ async function postCenterOpsRollup({ reportDate = null, onlyIfRecent = true, aut
     }
     if (dispatchResult) await co.updateMasterOpsInSlack({ slackClient: web, reportDate: date }).catch(() => {});
     await lazy.programExitAlerts().checkAndAlertProgramExits({ slackClient: web }).catch((e) => console.warn('[Slack HQ] Program exit alerts failed:', e.message || e));
-    return { reportDate: date, rollupPosted: Boolean(rollupRes?.posted), masterResult: masterRes, dispatchResult };
+    return { reportDate: date, rollupPosted: Boolean(rollupRes?.posted), masterResult: masterRes, dispatchResult, approvalResult: approvalRes };
 }
 
 // ---------------------------------------------------------------------------
@@ -3073,6 +3117,20 @@ async function handlePreOrientationCommand(channel, threadTs, text) {
     return false;
 }
 
+/** #justin-hq: "changelog" / "daily changelog" / "today's changelog" → today's bulleted changelog. */
+async function handleChangelogCommand(channel, threadTs, text) {
+    if (!/^(?:(?:today'?s\s+)?(?:daily\s+)?change\s?log|what\s+changed\s+today\??)$/i.test(text)) return false;
+    try {
+        const res = await lazy.dailyChangelog().buildDailyChangelog({});
+        const md = String(res.markdown || '').trim() || '_No changes recorded in the last 24h._';
+        const slackText = md.replace(/^#{1,6}\s+(.*)$/gm, '*$1*').replace(/\*\*(.+?)\*\*/g, '*$1*');
+        await reply(channel, threadTs, clip(slackText, 3900));
+    } catch (e) {
+        await reply(channel, threadTs, `⚠️ Changelog failed: ${clip(e.message || String(e), 200)}`);
+    }
+    return true;
+}
+
 async function handleCommand(event, text) {
     const channel = event.channel;
     const threadTs = event.thread_ts && event.thread_ts !== event.ts ? event.thread_ts : undefined;
@@ -3085,6 +3143,7 @@ async function handleCommand(event, text) {
     if (await handleCurriculumPrintCommand(channel, threadTs, text.trim())) return;
     if (await handlePreOrientationCommand(channel, threadTs, text.trim())) return;
     if (await handleProgramExitsCommand(channel, threadTs, text.trim())) return;
+    if (await handleChangelogCommand(channel, threadTs, text.trim())) return;
     const [tasks, people] = await Promise.all([fetchPendingTasks(), getStaffDirectory()]);
     let intent;
     try {
@@ -3146,10 +3205,17 @@ async function onMessage({ event, ack }) {
         if (masterCh && event.channel === masterCh) {
             const co = lazy.centerOps();
             if (event.user !== co.JUSTIN_USER_ID && event.user !== co.AMY_USER_ID) return;
-            const mentioned = String(event.text || '').includes('<@' + co.BOT_USER_ID + '>');
-            if (!isThreadReply && !mentioned) return;
-            if (alreadySeen('msg:' + event.channel + ':' + event.ts)) return;
+            const botMentioned = String(event.text || '').includes('<@' + co.BOT_USER_ID + '>');
+            const otherHumanMentioned = [...String(event.text || '').matchAll(/<@(U[A-Z0-9]+)>/g)].some((m) => m[1] !== co.BOT_USER_ID);
             const text = String(event.text || '').replace(/<@[A-Z0-9]+>/g, '').trim();
+            // Quiet bot: without an explicit @bot mention, only answer question-like thread replies that aren't
+            // addressed to another human.
+            if (!botMentioned) {
+                if (!isThreadReply) return;
+                if (otherHumanMentioned) return;
+                if (!/(\?|\b(?:who|what|why|which|where|when|how|show|list|check|tell|give|pull|are|is|did|does|can)\b)/i.test(text)) return;
+            }
+            if (alreadySeen('msg:' + event.channel + ':' + event.ts)) return;
             if (!text) return;
             const threadTs = event.thread_ts || event.ts;
             const ct = isThreadReply ? co.findCenterThread(event.channel, event.thread_ts) : null;
@@ -3192,6 +3258,17 @@ async function onMessage({ event, ack }) {
                 if (FS_ROSTER_TRIGGER_RE.test(cleaned)) {
                     if (alreadySeen(`msg:${event.channel}:${event.ts}`)) return;
                     await lazy.firstShiftRoster().postFridayRosterPrompt(center.key, { slackClient: web, force: true });
+                    return;
+                }
+                // "monday sign off" / "pay sign off" re-posts that center's prior-week Points & Pay Sign-Off card.
+                if (FS_PAY_SIGNOFF_TRIGGER_RE.test(cleaned)) {
+                    if (alreadySeen(`msg:${event.channel}:${event.ts}`)) return;
+                    try {
+                        await lazy.mondayPaySignoff().postCenterCard(center.key, { slackClient: web, force: true });
+                    } catch (e) {
+                        console.error('[Slack HQ] Pay sign-off re-post failed:', e.data?.error || e.message || e);
+                        await reply(event.channel, event.ts, `⚠️ Couldn't load the pay sign-off card: ${clip(e.message || String(e), 300)}`).catch(() => {});
+                    }
                     return;
                 }
             }
@@ -3278,6 +3355,55 @@ async function handleFirstShiftRosterInteraction(body, ack) {
     return false;
 }
 
+/**
+ * Returns true when the interaction was a Monday Points & Pay Sign-Off one (already acked + handled).
+ * view_submission: sync authorization + RecordID=Points validation BEFORE ack (inline errors), then the save runs async.
+ * block_actions: ack immediately, then views.open (trigger_id must be used within 3s) / sign-off + chat.update.
+ */
+async function handleMondayPaySignoffInteraction(body, ack) {
+    const mps = lazy.mondayPaySignoff();
+    if (body.type === 'view_submission' && mps.isPaySignoffCallback(body.view?.callback_id)) {
+        let prepared;
+        try {
+            prepared = mps.preparePaySignoffSubmission(body);
+        } catch (e) {
+            console.error('[Slack HQ] Pay sign-off validation failed:', e.message || e);
+            await ack();
+            return true;
+        }
+        if (prepared.errors) {
+            await ack({ response_action: 'errors', errors: prepared.errors });
+            return true;
+        }
+        await ack();
+        prepared.run({ slackClient: web, postToHq }).catch((e) => {
+            console.error('[Slack HQ] Pay sign-off submission failed:', e.data?.error || e.message || e);
+            postToHq({ text: `⚠️ First Shift pay sign-off failed: ${clip(e.data?.error || e.message || String(e), 300)}` }).catch(() => {});
+        });
+        return true;
+    }
+    if (body.type === 'block_actions') {
+        const actions = (body.actions || []).filter((a) => mps.isPaySignoffAction(a.action_id));
+        if (!actions.length) return false;
+        await ack();
+        for (const action of actions) {
+            const lockKey = `${action.action_id}:${action.value}:${body.message?.ts || ''}`;
+            if (inFlightActions.has(lockKey)) continue;
+            inFlightActions.add(lockKey);
+            try {
+                await mps.handlePaySignoffBlockAction(body, action, { slackClient: web, postToHq });
+            } catch (e) {
+                console.error(`[Slack HQ] Pay sign-off action ${action.action_id} failed:`, e.data?.error || e.message || e);
+                postToHq({ text: `⚠️ First Shift pay sign-off action failed: ${clip(e.data?.error || e.message || String(e), 300)}` }).catch(() => {});
+            } finally {
+                inFlightActions.delete(lockKey);
+            }
+        }
+        return true;
+    }
+    return false;
+}
+
 async function onInteractive({ body, ack }) {
     if (!body || isExcludedUser(body.user?.id)) {
         await ack();
@@ -3285,6 +3411,8 @@ async function onInteractive({ body, ack }) {
     }
     // First Shift Friday Roster forms — center members (and Justin) only; handled BEFORE the Justin-only gate.
     if (await handleFirstShiftRosterInteraction(body, ack)) return;
+    // Monday Points & Pay Sign-Off — center members (and Justin) only; handled BEFORE the Justin-only gate.
+    if (await handleMondayPaySignoffInteraction(body, ack)) return;
     // ✓ Handled resolution modal — center members (and Justin); handled BEFORE the Justin-only gate.
     if (await handleCenterFlagModalSubmission(body, ack)) return;
     if (!isJustin(body.user?.id)) {

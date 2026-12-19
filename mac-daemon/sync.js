@@ -18,6 +18,38 @@
     }
 })();
 
+// iCloud Drive pre-require guard — materialize any evicted (dataless) .js/.json files in mac-daemon
+// before require() calls so Node doesn't crash with EAGAIN/system error -11.
+(() => {
+    try {
+        const fs = require('fs');
+        const path = require('path');
+        const { execFileSync } = require('child_process');
+        const sleepBuf = new Int32Array(new SharedArrayBuffer(4));
+        for (const entry of fs.readdirSync(__dirname, { withFileTypes: true })) {
+            if (!entry.isFile() || !/\.(js|json)$/i.test(entry.name)) continue;
+            const fullPath = path.join(__dirname, entry.name);
+            const st = fs.statSync(fullPath);
+            if (st.size > 0 && st.blocks === 0) {
+                console.warn(`[iCloud Guard] Materializing evicted file: ${entry.name}`);
+                try {
+                    execFileSync('/usr/bin/brctl', ['download', fullPath], { timeout: 15000, stdio: 'ignore' });
+                } catch {}
+                for (let i = 0; i < 40; i++) {
+                    Atomics.wait(sleepBuf, 0, 0, 250);
+                    try {
+                        if (fs.statSync(fullPath).blocks > 0) break;
+                    } catch {
+                        break;
+                    }
+                }
+            }
+        }
+    } catch (e) {
+        console.warn('[iCloud Guard] Non-fatal startup check error:', e.message || e);
+    }
+})();
+
 const cron = require('node-cron');
 const fs = require('fs');
 const path = require('path');
@@ -102,6 +134,10 @@ function saveState(state) {
             // pre-orientation-check.js owns `preOrientationCheck` (Tue/Wed Gate 1 & queue-check dedupe) and writes it straight to disk.
             if (onDisk.preOrientationCheck) {
                 state.preOrientationCheck = onDisk.preOrientationCheck;
+            }
+            // recurring-staff-checkins.js owns `recurringStaffCheckins` (staged check-in periods) and writes it straight to disk.
+            if (onDisk.recurringStaffCheckins) {
+                state.recurringStaffCheckins = onDisk.recurringStaffCheckins;
             }
             // perfai-security.js owns its alert fingerprint / last-scan timestamp and writes them straight to disk.
             for (const key of ['perfaiLastAlertFingerprint', 'perfaiLastScanAt']) {
@@ -556,14 +592,6 @@ async function runHourlySync() {
                         .join('\n')
                         .trim();
 
-                    const ok = await addReminder(targetList, cleanTitle, cleanNotes, priority);
-                    if (!ok) {
-                        console.error(`Failed to push reminder to list (${targetList}):`, cleanTitle);
-                    } else {
-                        console.log(`Added to [${targetList}]: ${cleanTitle}`);
-                        activeTitlesSet.add(normTitle);
-                    }
-
                     const isFromSlack = String(item.source || '').toLowerCase().includes('slack');
                     item.title = cleanTitle;
                     item.listName = isFromSlack ? 'area:slack' : targetList;
@@ -573,7 +601,17 @@ async function runHourlySync() {
                     item.estimatedMinutes = null;
                     item.subtasks = [];
                     item.priority = priority;
+                    // Create the Supabase row BEFORE the Apple Reminder exists, so the next
+                    // getIncompleteReminders() poll links onto this row instead of inserting a duplicate.
                     await syncTaskToSupabase(item);
+
+                    const ok = await addReminder(targetList, cleanTitle, cleanNotes, priority);
+                    if (!ok) {
+                        console.error(`Failed to push reminder to list (${targetList}):`, cleanTitle);
+                    } else {
+                        console.log(`Added to [${targetList}]: ${cleanTitle}`);
+                        activeTitlesSet.add(normTitle);
+                    }
                 }
             }
             
@@ -729,7 +767,29 @@ async function syncTwoWayCalendarWithSupabase(events = []) {
     }
 }
 
+// Single-flight: the startup setTimeout and the every-minute cron must never overlap. A call that
+// arrives mid-run is coalesced into exactly one follow-up run.
+let fastSyncRunning = false;
+let fastSyncQueued = false;
+
 async function runFastReminderSync() {
+    if (fastSyncRunning) {
+        fastSyncQueued = true;
+        return;
+    }
+    fastSyncRunning = true;
+    try {
+        await runFastReminderSyncOnce();
+    } finally {
+        fastSyncRunning = false;
+        if (fastSyncQueued) {
+            fastSyncQueued = false;
+            setTimeout(() => runFastReminderSync(), 0);
+        }
+    }
+}
+
+async function runFastReminderSyncOnce() {
     try {
         await syncWebCompletionsToAppleReminders();
         await syncAppleCompletionsToSupabase();
@@ -756,15 +816,17 @@ async function runFastReminderSync() {
 
 /**
  * Turn90 Combined Issues Roll-Up → #justin-hq ONLY (never straight to staff channels). Posts once per report date
- * as soon as today's supervision report exists; center channels get their flags + center-scoped classroom evals
- * only when Justin taps "🚀 Dispatch Today's Flags to 5 Center Channels". Classroom/Program Eval briefs themselves
+ * as soon as today's supervision report exists and stages a 1-tap `report_dispatch` card (Trello Needs Approval).
+ * #t90-master-ops + the 5 center channels get their flags + center-scoped classroom evals only when Justin approves
+ * that card or taps "🚀 Dispatch Today's Flags to 5 Center Channels". Classroom/Program Eval briefs themselves
  * keep flowing to #justin-hq through slack-hq.js (brief job types).
  */
 async function runCenterOpsRollup() {
     try {
         const { postCenterOpsRollup } = require('./slack-hq');
-        const res = await postCenterOpsRollup({ onlyIfRecent: true, autoDispatch: true });
+        const res = await postCenterOpsRollup({ onlyIfRecent: true, autoDispatch: false });
         if (res && res.rollupPosted) console.log(`[Center Ops] Posted Combined Roll-Up for ${res.reportDate} to #justin-hq.`);
+        if (res?.approvalResult?.staged) console.log(`[Center Ops] Staged ${res.reportDate} staff dispatch for 1-tap approval (${res.approvalResult.jobId}).`);
         if (res?.dispatchResult?.posted?.length) {
             console.log(`[Center Ops] Auto-dispatched ${res.reportDate} flags to ${res.dispatchResult.posted.join(', ')}.`);
         }
@@ -775,19 +837,50 @@ async function runCenterOpsRollup() {
     }
 }
 
-async function syncAllRemindersToCloud(events = [], incomingReminders = null) {
+// In-process mutex: runFastReminderSync(), runHourlySync() and syncWebCompletionsToAppleReminders()
+// all call this; runs are chained so they never execute concurrently.
+let cloudReminderSyncQueue = Promise.resolve();
+
+function syncAllRemindersToCloud(events = [], incomingReminders = null) {
+    const run = cloudReminderSyncQueue.then(() => syncAllRemindersToCloudUnlocked(events, incomingReminders));
+    cloudReminderSyncQueue = run.catch(() => null);
+    return run;
+}
+
+async function fetchAllTaskRowsForReminderSync() {
+    const PAGE = 1000;
+    const rows = [];
+    for (let from = 0; ; from += PAGE) {
+        const { data, error } = await supabase
+            .from('tasks')
+            .select('id, apple_reminder_id, title, status')
+            .order('id', { ascending: true })
+            .range(from, from + PAGE - 1);
+        if (error) return { data: null, error };
+        rows.push(...(data || []));
+        if (!data || data.length < PAGE) break;
+    }
+    return { data: rows, error: null };
+}
+
+async function syncAllRemindersToCloudUnlocked(events = [], incomingReminders = null) {
     try {
         const reminders = incomingReminders || await getIncompleteReminders();
 
         // 0. Sync any new incomplete Apple Reminders to Supabase & backfill missing apple_reminder_id
         if (supabase && reminders.length > 0) {
             try {
-                const { data: existingRows, error: fetchErr } = await supabase
-                    .from('tasks')
-                    .select('id, apple_reminder_id, title, status');
+                // Paginated so existingIds covers EVERY row (pending + completed), not just the first 1000.
+                const { data: existingRows, error: fetchErr } = await fetchAllTaskRowsForReminderSync();
                 if (!fetchErr && Array.isArray(existingRows)) {
+                    // apple_reminder_ids across ALL statuses: a reminder whose row was completed on the web
+                    // must never be re-inserted as a fresh pending row.
                     const existingIds = new Set(existingRows.map(r => r.apple_reminder_id).filter(Boolean));
                     const existingTitles = new Set(existingRows.map(r => normalizeTitle(r.title)).filter(Boolean));
+                    const existingPendingNormTitles = new Set(
+                        existingRows.filter(r => r.status === 'pending').map(r => normalizeTitle(r.title)).filter(Boolean)
+                    );
+                    const seenReminderIdsThisPass = new Set();
                     const pendingByNormTitle = new Map();
                     for (const row of existingRows) {
                         if (row.status === 'pending' && !row.apple_reminder_id) {
@@ -799,6 +892,8 @@ async function syncAllRemindersToCloud(events = [], incomingReminders = null) {
 
                     for (const r of reminders) {
                         if ((r.description || '').includes('[Calendar Event]')) continue;
+                        if (!r.id || seenReminderIdsThisPass.has(r.id)) continue;
+                        seenReminderIdsThisPass.add(r.id);
                         const cleanTitle = (r.title || '')
                             .replace(/!+/g, '')
                             .replace(/#\w[\w-]*/g, '')
@@ -806,7 +901,9 @@ async function syncAllRemindersToCloud(events = [], incomingReminders = null) {
                             .trim() || r.title;
                         const norm = normalizeTitle(cleanTitle);
                         if (existingIds.has(r.id)) continue;
-                        if (norm && existingTitles.has(norm)) {
+                        // Duplicate incomplete reminders inside Apple Reminders (same normalized title) only
+                        // ever map to one Supabase row: link the first onto an unlinked pending row, skip the rest.
+                        if (norm && (existingPendingNormTitles.has(norm) || existingTitles.has(norm))) {
                             const pendingRow = pendingByNormTitle.get(norm);
                             if (pendingRow) {
                                 await supabase
@@ -814,6 +911,7 @@ async function syncAllRemindersToCloud(events = [], incomingReminders = null) {
                                     .update({ apple_reminder_id: r.id })
                                     .eq('id', pendingRow.id)
                                     .is('apple_reminder_id', null);
+                                pendingByNormTitle.delete(norm);
                                 existingIds.add(r.id);
                             }
                             continue;
@@ -833,7 +931,10 @@ async function syncAllRemindersToCloud(events = [], incomingReminders = null) {
                         if (saved && saved.id) {
                             insertedCount++;
                             existingIds.add(r.id);
-                            if (norm) existingTitles.add(norm);
+                            if (norm) {
+                                existingTitles.add(norm);
+                                existingPendingNormTitles.add(norm);
+                            }
                         }
                     }
                     if (insertedCount > 0) {
@@ -1055,6 +1156,33 @@ async function runFirstShiftSkillcatDrain() {
     }
 }
 
+// First Shift Monday Points & Pay Sign-Off (monday-pay-signoff.js). Lazy-required so a failure there never blocks boot.
+function mondayPaySignoff() {
+    return require('./monday-pay-signoff');
+}
+
+async function runMondayPaySignoffPrompts() {
+    try {
+        const results = await mondayPaySignoff().postAllCenterCards({ force: false });
+        console.log(`[FS Pay Sign-Off] Monday cards: ${results.map((r) => `${r.center}=${r.error ? 'error' : r.skipped ? 'skipped' : 'posted'}`).join(', ')}`);
+        return results;
+    } catch (e) {
+        console.error("[FS Pay Sign-Off] Monday card error:", e.message || e);
+        return [];
+    }
+}
+
+async function runMondayPaySignoffReminders() {
+    try {
+        const res = await mondayPaySignoff().remindUnsignedCenters({});
+        console.log(`[FS Pay Sign-Off] Reminders (${res.weekMonday}): ${res.results.map((r) => `${r.center}=${r.status}`).join(', ')}`);
+        return res;
+    } catch (e) {
+        console.error("[FS Pay Sign-Off] Reminder error:", e.message || e);
+        return null;
+    }
+}
+
 function curriculumPrintReminder() {
     return require('./curriculum-print-reminder');
 }
@@ -1073,7 +1201,13 @@ async function runPreOrientationCheck(mode) {
     try {
         const res = await require('./pre-orientation-check').runPreOrientationCheck({ mode, force: false });
         if (res.skipped) console.log(`[Pre-Orientation] ${mode}: skipped (${res.reason})`);
-        else console.log(`[Pre-Orientation] ${mode}: posted ${res.posted.length} card(s)${res.errors.length ? ` · errors: ${res.errors.join('; ')}` : ''}`);
+        else {
+            console.log(
+                `[Pre-Orientation] ${mode}: #justin-hq preview ${res.posted.length ? 'posted' : 'not posted'} · ` +
+                    `staff dispatch ${res.staged?.staged ? `staged for 1-tap approval (${res.staged.jobId})` : res.staged?.reason || 'not staged'}` +
+                    (res.errors.length ? ` · errors: ${res.errors.join('; ')}` : '')
+            );
+        }
     } catch (e) {
         console.error(`[Pre-Orientation] ${mode} check error:`, e.message || e);
     }
@@ -1103,6 +1237,10 @@ cron.schedule('0 15 * * 5', () => runFridayCurriculumPrintReminder(), { timezone
 cron.schedule('45 15 * * 5', () => runFirstShiftRosterPrep(), { timezone: 'America/New_York' });
 // Fridays 4:00 PM ET — post the Friday Roster & SkillCat Sync card to the 3 First Shift #t90-*-ops channels.
 cron.schedule('0 16 * * 5', () => runFirstShiftRosterPrompts(), { timezone: 'America/New_York' });
+// Mondays 8:00 AM ET — post prior-week Points & Pay Sign-Off cards to the 3 First Shift #t90-*-ops channels.
+cron.schedule('0 8 * * 1', () => runMondayPaySignoffPrompts(), { timezone: 'America/New_York' });
+// Mondays 11:30 AM ET — gentle in-thread reminder for any First Shift center that has not signed off yet.
+cron.schedule('30 11 * * 1', () => runMondayPaySignoffReminders(), { timezone: 'America/New_York' });
 // Weekdays every 30 min 8:25 AM–6:55 PM ET — silently retry queued SkillCat actions (in case SSO was refreshed).
 cron.schedule('25,55 8-18 * * 1-5', () => runFirstShiftSkillcatDrain(), { timezone: 'America/New_York' });
 // Warm the roster lookup cache 30s after startup so modals open instantly.
@@ -1113,6 +1251,64 @@ setTimeout(() => {
         console.warn("[FS Roster] Cache warm-up failed:", e.message || e);
     }
 }, 30_000);
+
+async function runCrowdedDonationPoll() {
+    try {
+        const res = await require('./crowded-donations').pollCrowdedDonations();
+        if (res?.skipped) return;
+        if (res?.processed?.length || res?.needsInfo?.length) {
+            console.log(`[Crowded] ${res.processed.length} new contribution(s) · ${res.needsInfo.length} need info · ${res.duplicates.length} duplicate(s)`);
+        }
+    } catch (e) {
+        console.error("[Crowded] Donation poll error:", e.message || e);
+    }
+}
+
+async function runDailyChangelog() {
+    try {
+        const res = await require('./daily-changelog').stageDailyChangelog();
+        if (res?.created || res?.updated) {
+            syncNeedsApprovalToTrello({ executeInline: false }).catch(() => {});
+        } else if (res?.skipped) {
+            console.log(`[Daily Changelog] Skipped (${res.reason}).`);
+        }
+    } catch (e) {
+        console.error("[Daily Changelog] Error:", e.message || e);
+    }
+}
+
+async function runDueStaffCheckins() {
+    try {
+        const res = await require('./recurring-staff-checkins').runDueStaffCheckins();
+        if (res?.staged?.length) syncNeedsApprovalToTrello({ executeInline: false }).catch(() => {});
+    } catch (e) {
+        console.error("[Staff Check-Ins] Error:", e.message || e);
+    }
+}
+
+async function runScheduledPageSnapshots() {
+    try {
+        const res = await require('./page-snapshots').runPageSnapshots({ mode: 'scheduled' });
+        if (res?.skipped) {
+            if (res.reason !== 'no_config' && res.reason !== 'no_targets') console.log(`[Page Snapshots] Skipped (${res.reason}).`);
+            return;
+        }
+        const counts = (res.results || []).reduce((m, r) => ({ ...m, [r.status]: (m[r.status] || 0) + 1 }), {});
+        console.log(`[Page Snapshots] Run ${res.runId}: ${Object.entries(counts).map(([k, v]) => `${v} ${k}`).join(' · ')} · ${res.persisted} saved${res.warnings?.length ? ` · warnings: ${res.warnings.join('; ')}` : ''}`);
+    } catch (e) {
+        console.error("[Page Snapshots] Error:", e.message || e);
+    }
+}
+
+// Logged-in page snapshots → Snapshots dashboard. Every 3h 07:20–19:20 ET (no-op until page-snapshots-config.json exists).
+cron.schedule('20 7-19/3 * * *', () => runScheduledPageSnapshots(), { timezone: 'America/New_York' });
+
+// Every 15 min (:10/:25/:40/:55) — 843FC Crowded contributions → PDF receipt + #justin-hq alert + 1-tap thank-you card.
+cron.schedule('10,25,40,55 * * * *', () => runCrowdedDonationPoll());
+// Daily 6:30 PM ET — bulleted Daily Changelog card at the top of Trello "Today" (read-only).
+cron.schedule('30 18 * * *', () => runDailyChangelog(), { timezone: 'America/New_York' });
+// Weekdays 9:05 AM ET — recurring VR headset & staff check-ins → 1-tap Slack cards (never auto-sent).
+cron.schedule('5 9 * * 1-5', () => runDueStaffCheckins(), { timezone: 'America/New_York' });
 
 // Fast 20s poll for Trello 1-Tap Approvals ("Approved / Send" drags → instant execution & move to Done).
 const trelloApprovalPoll = setInterval(() => {
@@ -1133,7 +1329,11 @@ console.log("- Turn90 NudgeForMe unanswered sent-email follow-ups weekdays 8:40 
 console.log("- Remio local vault & huddle indexer every 15 minutes (~/Desktop/Remio, SOPS, T90 App Skills, SYNAPSE, Huddles)");
 console.log("- PerfAI Security cross-tenant & leak sweep daily 6:45 ET (+ pre-push release gates)");
 console.log("- First Shift Friday Roster: Apricot/cache prep Fri 15:45 ET · roster cards Fri 16:00 ET · SkillCat queue retry weekdays :25/:55");
+console.log("- First Shift Monday Points & Pay Sign-Off: center cards Mon 08:00 ET · unsigned reminders Mon 11:30 ET");
 console.log("- EOS L10 scorecard auto-fill Mon/Tue/Thu 08:25 ET (prior completed week, empty cells only)");
+console.log("- 843FC Crowded donation watcher every 15 min (:10/:25/:40/:55) → receipt + 1-tap thank-you");
+console.log("- Daily Changelog 18:30 ET (Trello Today) · Recurring staff check-ins weekdays 09:05 ET (1-tap Slack cards)");
+console.log("- Logged-in page snapshots every 3h 07:20–19:20 ET (headless Chrome → Snapshots dashboard)");
 
 try {
     const { startAgentWorker } = require('./agent-worker');
@@ -1188,7 +1388,13 @@ module.exports = {
     runFirstShiftRosterPrep,
     runFirstShiftRosterPrompts,
     runFirstShiftSkillcatDrain,
+    runMondayPaySignoffPrompts,
+    runMondayPaySignoffReminders,
     runScheduledScorecardAutofill,
+    runCrowdedDonationPoll,
+    runDailyChangelog,
+    runDueStaffCheckins,
+    runScheduledPageSnapshots,
     syncWebCompletionsToAppleReminders,
     syncAppleCompletionsToSupabase
 };
