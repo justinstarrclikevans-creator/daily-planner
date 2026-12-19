@@ -35,3 +35,9 @@ mac-daemon/data/perfai-latest-report.*
 
 # First Shift Friday Roster runtime data (roster lookup cache, SkillCat queue, masked audit log) — never tracked
 mac-daemon/data/
+
+# Python & Supabase CLI local caches
+__pycache__/
+*/__pycache__/
+*.pyc
+supabase/.temp/

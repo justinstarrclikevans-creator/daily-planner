@@ -7,6 +7,9 @@ services:
     rootDir: render-webapp
     buildCommand: npm install && npm run build
     startCommand: npm start
+    buildFilter:
+      paths:
+        - render-webapp/**
     envVars:
       - key: NEXT_PUBLIC_SUPABASE_URL
         value: https://irlqhowgimaxmnpiocmp.supabase.co
