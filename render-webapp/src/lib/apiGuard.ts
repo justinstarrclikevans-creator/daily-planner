@@ -4,7 +4,7 @@ import { NextRequest, NextResponse } from 'next/server';
 export const MAX_API_BODY_BYTES = 1_048_576;
 
 /** Constant-time string compare via SHA-256 digests (equal-length buffers, never throws, no length leak). */
-function safeSecretEqual(a: string, b: string): boolean {
+export function safeSecretEqual(a: string, b: string): boolean {
   const da = crypto.createHash('sha256').update(a, 'utf8').digest();
   const db = crypto.createHash('sha256').update(b, 'utf8').digest();
   return crypto.timingSafeEqual(da, db);

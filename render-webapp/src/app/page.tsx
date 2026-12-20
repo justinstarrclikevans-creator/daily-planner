@@ -30,6 +30,7 @@ import AICeoWorkspace from '@/components/AICeoWorkspace';
 import AgendaWorkspace from '@/components/AgendaWorkspace';
 import SnapshotsWorkspace from '@/components/SnapshotsWorkspace';
 import SynapseAnchorBanner from '@/components/SynapseAnchorBanner';
+import ApiUnlockDialog from '@/components/ApiUnlockDialog';
 import {
   Check,
   Plus,
@@ -1975,6 +1976,7 @@ export default function ProjectPlannerWorkspace() {
   };
   return (
     <div className="h-[100dvh] w-screen flex flex-col xl:flex-row bg-[#111318] text-slate-100 font-sans overflow-hidden pb-[calc(4.25rem+env(safe-area-inset-bottom))] xl:pb-0">
+      <ApiUnlockDialog />
       {/* 1. LEFT NAVIGATION RAIL & USER PROJECTS (Desktop) */}
       <aside className="hidden xl:flex w-64 bg-[#151820] border-r border-white/[0.06] flex-col justify-between shrink-0 select-none">
         <div className="p-3.5 space-y-5 overflow-y-auto">
