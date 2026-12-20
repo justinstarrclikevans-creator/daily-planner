@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
+import { guardApiMutation, MAX_API_BODY_BYTES } from '@/lib/apiGuard';
 import {
   cleanTaskTitle,
   extractHashtags,
@@ -13,6 +14,11 @@ import { updateInMemoryDeskTasks, updateInMemoryCalendarEvents } from '@/app/api
 export const dynamic = 'force-dynamic';
 
 export async function POST(req: NextRequest) {
+  const denied = guardApiMutation(req, {
+    secret: process.env.TODO_API_SECRET,
+    maxBytes: MAX_API_BODY_BYTES,
+  });
+  if (denied) return denied;
   try {
     const body = await req.json();
     const reminders = body.reminders || body.tasks || [];

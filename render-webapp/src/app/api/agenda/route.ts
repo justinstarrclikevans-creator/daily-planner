@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
+import { guardApiMutation, MAX_API_BODY_BYTES } from '@/lib/apiGuard';
 import {
   buildAgendaPrompt,
   clampTotalMinutes,
@@ -44,6 +45,11 @@ async function callGemini(prompt: string): Promise<unknown> {
  * Always returns a schema-valid agenda whose block minutes sum exactly to totalMinutes.
  */
 export async function POST(req: NextRequest) {
+  const denied = guardApiMutation(req, {
+    secret: process.env.TODO_API_SECRET,
+    maxBytes: MAX_API_BODY_BYTES,
+  });
+  if (denied) return denied;
   let body: Record<string, unknown>;
   try {
     body = await req.json();

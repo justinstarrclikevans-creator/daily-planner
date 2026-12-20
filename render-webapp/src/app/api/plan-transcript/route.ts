@@ -1,10 +1,16 @@
 import { NextRequest, NextResponse } from 'next/server';
+import { guardApiMutation, MAX_API_BODY_BYTES } from '@/lib/apiGuard';
 
 export const dynamic = 'force-dynamic';
 
 const GEMINI_API_KEY = process.env.GEMINI_API_KEY;
 
 export async function POST(req: NextRequest) {
+  const denied = guardApiMutation(req, {
+    secret: process.env.TODO_API_SECRET,
+    maxBytes: MAX_API_BODY_BYTES,
+  });
+  if (denied) return denied;
   try {
     if (!GEMINI_API_KEY) {
       return NextResponse.json(

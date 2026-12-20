@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
+import { guardApiMutation, MAX_API_BODY_BYTES } from '@/lib/apiGuard';
 import {
   DEFAULT_PROJECTS,
   getFallbackTasks,
@@ -198,6 +199,11 @@ export async function GET() {
 }
 
 export async function PATCH(req: NextRequest) {
+  const denied = guardApiMutation(req, {
+    secret: process.env.TODO_API_SECRET,
+    maxBytes: MAX_API_BODY_BYTES,
+  });
+  if (denied) return denied;
   try {
     const body = await req.json();
     const { id, ...updates } = body;
@@ -339,6 +345,11 @@ export async function PATCH(req: NextRequest) {
 }
 
 export async function POST(req: NextRequest) {
+  const denied = guardApiMutation(req, {
+    secret: process.env.TODO_API_SECRET,
+    maxBytes: MAX_API_BODY_BYTES,
+  });
+  if (denied) return denied;
   try {
     const body = await req.json();
 
@@ -399,6 +410,11 @@ export async function POST(req: NextRequest) {
 }
 
 export async function DELETE(req: NextRequest) {
+  const denied = guardApiMutation(req, {
+    secret: process.env.TODO_API_SECRET,
+    maxBytes: MAX_API_BODY_BYTES,
+  });
+  if (denied) return denied;
   try {
     const { searchParams } = new URL(req.url);
     const id = searchParams.get('id');

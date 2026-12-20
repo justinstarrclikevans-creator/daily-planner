@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
+import { guardApiMutation, MAX_API_BODY_BYTES } from '@/lib/apiGuard';
 import { supabaseFetch, isMissingRelationResponse } from '@/lib/supabaseServer';
 
 export const dynamic = 'force-dynamic';
@@ -39,6 +40,11 @@ export async function GET() {
 }
 
 export async function PATCH(req: NextRequest) {
+  const denied = guardApiMutation(req, {
+    secret: process.env.TODO_API_SECRET,
+    maxBytes: MAX_API_BODY_BYTES,
+  });
+  if (denied) return denied;
   try {
     const body = await req.json();
     const payload: Record<string, unknown> = {

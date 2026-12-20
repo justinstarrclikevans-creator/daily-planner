@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
+import { guardApiMutation, MAX_API_BODY_BYTES } from '@/lib/apiGuard';
 import { supabaseFetch, isMissingRelationResponse } from '@/lib/supabaseServer';
 
 export const dynamic = 'force-dynamic';
@@ -19,6 +20,11 @@ const SCOPE_LABELS: Record<RuleScope, string> = {
  * (verbatim, STT spellings fixed) to the Training-Agent + Turn90 coaching rules files. Never emails or Slacks.
  */
 export async function POST(req: NextRequest) {
+  const denied = guardApiMutation(req, {
+    secret: process.env.TODO_API_SECRET,
+    maxBytes: MAX_API_BODY_BYTES,
+  });
+  if (denied) return denied;
   try {
     const body = await req.json().catch(() => ({}));
     const ruleText = String(body?.ruleText ?? '').trim();
