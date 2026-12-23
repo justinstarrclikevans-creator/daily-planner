@@ -132,7 +132,17 @@ def main(argv=None):
         })
 
     enrollments = []
-    wanted = {"Record ID", "First", "Last", "Which Program?", "Program Enrollment:", "Enrollment Start Date:", "Date enrollment ended:", CENTER_COL}
+    wanted = {
+        "Record ID",
+        "First",
+        "Last",
+        "Which Program?",
+        "Program Enrollment:",
+        "Enrollment Start Date:",
+        "Date enrollment ended:",
+        "How did the client exit Reentry Nav or...",
+        CENTER_COL,
+    }
     for r in read_rows(wb, ENROLL_SHEETS, wanted):
         prog = norm_str(r.get("Program Enrollment:")) or norm_str(r.get("Which Program?"))
         if "first shift" not in prog.lower():
@@ -143,6 +153,7 @@ def main(argv=None):
             "center": norm_center(r.get(CENTER_COL)),
             "start_date": iso(r.get("Enrollment Start Date:")),
             "end_date": iso(r.get("Date enrollment ended:")),
+            "exit_reason": norm_str(r.get("How did the client exit Reentry Nav or...")) or "Unspecified",
         })
 
     print(json.dumps({"ok": True, "xlsx": args.xlsx, "points": points, "enrollments": enrollments}))

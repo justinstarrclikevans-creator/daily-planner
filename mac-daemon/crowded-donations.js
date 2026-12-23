@@ -32,6 +32,7 @@ require('dotenv').config({ path: path.join(__dirname, '.env') });
 const DATA_DIR = path.join(__dirname, 'data');
 const LEDGER_PATH = process.env.CROWDED_LEDGER_PATH || path.join(DATA_DIR, 'crowded-donations-ledger.json');
 const RECEIPTS_DIR = process.env.CROWDED_RECEIPTS_DIR || path.join(DATA_DIR, '843fc-receipts');
+const DESKTOP_843_RECEIPTS_DIR = '/Users/justinevans/Desktop/843/Receipts';
 const RECEIPT_SCRIPT = path.join(__dirname, 'generate_843fc_receipt.py');
 const PYTHON_CANDIDATES = ['/Library/Frameworks/Python.framework/Versions/3.14/bin/python3', '/usr/local/bin/python3', '/opt/homebrew/bin/python3', 'python3'];
 const JUSTIN_HQ_CHANNEL_ID = 'C0CPZMR1B9A';
@@ -64,7 +65,7 @@ function seedLedger() {
                 contributionDate: '2026-12',
                 contributionDateLabel: 'December 2026',
                 receiptNo: '843FC-2026-1214',
-                receiptPath: '/Users/justinevans/Desktop/843FC_Donation_Receipt_Sandy_OKeefe_Dec2026.pdf',
+                receiptPath: '/Users/justinevans/Desktop/843/Receipts/843FC_Donation_Receipt_Sandy_OKeefe_Dec2026.pdf',
                 status: 'receipted_historical',
                 createdAt: '2026-12-14T15:39:00-05:00',
             },
@@ -303,6 +304,14 @@ function generateReceiptPdf({ donorName, amount, contributionDate, receiptNo }) 
             (err, stdout, stderr) => {
                 if (err) return reject(new Error(`receipt generation failed: ${String(stderr || err.message).trim().slice(0, 300)}`));
                 if (!fs.existsSync(out)) return reject(new Error('receipt generation produced no file'));
+                if (!process.env.CROWDED_RECEIPTS_DIR) {
+                    try {
+                        fs.mkdirSync(DESKTOP_843_RECEIPTS_DIR, { recursive: true });
+                        fs.copyFileSync(out, path.join(DESKTOP_843_RECEIPTS_DIR, path.basename(out)));
+                    } catch {
+                        /* non-fatal Desktop mirror */
+                    }
+                }
                 resolve(out);
             }
         );

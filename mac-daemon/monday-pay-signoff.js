@@ -35,6 +35,9 @@ const JUSTIN_USER_ID = 'U02AGGN2E1Z';
 const AMY_USER_ID = 'U02AGAUDSFL';
 const EXCLUDED_USER_IDS = new Set([AMY_USER_ID]);
 const JUSTIN_HQ_CHANNEL_ID = 'C0CPZMR1B9A';
+const PROGRAM_CHANNEL_ID = process.env.TURN90_PROGRAM_CHANNEL_ID || 'C05EMJNGJNR'; // #program
+const FIRST_SHIFT_PAYMENTS_CHANNEL_ID = process.env.TURN90_FIRST_SHIFT_PAYMENTS_CHANNEL_ID || 'C0BA0AUGNKB'; // #first-shift-payments
+const PAY_REPORTS_DIR = '/Users/justinevans/Desktop/Programs/Pay Reports';
 const TZ = 'America/New_York';
 const RATE_PER_POINT = 9;
 const MAX_DAY_POINTS = 10;
@@ -751,17 +754,428 @@ function recordSignoff({ centerKey, weekMonday, userId, summary, overrides = nul
     }, statePath);
 }
 
-function regeneratePayPdf(weekMonday, overrides, { timeoutMs = 300_000 } = {}) {
+function money2(n) {
+    return `$${Number(n || 0).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+}
+
+function regeneratePayPdf(weekMonday, overrides = {}, { timeoutMs = 300_000 } = {}) {
     // generate_first_shift_pay_pdf.py treats --date as "today" and reports the week BEFORE it.
     const refDate = addDays(weekMonday, 7);
-    const args = [PAY_PDF_SCRIPT, '--date', refDate, ...Object.entries(overrides).flatMap(([rid, pts]) => ['--point-override', `${rid}=${pts}`])];
+    const weekFriday = addDays(weekMonday, 4);
+    const expectedPath = path.join(PAY_REPORTS_DIR, `First_Shift_Pay_Report_${weekMonday}_to_${weekFriday}.pdf`);
+    const args = [PAY_PDF_SCRIPT, '--date', refDate, ...Object.entries(overrides || {}).flatMap(([rid, pts]) => ['--point-override', `${rid}=${pts}`])];
     return new Promise((resolve) => {
         execFile(PYTHON, args, { cwd: TURN90_PIPELINE_DIR, env: childEnv(), timeout: timeoutMs, maxBuffer: 16 * 1024 * 1024 }, (err, stdout, stderr) => {
             const summary = String(stdout || '').split('\n').find((l) => l.startsWith('SUMMARY:')) || '';
-            if (err) return resolve({ ok: false, error: clip(err.killed ? 'timed out' : String(stderr || err.message).trim().split('\n').pop(), 300) });
-            resolve({ ok: true, summary: summary.replace(/^SUMMARY:\s*/, '') });
+            if (err) {
+                return resolve({
+                    ok: false,
+                    pdfPath: expectedPath,
+                    error: clip(err.killed ? 'timed out' : String(stderr || err.message).trim().split('\n').pop(), 300),
+                });
+            }
+            if (!fs.existsSync(expectedPath)) {
+                return resolve({ ok: false, pdfPath: expectedPath, summary: summary.replace(/^SUMMARY:\s*/, ''), error: 'Pay report PDF output file was not created.' });
+            }
+            resolve({ ok: true, pdfPath: expectedPath, summary: summary.replace(/^SUMMARY:\s*/, '') });
         });
     });
+}
+
+function generateProgramReviewPayPdf(weekMonday, overrides = {}, { timeoutMs = 120_000 } = {}) {
+    // generate_first_shift_pay_pdf.py treats --date as "today" and reports the week BEFORE it.
+    const refDate = addDays(weekMonday, 7);
+    const args = [
+        PAY_PDF_SCRIPT,
+        '--date',
+        refDate,
+        '--program-review',
+        ...Object.entries(overrides || {}).flatMap(([rid, pts]) => ['--point-override', `${rid}=${pts}`]),
+    ];
+    return new Promise((resolve) => {
+        execFile(PYTHON, args, { cwd: TURN90_PIPELINE_DIR, env: childEnv(), timeout: timeoutMs, maxBuffer: 16 * 1024 * 1024 }, (err, stdout, stderr) => {
+            const lines = String(stdout || '').split('\n');
+            const summary = (lines.find((l) => l.startsWith('SUMMARY:')) || '').replace(/^SUMMARY:\s*/, '');
+            const pdfLine = lines.find((l) => l.startsWith('PROGRAM_REVIEW_PDF:')) || '';
+            const pdfPath = pdfLine.replace(/^PROGRAM_REVIEW_PDF:\s*/, '').trim();
+            if (err) {
+                return resolve({
+                    ok: false,
+                    pdfPath: '',
+                    summary,
+                    error: clip(err.killed ? 'timed out' : String(stderr || err.message).trim().split('\n').pop(), 300),
+                });
+            }
+            if (!pdfPath || !fs.existsSync(pdfPath)) {
+                return resolve({ ok: false, pdfPath, summary, error: 'Program review PDF output file was not created.' });
+            }
+            resolve({ ok: true, pdfPath, summary });
+        });
+    });
+}
+
+/** Collect current-week/today First Shift New Starts (currMonday..startEndDate) & Exits (weekMonday..exitEndDate). */
+function summarizeWeekStartsAndExits(raw, week, { throughDate = null } = {}) {
+    const currMonday = addDays(week.weekMonday, 7);
+    const currFriday = addDays(currMonday, 4);
+    const startEndDate = !throughDate || throughDate < currMonday ? currMonday : throughDate > currFriday ? currFriday : throughDate;
+    const exitEndDate = !throughDate || throughDate <= week.weekFriday ? week.weekFriday : throughDate > currFriday ? currFriday : throughDate;
+
+    const starts = [];
+    const exits = [];
+    const seenStarts = new Set();
+    const seenExits = new Set();
+    for (const e of Array.isArray(raw?.enrollments) ? raw.enrollments : []) {
+        const recordId = String(e.record_id || '').trim();
+        if (!recordId) continue;
+        const name = String(e.name || '').trim() || `#${recordId}`;
+        const center = String(e.center || '').trim() || 'Unknown';
+        const sd = String(e.start_date || '').trim();
+        const ed = String(e.end_date || '').trim();
+        const exitReason = String(e.exit_reason || '').trim() || 'Unspecified';
+
+        if (sd && sd >= currMonday && sd <= startEndDate) {
+            const key = `${recordId}:${sd}`;
+            if (!seenStarts.has(key)) {
+                seenStarts.add(key);
+                starts.push({ recordId, name, center, date: sd, exitDate: ed || null });
+            }
+        }
+        if (ed && ed >= week.weekMonday && ed <= exitEndDate) {
+            const key = `${recordId}:${ed}`;
+            if (!seenExits.has(key)) {
+                seenExits.add(key);
+                exits.push({ recordId, name, center, date: ed, exitReason });
+            }
+        }
+    }
+    const byDate = (a, b) => a.date.localeCompare(b.date) || a.center.localeCompare(b.center) || a.name.localeCompare(b.name);
+    starts.sort(byDate);
+    exits.sort(byDate);
+    return { starts, exits, currMonday, startEndDate, exitEndDate };
+}
+
+/**
+ * Stage last week's PII-free 1-page First Shift Payment Report PDF to #program (C05EMJNGJNR) as a 1-tap
+ * `needs_approval` slack_message card (agent_jobs). Never posts directly to #program.
+ */
+async function stageProgramPayReviewReport({
+    week = null,
+    now = new Date(),
+    force = false,
+    supabase: sbIn = null,
+    loader = loadApricotRows,
+    statePath = STATE_PATH,
+    pdfGenerator = generateProgramReviewPayPdf,
+} = {}) {
+    const sb = sbIn || require('./supabase').supabase;
+    if (!sb) return { skipped: true, reason: 'no_supabase' };
+    const wk = week || computePriorWeek(now);
+    const { data: existingRows, error: exErr } = await sb
+        .from('agent_jobs')
+        .select('id, status, output_payload')
+        .eq('job_type', 'slack_message')
+        .eq('output_payload->>subType', 'program_pay_review')
+        .eq('output_payload->>weekMonday', wk.weekMonday)
+        .in('status', ['needs_approval', 'approved', 'executed'])
+        .order('created_at', { ascending: false })
+        .limit(5);
+    if (exErr) throw new Error(exErr.message);
+    const existingList = existingRows || [];
+    const pendingRow = existingList.find((r) => r.status === 'needs_approval') || null;
+    if (!force && existingList.length) {
+        return { skipped: true, reason: 'already_staged', jobId: existingList[0].id, status: existingList[0].status, weekMonday: wk.weekMonday };
+    }
+    const hasExecuted = existingList.some((r) => r.status === 'executed' || r.status === 'approved');
+    const isRerun = force && hasExecuted;
+
+    const raw = await loader({ weekMonday: wk.weekMonday, weekFriday: wk.weekFriday });
+    const state = readState(statePath);
+    const centerLines = [];
+    let totalN = 0;
+    let totalPts = 0;
+    let totalPay = 0;
+    const zeroPtNotes = [];
+    for (const def of FIRST_SHIFT_CENTER_DEFS) {
+        const saved = getCenterWeekState(state, wk.weekMonday, def.key);
+        const summary = applyOverrides(aggregateCenterWeek(raw, def.key, wk), saved?.overrides || {});
+        const paidRows = summary.participants.filter((p) => p.totalPoints > 0);
+        const zeroRows = summary.participants.filter((p) => p.totalPoints === 0);
+        const t = summary.totals;
+        totalN += paidRows.length;
+        totalPts += t.totalPoints || 0;
+        totalPay += t.totalPay || 0;
+        centerLines.push(`• *${def.label}:* ${paidRows.length} paid · ${t.totalPoints || 0} pts · ${money(t.totalPay)}`);
+        for (const z of zeroRows) zeroPtNotes.push(`${z.name} (${def.label}, 0 pts)`);
+    }
+
+    const todayStr = new Intl.DateTimeFormat('en-CA', { timeZone: TZ, year: 'numeric', month: '2-digit', day: '2-digit' }).format(now);
+    const se = summarizeWeekStartsAndExits(raw, wk, { throughDate: todayStr });
+    const startsWindowLabel = se.startEndDate === se.currMonday ? `Today, ${se.currMonday}` : `${se.currMonday} to ${se.startEndDate}`;
+    const startLines = se.starts.length
+        ? se.starts.map((s) => `• ${s.name} (#${s.recordId}, ${s.center}) — started ${s.date}${s.exitDate ? ` _(exited ${s.exitDate})_` : ''}`)
+        : ['• None'];
+    const exitLines = se.exits.length
+        ? se.exits.map((e) => `• ${e.name} (#${e.recordId}, ${e.center}) — exited ${e.date} (${e.exitReason})`)
+        : ['• None'];
+
+    const overrides = allOverridesForWeek(wk.weekMonday, statePath);
+    const pdfRes = await pdfGenerator(wk.weekMonday, overrides);
+    if (!pdfRes || !pdfRes.ok || !pdfRes.pdfPath || !fs.existsSync(pdfRes.pdfPath)) {
+        throw new Error(`Program review PDF generation failed: ${pdfRes?.error || 'missing file'}`);
+    }
+
+    const heading = isRerun
+        ? `📊 *Updated First Shift Prior-Week Payment Report (${wk.label}) — For Review*`
+        : `📊 *First Shift Prior-Week Payment Report (${wk.label}) — For Review*`;
+    const messageText = [
+        heading,
+        `Team (<@U05Q28J97FH> <@U02AUUYQMSM> <@U095JP2TY85> <@U0AL7RCBKCG> <@U09GUAS9VHA>) — attached is last week's First Shift points & pay report (${wk.weekMonday} to ${wk.weekFriday}) for review:`,
+        ...centerLines,
+        `*Total:* ${totalN} paid · ${totalPts} pts · *${money(totalPay)}*` + (zeroPtNotes.length ? `\n_0 pts excluded from pay: ${zeroPtNotes.join(', ')}_` : ''),
+        '',
+        `📥 *New Starts (${startsWindowLabel}) — ${se.starts.length}:*`,
+        ...startLines,
+        '',
+        `📤 *Exits (${wk.weekMonday} to ${se.exitEndDate}) — ${se.exits.length}:*`,
+        ...exitLines,
+        '',
+        `Please review your center's daily points breakdown in the attached PDF and confirm or submit any point fixes on your center's sign-off card in \`#t90-*-ops\`.`,
+    ].join('\n');
+
+    const nowIso = new Date().toISOString();
+    const filename = path.basename(pdfRes.pdfPath);
+    const title = isRerun
+        ? `Post Updated First Shift Payment Report (${wk.label}) to #program`
+        : `Post First Shift Payment Report (${wk.label}) to #program`;
+    const outputMarkdown = `**Slack to:** #program\n**Attachment:** ${filename}\n\n---\n\n${messageText}`;
+    const outputPayload = {
+        isSlack: true,
+        subType: 'program_pay_review',
+        weekMonday: wk.weekMonday,
+        weekFriday: wk.weekFriday,
+        recipientName: '#program',
+        recipientQuery: '#program',
+        slackUserId: null,
+        slackChannelId: PROGRAM_CHANNEL_ID,
+        slackHandle: 'program',
+        resolveError: null,
+        filePath: pdfRes.pdfPath,
+        messageText,
+    };
+
+    if (pendingRow) {
+        const mergedPayload = pendingRow.output_payload?.slackHqMessageTs
+            ? {
+                  ...outputPayload,
+                  slackHqChannelId: pendingRow.output_payload.slackHqChannelId,
+                  slackHqMessageTs: pendingRow.output_payload.slackHqMessageTs,
+              }
+            : outputPayload;
+        const { error: updErr } = await sb
+            .from('agent_jobs')
+            .update({ title, prompt: messageText, output_markdown: outputMarkdown, output_payload: mergedPayload, updated_at: nowIso })
+            .eq('id', pendingRow.id);
+        if (updErr) throw new Error(updErr.message);
+        console.log(`[FS Pay Sign-Off] Updated pending #program pay review report (${wk.label}) (${pendingRow.id}).`);
+        return {
+            staged: true,
+            updated: true,
+            jobId: pendingRow.id,
+            weekMonday: wk.weekMonday,
+            pdfPath: pdfRes.pdfPath,
+            totals: { participants: totalN, totalPoints: totalPts, totalPay },
+            starts: se.starts.length,
+            exits: se.exits.length,
+        };
+    }
+
+    const crypto = require('crypto');
+    const id = crypto.randomUUID();
+    const { error: insErr } = await sb.from('agent_jobs').insert([
+        {
+            id,
+            agent_role: 'outreach',
+            job_type: 'slack_message',
+            title,
+            prompt: messageText,
+            status: 'needs_approval',
+            output_markdown: outputMarkdown,
+            output_payload: outputPayload,
+            revision_feedback: '',
+            execution_result: {},
+            execution_error: '',
+            created_at: nowIso,
+            updated_at: nowIso,
+        },
+    ]);
+    if (insErr) throw new Error(insErr.message);
+    console.log(`[FS Pay Sign-Off] Staged #program pay review report (${wk.label}) → Needs Approval (1-Tap) (${id}).`);
+    return {
+        staged: true,
+        rerun: isRerun,
+        jobId: id,
+        weekMonday: wk.weekMonday,
+        pdfPath: pdfRes.pdfPath,
+        totals: { participants: totalN, totalPoints: totalPts, totalPay },
+        starts: se.starts.length,
+        exits: se.exits.length,
+    };
+}
+
+/**
+ * Stage the full 2-page First Shift Payroll Report PDF (incl. Page 2 PEX/W-9 setup Bio Info for current-week starts)
+ * to #first-shift-payments (C0BA0AUGNKB) as a 1-tap `needs_approval` slack_message card (agent_jobs).
+ * Raw SSN/DOB/address remain strictly inside Page 2 of the PDF — never in messageText / output_markdown / Trello.
+ */
+async function stageFirstShiftPaymentsReport({
+    week = null,
+    now = new Date(),
+    force = false,
+    supabase: sbIn = null,
+    loader = loadApricotRows,
+    statePath = STATE_PATH,
+    pdfGenerator = regeneratePayPdf,
+} = {}) {
+    const sb = sbIn || require('./supabase').supabase;
+    if (!sb) return { skipped: true, reason: 'no_supabase' };
+    const wk = week || computePriorWeek(now);
+    const { data: existingRows, error: exErr } = await sb
+        .from('agent_jobs')
+        .select('id, status, output_payload')
+        .eq('job_type', 'slack_message')
+        .eq('output_payload->>subType', 'first_shift_payments_report')
+        .eq('output_payload->>weekMonday', wk.weekMonday)
+        .in('status', ['needs_approval', 'approved', 'executed'])
+        .order('created_at', { ascending: false })
+        .limit(5);
+    if (exErr) throw new Error(exErr.message);
+    const existingList = existingRows || [];
+    const pendingRow = existingList.find((r) => r.status === 'needs_approval') || null;
+    if (!force && existingList.length) {
+        return { skipped: true, reason: 'already_staged', jobId: existingList[0].id, status: existingList[0].status, weekMonday: wk.weekMonday };
+    }
+    const hasExecuted = existingList.some((r) => r.status === 'executed' || r.status === 'approved');
+    const isRerun = force && hasExecuted;
+
+    const raw = await loader({ weekMonday: wk.weekMonday, weekFriday: wk.weekFriday });
+    const state = readState(statePath);
+    const centerLines = [];
+    let totalN = 0;
+    let totalPts = 0;
+    let totalPay = 0;
+    for (const def of FIRST_SHIFT_CENTER_DEFS) {
+        const saved = getCenterWeekState(state, wk.weekMonday, def.key);
+        const summary = applyOverrides(aggregateCenterWeek(raw, def.key, wk), saved?.overrides || {});
+        const paidRows = summary.participants.filter((p) => p.totalPoints > 0);
+        const t = summary.totals;
+        totalN += paidRows.length;
+        totalPts += t.totalPoints || 0;
+        totalPay += t.totalPay || 0;
+        centerLines.push(`• ${def.label}: ${paidRows.length} paid · ${t.totalPoints || 0} pts · ${money2(t.totalPay)}`);
+    }
+
+    const todayStr = new Intl.DateTimeFormat('en-CA', { timeZone: TZ, year: 'numeric', month: '2-digit', day: '2-digit' }).format(now);
+    const se = summarizeWeekStartsAndExits(raw, wk, { throughDate: todayStr });
+    const startsWindowLabel = se.startEndDate === se.currMonday ? `Today, ${se.currMonday}` : `${se.currMonday} to ${se.startEndDate}`;
+    const mmdd = (iso) => String(iso || '').slice(5).replace('-', '/');
+
+    const overrides = allOverridesForWeek(wk.weekMonday, statePath);
+    const pdfRes = await pdfGenerator(wk.weekMonday, overrides);
+    if (!pdfRes || !pdfRes.ok || !pdfRes.pdfPath || !fs.existsSync(pdfRes.pdfPath)) {
+        throw new Error(`Pay report PDF generation failed: ${pdfRes?.error || 'missing file'}`);
+    }
+
+    const startsBullet = `• New Starts (${startsWindowLabel} — ${se.starts.length}${se.starts.length ? ', Page 2 PEX / W-9 setup info included' : ''}): ${
+        se.starts.length ? se.starts.map((s) => `${s.name} (#${s.recordId}, ${s.center} ${mmdd(s.date)})`).join(', ') : 'None'
+    }`;
+    const exitsBullet = `• Exits (${wk.weekMonday} to ${se.exitEndDate} — ${se.exits.length}): ${
+        se.exits.length ? se.exits.map((e) => `${e.name} (#${e.recordId}, ${e.center} ${mmdd(e.date)} — ${e.exitReason})`).join(', ') : 'None'
+    }`;
+    const messageText = [
+        `${isRerun ? 'Updated ' : ''}First Shift Payroll Report for last week (${wk.label}, ${wk.weekFriday.slice(0, 4)}):`,
+        `• Total Payroll: ${money2(totalPay)} (${totalPts} points across ${totalN} participants at $9.00/pt)`,
+        ...centerLines,
+        startsBullet,
+        exitsBullet,
+    ].join('\n');
+
+    const nowIso = new Date().toISOString();
+    const filename = path.basename(pdfRes.pdfPath);
+    const title = `Post ${isRerun ? 'Updated ' : ''}First Shift Payroll Report (${wk.label}) to #first-shift-payments`;
+    const outputMarkdown = `**Slack to:** #first-shift-payments\n**Attachment:** ${filename}\n\n---\n\n${messageText}`;
+    const outputPayload = {
+        isSlack: true,
+        subType: 'first_shift_payments_report',
+        weekMonday: wk.weekMonday,
+        weekFriday: wk.weekFriday,
+        recipientName: '#first-shift-payments',
+        recipientQuery: '#first-shift-payments',
+        slackUserId: null,
+        slackChannelId: FIRST_SHIFT_PAYMENTS_CHANNEL_ID,
+        slackHandle: 'first-shift-payments',
+        resolveError: null,
+        filePath: pdfRes.pdfPath,
+        messageText,
+    };
+
+    if (pendingRow) {
+        const mergedPayload = pendingRow.output_payload?.slackHqMessageTs
+            ? {
+                  ...outputPayload,
+                  slackHqChannelId: pendingRow.output_payload.slackHqChannelId,
+                  slackHqMessageTs: pendingRow.output_payload.slackHqMessageTs,
+              }
+            : outputPayload;
+        const { error: updErr } = await sb
+            .from('agent_jobs')
+            .update({ title, prompt: messageText, output_markdown: outputMarkdown, output_payload: mergedPayload, updated_at: nowIso })
+            .eq('id', pendingRow.id);
+        if (updErr) throw new Error(updErr.message);
+        console.log(`[FS Pay Sign-Off] Updated pending #first-shift-payments payroll report (${wk.label}) (${pendingRow.id}).`);
+        return {
+            staged: true,
+            updated: true,
+            jobId: pendingRow.id,
+            weekMonday: wk.weekMonday,
+            pdfPath: pdfRes.pdfPath,
+            totals: { participants: totalN, totalPoints: totalPts, totalPay },
+            starts: se.starts.length,
+            exits: se.exits.length,
+        };
+    }
+
+    const crypto = require('crypto');
+    const id = crypto.randomUUID();
+    const { error: insErr } = await sb.from('agent_jobs').insert([
+        {
+            id,
+            agent_role: 'outreach',
+            job_type: 'slack_message',
+            title,
+            prompt: messageText,
+            status: 'needs_approval',
+            output_markdown: outputMarkdown,
+            output_payload: outputPayload,
+            revision_feedback: '',
+            execution_result: {},
+            execution_error: '',
+            created_at: nowIso,
+            updated_at: nowIso,
+        },
+    ]);
+    if (insErr) throw new Error(insErr.message);
+    console.log(`[FS Pay Sign-Off] Staged #first-shift-payments payroll report (${wk.label}) → Needs Approval (1-Tap) (${id}).`);
+    return {
+        staged: true,
+        rerun: isRerun,
+        jobId: id,
+        weekMonday: wk.weekMonday,
+        pdfPath: pdfRes.pdfPath,
+        totals: { participants: totalN, totalPoints: totalPts, totalPay },
+        starts: se.starts.length,
+        exits: se.exits.length,
+    };
 }
 
 function allOverridesForWeek(weekMonday, statePath = STATE_PATH) {
@@ -962,9 +1376,17 @@ async function cli(argv) {
         console.log(JSON.stringify(await remindUnsignedCenters({ week }), null, 2));
         return 0;
     }
+    if (flags['stage-program-review']) {
+        console.log(JSON.stringify(await stageProgramPayReviewReport({ week, force: Boolean(flags.force) }), null, 2));
+        return 0;
+    }
+    if (flags['stage-payments-report']) {
+        console.log(JSON.stringify(await stageFirstShiftPaymentsReport({ week, force: Boolean(flags.force) }), null, 2));
+        return 0;
+    }
     console.log(
         'Usage: node monday-pay-signoff.js --preview [--week=YYYY-MM-DD] | --post-all [--force] [--week=…] | ' +
-            '--post-center=<charleston|columbia|spartanburg> [--force] [--week=…] | --remind-unsigned [--week=…]'
+            '--post-center=<charleston|columbia|spartanburg> [--force] [--week=…] | --remind-unsigned [--week=…] | --stage-program-review [--force] [--week=…] | --stage-payments-report [--force] [--week=…]'
     );
     return 1;
 }
@@ -983,6 +1405,8 @@ module.exports = {
     JUSTIN_USER_ID,
     AMY_USER_ID,
     JUSTIN_HQ_CHANNEL_ID,
+    PROGRAM_CHANNEL_ID,
+    FIRST_SHIFT_PAYMENTS_CHANNEL_ID,
     RATE_PER_POINT,
     FIRST_SHIFT_CENTER_DEFS,
     CENTER_KEYS,
@@ -1016,6 +1440,10 @@ module.exports = {
     remindUnsignedCenters,
     maybePostAllSignedOffRollup,
     regeneratePayPdf,
+    generateProgramReviewPayPdf,
+    summarizeWeekStartsAndExits,
+    stageProgramPayReviewReport,
+    stageFirstShiftPaymentsReport,
     // interactions
     isPaySignoffCallback,
     isPaySignoffAction,

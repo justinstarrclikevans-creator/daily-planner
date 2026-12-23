@@ -1003,7 +1003,7 @@ function buildBriefCardBlocks(job) {
         blocks.push(mrkdwnSection(`<@${JUSTIN_USER_ID}> _Good morning — pause 60 seconds to start your day well._`));
     }
     if (isDailyChangelog) {
-        blocks.push(mrkdwnSection(`<@${JUSTIN_USER_ID}> _Here is your daily K2 wrap-up — everything you asked, what shipped, and what's waiting on you._`));
+        blocks.push(mrkdwnSection(`<@${JUSTIN_USER_ID}> _Quick overview of today's important changes and items needing your attention._`));
     }
     const chunks = splitIntoChunks(markdownToMrkdwn(markdown) || '_(empty brief)_', SECTION_TEXT_LIMIT);
     const checkins = (Array.isArray(p.proposedSlackCheckins) ? p.proposedSlackCheckins : [])
@@ -1229,22 +1229,28 @@ async function syncNeedsYouToSlackHq() {
     return posted;
 }
 
-async function transitionJob(jobId, nextStatus) {
-    const { data, error } = await supabase
-        .from('agent_jobs')
-        .update({ status: nextStatus, updated_at: new Date().toISOString() })
-        .eq('id', jobId)
-        .eq('status', 'needs_approval')
-        .select('id, job_type, title, output_markdown, output_payload');
-    if (error) throw new Error(error.message);
-    if (data && data.length > 0) return { ok: true, job: data[0] };
-    const { data: current } = await supabase.from('agent_jobs').select('status').eq('id', jobId).maybeSingle();
-    return { ok: false, status: current?.status || 'missing' };
+/**
+ * Reviewer decision from a Slack HQ button. Routed through the Approval Queue gate (atomic needs_approval → approved /
+ * rejected, payload-hash stamp, supervision log). Only Justin's Slack user may decide; anyone else is refused + logged.
+ */
+async function transitionJob(jobId, nextStatus, body = null) {
+    const approvalQueue = require('./approval-queue');
+    const userId = body?.user?.id || null;
+    const decider = { source: 'slack_hq', identity: userId };
+    if (body && !isJustin(userId)) {
+        approvalQueue.audit('decision_refused', { id: jobId }, { decision: nextStatus, decider, reason: 'Slack user is not the authorized reviewer' });
+        return { ok: false, status: 'unauthorized reviewer' };
+    }
+    const res =
+        nextStatus === 'approved'
+            ? await approvalQueue.approveJob(supabase, jobId, decider)
+            : await approvalQueue.rejectJob(supabase, jobId, decider);
+    return res;
 }
 
 async function handleApproveJob(body, action) {
     const jobId = action.value;
-    const res = await transitionJob(jobId, 'approved');
+    const res = await transitionJob(jobId, 'approved', body);
     if (!res.ok) {
         await updateMessageStatus(body, { statusText: `ℹ️ Already handled in the webapp (status: ${res.status}).` });
         return;
@@ -1267,7 +1273,7 @@ async function handleApproveJob(body, action) {
 
 async function handleRerunAddTrello(body, action) {
     const jobId = action.value;
-    const res = await transitionJob(jobId, 'approved');
+    const res = await transitionJob(jobId, 'approved', body);
     if (!res.ok) {
         await updateMessageStatus(body, { statusText: `ℹ️ Already handled in the webapp (status: ${res.status}).` });
         return;
@@ -1287,7 +1293,7 @@ async function handleRerunAddTrello(body, action) {
 }
 
 async function handleSkipJob(body, action) {
-    const res = await transitionJob(action.value, 'rejected');
+    const res = await transitionJob(action.value, 'rejected', body);
     await updateMessageStatus(body, {
         statusText: res.ok ? '⏭️ Skipped' : `ℹ️ Already handled in the webapp (status: ${res.status}).`,
     });
@@ -2226,7 +2232,13 @@ Answer:`;
 
 async function refreshCenterViews(reportDate, centerKey) {
     const co = lazy.centerOps();
-    if (centerKey) await co.refreshCenterFlagCard({ slackClient: web, reportDate, centerKey }).catch(() => {});
+    let stripScoresFn = null;
+    try {
+        stripScoresFn = lazy.trainingBrief().stripScores || null;
+    } catch {
+        stripScoresFn = null;
+    }
+    if (centerKey) await co.refreshCenterFlagCard({ slackClient: web, reportDate, centerKey, stripScoresFn }).catch(() => {});
     await co.updateCombinedRollupInJustinHq({ slackClient: web, reportDate }).catch(() => {});
     await co.updateMasterOpsInSlack({ slackClient: web, reportDate }).catch(() => {});
 }
@@ -2261,7 +2273,7 @@ async function handleCenterThreadReply(event, text, channelCenter, thread = null
         const open = flags.filter((f) => !f.resolved);
         const flag = flags.find((f) => f.id === intent.flagId) || (open.length === 1 ? open[0] : null);
         if (!flag) {
-            await reply(event.channel, event.thread_ts, 'Which flag is handled? Tap *✓ Handled* on it, or name it in your reply.');
+            await reply(event.channel, event.thread_ts, 'Which task is handled? Tap *✓ Mark Task Handled* on the Game Plan card, or name it in your reply.');
             return true;
         }
         co.resolveFlag({ reportDate, flagId: flag.id, centerKey: center.key, userId: event.user, note: text, via: 'thread' });
@@ -2333,7 +2345,7 @@ async function handleCenterThreadReply(event, text, channelCenter, thread = null
     const placeholder = await reply(event.channel, event.thread_ts, '🔎 Checking the report and transcripts…');
     try {
         let evalJob = null;
-        if (ct?.type === 'eval' && ct.jobId) {
+        if ((ct?.type === 'eval' || ct?.type === 'flags') && ct.jobId) {
             const { data } = await supabase
                 .from('agent_jobs')
                 .select('id, job_type, title, output_markdown, output_payload')
@@ -2402,14 +2414,17 @@ async function handleCenterFlagAction(body, action) {
     if (!center || !canActInCenter(center, userId)) return;
     const parsed = co.parseFlagActionValue(action.value);
     if (!parsed) return;
-    const flag = co.loadCenterFlags(center.key, parsed.reportDate).flags.find((f) => f.id === parsed.flagId);
-    const title = flag ? flag.title : parsed.flagId;
+    // Legacy per-flag buttons carry a flagId; the unified Game Plan footer carries only { d, c } (flagId null).
+    const centerData = co.loadCenterFlags(center.key, parsed.reportDate);
+    const flag = parsed.flagId ? centerData.flags.find((f) => f.id === parsed.flagId) || null : null;
+    const planLabel = `today's *${escapeMrkdwn(center.label)} Daily Game Plan*`;
 
     if (action.action_id === 'center_flag_correct') {
+        const what = flag ? `*${escapeMrkdwn(flag.title)}*` : parsed.flagId ? `*${escapeMrkdwn(parsed.flagId)}*` : planLabel;
         await reply(
             channel,
             messageTs,
-            `<@${userId}> What needs correcting on *${escapeMrkdwn(title)}*? Reply in this thread.\n` +
+            `<@${userId}> What needs correcting on ${what}? Reply in this thread.\n` +
                 '• *Factual fix* (e.g. "John Doe was discharged", "Points were entered under X", "We held CM on Tuesday") → applied right away.\n' +
                 '• *Rule/standard change* (e.g. "Stop flagging Y for this center") → sent to Justin for 1-tap approval.'
         );
@@ -2417,19 +2432,25 @@ async function handleCenterFlagAction(body, action) {
     }
 
     if (action.action_id !== 'center_flag_handled') return;
-    // ✓ Handled → required 2-field resolution modal (no blind 1-click dismissal).
+    if (!flag && !centerData.open.length) {
+        await reply(channel, messageTs, `✅ All tasks on ${planLabel} are already marked handled.`);
+        return;
+    }
+    // ✓ Mark Task Handled → required resolution modal (multi-select tasks + action + note; no blind 1-click dismissal).
     if (!body.trigger_id) {
+        const what = flag ? `*${escapeMrkdwn(flag.title)}*` : `a task on ${planLabel}`;
         await reply(
             channel,
             messageTs,
-            `<@${userId}> To mark *${escapeMrkdwn(title)}* handled, reply in this thread with a 1-line note of what was updated or scheduled in Apricot.`
+            `<@${userId}> To mark ${what} handled, reply in this thread with the task name and a 1-line note of what was updated or scheduled in Apricot.`
         );
         return;
     }
     const view = co.buildFlagHandledModal({
         center,
         reportDate: parsed.reportDate,
-        flag: flag || { id: parsed.flagId, title, people: [] },
+        flag,
+        openFlags: centerData.open,
         channel,
         messageTs,
     });
@@ -2438,7 +2459,7 @@ async function handleCenterFlagAction(body, action) {
 
 const TRIVIAL_RESOLUTION_NOTE_RE = /^(?:ok|okay|done|handled|yes|fixed|na|n\/a|\.+|-+)$/i;
 
-/** view_submission for the ✓ Handled modal (center members + Justin). Returns true when handled (already acked). */
+/** view_submission for the ✓ Mark Task Handled modal (center members + Justin). Returns true when handled (already acked). */
 async function handleCenterFlagModalSubmission(body, ack) {
     const co = lazy.centerOps();
     if (body.type !== 'view_submission' || body.view?.callback_id !== co.HANDLED_MODAL_CALLBACK_ID) return false;
@@ -2450,47 +2471,63 @@ async function handleCenterFlagModalSubmission(body, ack) {
     }
     const center = meta.centerKey ? co.getCenter(meta.centerKey) : null;
     const userId = body.user?.id;
-    if (!center || !meta.reportDate || !meta.flagId || !canActInCenter(center, userId)) {
+    if (!center || !meta.reportDate || !canActInCenter(center, userId)) {
         await ack();
         return true;
     }
     const values = body.view.state?.values || {};
+    const selectedOpts = values.selected_flags?.value?.selected_options;
+    const selectedIds = (
+        Array.isArray(selectedOpts) ? selectedOpts.map((o) => o.value).filter(Boolean) : meta.flagId ? [meta.flagId] : []
+    ).filter((id) => id !== 'none');
     const actionOpt = values.action_taken?.value?.selected_option;
     const actionType = actionOpt?.value || '';
     const actionLabel = actionOpt?.text?.text || '';
     const rawNote = String(values.resolution_note?.value?.value || '').trim();
+    const errors = {};
+    if (!selectedIds.length) errors.selected_flags = 'Select at least one task you handled.';
     if (rawNote.length < 6 || TRIVIAL_RESOLUTION_NOTE_RE.test(rawNote)) {
-        await ack({
-            response_action: 'errors',
-            errors: { resolution_note: 'Enter a brief 1-line note describing what was updated or scheduled in Apricot.' },
-        });
+        errors.resolution_note = 'Enter a brief 1-line note describing what was updated or scheduled in Apricot.';
+    }
+    if (Object.keys(errors).length) {
+        await ack({ response_action: 'errors', errors });
         return true;
     }
     await ack();
     try {
-        const flag = co.loadCenterFlags(center.key, meta.reportDate).flags.find((f) => f.id === meta.flagId);
-        const peopleNames = (flag?.people || []).map((p) => p.name);
+        const allFlags = co.loadCenterFlags(center.key, meta.reportDate).flags;
         const note = `${actionLabel ? `[${actionLabel}] ` : ''}${rawNote}`;
-        co.resolveFlag({ reportDate: meta.reportDate, flagId: meta.flagId, centerKey: center.key, userId, note, actionType, peopleNames, via: 'modal' });
-        co.appendCenterHitlLog({
-            centerLabel: center.label,
-            kind: 'Flag Handled (Modal)',
-            text: note,
-            userId,
-            reportDate: meta.reportDate,
-            flagTitle: meta.flagTitle,
-        });
+        const titles = [];
+        for (const flagId of [...new Set(selectedIds)]) {
+            const flag = allFlags.find((f) => f.id === flagId) || null;
+            const title = flag?.title || (flagId === meta.flagId && meta.flagTitle) || flagId;
+            const peopleNames = (flag?.people || []).map((p) => p.name);
+            co.resolveFlag({ reportDate: meta.reportDate, flagId, centerKey: center.key, userId, note, actionType, peopleNames, via: 'modal' });
+            co.appendCenterHitlLog({
+                centerLabel: center.label,
+                kind: 'Task Handled (Modal)',
+                text: note,
+                userId,
+                reportDate: meta.reportDate,
+                flagTitle: title,
+            });
+            titles.push(title);
+        }
         if (meta.channel) {
+            const head =
+                titles.length === 1
+                    ? `✅ *${escapeMrkdwn(titles[0])}* marked handled by <@${userId}> — _${escapeMrkdwn(rawNote)}_`
+                    : `✅ ${titles.length} tasks marked handled by <@${userId}> — _${escapeMrkdwn(rawNote)}_\n${titles.map((t) => `• *${escapeMrkdwn(t)}*`).join('\n')}`;
             await reply(
                 meta.channel,
                 meta.messageTs,
-                `✅ *${escapeMrkdwn(meta.flagTitle)}* marked handled by <@${userId}> — _${escapeMrkdwn(rawNote)}_` +
-                    (actionType === 'scheduled_this_week' ? '\n_(Note: this flag will continue firing tomorrow until the record is logged in Apricot.)_' : '')
+                head +
+                    (actionType === 'scheduled_this_week' ? '\n_(Note: scheduled tasks will continue firing tomorrow until the record is logged in Apricot.)_' : '')
             );
         }
         await refreshCenterViews(meta.reportDate, center.key);
     } catch (e) {
-        console.error('[Slack HQ] Flag handled modal submission failed:', e.data?.error || e.message || e);
+        console.error('[Slack HQ] Task handled modal submission failed:', e.data?.error || e.message || e);
     }
     return true;
 }
@@ -3627,7 +3664,14 @@ async function startSlackHq() {
     socket.on('message', onMessage);
     socket.on('app_home_opened', onAppHomeOpened);
     socket.on('interactive', onInteractive);
-    socket.on('error', (e) => console.error('[Slack HQ] Socket error:', e?.message || e));
+    socket.on('error', (e) => {
+        // Socket Mode WebSocket drops are routine (Slack recycles connections); the client auto-reconnects.
+        if (e?.code === 'slack_socket_mode_websocket_error' || e?.name === 'SMWebsocketError') {
+            console.warn(`[Slack HQ] Transient WebSocket close (auto-reconnecting)${e?.message ? `: ${String(e.message).split('\n')[0].slice(0, 160)}` : ''}`);
+            return;
+        }
+        console.error('[Slack HQ] Socket error:', e?.message || e);
+    });
 
     try {
         await socket.start();
@@ -3658,4 +3702,5 @@ module.exports = {
     postGapNudgeCard,
     postCenterOpsRollup,
     loadEvaluationRows,
+    transitionJob, // reviewer-decision gate (exported for offline tests)
 };

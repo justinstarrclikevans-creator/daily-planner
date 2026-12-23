@@ -10,6 +10,11 @@
 const path = require('path');
 const crypto = require('crypto');
 
+// Keep test runs out of the live supervision log (data/approval-decisions.jsonl).
+if (!process.env.APPROVAL_AUDIT_DIR) {
+    process.env.APPROVAL_AUDIT_DIR = require('fs').mkdtempSync(path.join(require('os').tmpdir(), 'approval-audit-'));
+}
+
 function getPath(row, col) {
     const m = /^([a-z_]+)->>([A-Za-z0-9_]+)$/.exec(col);
     if (m) {

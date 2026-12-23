@@ -1,6 +1,21 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { supabaseFetch, isMissingRelationResponse } from '@/lib/supabaseServer';
 import { HITL_LIST_KEYS, mergePayloadQaThreads, stripTempQaEntries } from '@/lib/hitl-qa';
+import { guardApiMutation, MAX_API_BODY_BYTES } from '@/lib/apiGuard';
+import { APPROVAL_GATE_KEY, stampApproval } from '@/lib/approvalGate';
+
+/** Approval Queue: statuses a reviewer decision may start from (precondition enforced atomically in the PATCH filter). */
+const DECIDABLE_FROM: Record<string, string[]> = {
+  approve: ['needs_approval'],
+  reject: ['needs_approval', 'failed', 'expired', 'queued'],
+  retry_execute: ['failed', 'expired'],
+};
+/** Statuses that may only be reached through an explicit reviewer action — never via a raw `status` field. */
+const REVIEWER_ONLY_STATUSES = new Set(['approved', 'executed', 'running']);
+
+function denyMutation(req: NextRequest) {
+  return guardApiMutation(req, { secret: process.env.TODO_API_SECRET, maxBytes: MAX_API_BODY_BYTES });
+}
 
 export const dynamic = 'force-dynamic';
 
@@ -40,6 +55,8 @@ export async function GET(req: NextRequest) {
 }
 
 export async function POST(req: NextRequest) {
+  const denied = denyMutation(req);
+  if (denied) return denied;
   try {
     const body = await req.json();
 
@@ -127,8 +144,8 @@ export async function POST(req: NextRequest) {
     let requestedStatus = String(body.status || 'queued');
     // Strict 1-tap approval: outbound email / Slack jobs can only be created as drafts.
     // They reach 'approved' exclusively via the PATCH 'approve' action (Justin's tap).
-    const OUTBOUND_JOB_TYPES = ['email_outreach', 'slack_message', 'task_assist'];
-    if (OUTBOUND_JOB_TYPES.includes(jobType) && !['queued', 'needs_approval'].includes(requestedStatus)) {
+    // Approval Queue: every agent action is created as queued (to draft) or needs_approval — never pre-approved.
+    if (!['queued', 'needs_approval'].includes(requestedStatus)) {
       requestedStatus = 'queued';
     }
     const payload = {
@@ -178,6 +195,8 @@ export async function POST(req: NextRequest) {
 }
 
 export async function PATCH(req: NextRequest) {
+  const denied = denyMutation(req);
+  if (denied) return denied;
   try {
     const body = await req.json();
     const id = String(body.id || '').trim();
@@ -207,10 +226,17 @@ export async function PATCH(req: NextRequest) {
       }
       patch.output_payload = nextPayload;
     }
+    if (body.title !== undefined) {
+      // Title is part of the approval hash; status filters below keep it frozen once approved/executed.
+      patch.title = String(body.title);
+    }
     if (body.revisionFeedback !== undefined || body.revision_feedback !== undefined) {
       patch.revision_feedback = String(body.revisionFeedback ?? body.revision_feedback ?? '');
     }
 
+    // Atomic precondition: the PATCH only matches rows still in an allowed "from" status.
+    let statusFilter = '';
+    const decisionKey = action === 'retry' && body.retryMode === 'execute' ? 'retry_execute' : action;
     switch (action) {
       case 'approve':
         patch.status = 'approved';
@@ -219,6 +245,7 @@ export async function PATCH(req: NextRequest) {
       case 'revise':
         patch.status = 'queued';
         patch.execution_error = '';
+        statusFilter = '&status=not.in.(approved,executed)';
         break;
       case 'reject':
         patch.status = 'rejected';
@@ -226,13 +253,46 @@ export async function PATCH(req: NextRequest) {
       case 'retry':
         patch.status = body.retryMode === 'execute' ? 'approved' : 'queued';
         patch.execution_error = '';
+        if (body.retryMode !== 'execute') statusFilter = '&status=not.in.(approved,executed)';
         break;
       default:
-        if (body.status) patch.status = String(body.status);
+        if (body.status) {
+          const requested = String(body.status);
+          if (REVIEWER_ONLY_STATUSES.has(requested)) {
+            return NextResponse.json({ error: `Status "${requested}" can only be set by a reviewer action.` }, { status: 400 });
+          }
+          patch.status = requested;
+        }
+        // Draft edits never touch an approved (about-to-execute / executing) action; titles also freeze once executed.
+        statusFilter = patch.title !== undefined ? '&status=not.in.(approved,executed)' : '&status=neq.approved';
         break;
     }
+    if (DECIDABLE_FROM[decisionKey]) {
+      statusFilter = `&status=in.(${DECIDABLE_FROM[decisionKey].join(',')})`;
+    }
 
-    const res = await supabaseFetch(`/agent_jobs?id=eq.${encodeURIComponent(id)}`, {
+    // Approve / retry-execute: bind the approval to the exact content being approved (payload hash stamp).
+    if (patch.status === 'approved') {
+      const curRes = await supabaseFetch(
+        `/agent_jobs?id=eq.${encodeURIComponent(id)}&select=job_type,title,status,output_markdown,output_payload&limit=1`
+      );
+      const rows = curRes && curRes.ok ? await curRes.json().catch(() => []) : [];
+      const current = rows?.[0];
+      if (!current) {
+        return NextResponse.json({ error: 'Job not found or Supabase unreachable.' }, { status: 404 });
+      }
+      patch.output_payload = stampApproval({
+        job_type: current.job_type,
+        title: (patch.title as string | undefined) ?? current.title,
+        output_markdown: patch.output_markdown !== undefined ? patch.output_markdown : current.output_markdown,
+        output_payload: patch.output_payload !== undefined ? patch.output_payload : current.output_payload,
+      });
+    } else if (patch.output_payload && typeof patch.output_payload === 'object') {
+      // A stale client can never forge or carry forward a reviewer stamp outside an approve action.
+      delete (patch.output_payload as Record<string, unknown>)[APPROVAL_GATE_KEY];
+    }
+
+    const res = await supabaseFetch(`/agent_jobs?id=eq.${encodeURIComponent(id)}${statusFilter}`, {
       method: 'PATCH',
       headers: { Prefer: 'return=representation' },
       body: JSON.stringify(patch),
@@ -244,6 +304,12 @@ export async function PATCH(req: NextRequest) {
     }
 
     const updated = await res.json();
+    if (statusFilter && Array.isArray(updated) && updated.length === 0) {
+      return NextResponse.json(
+        { error: 'This action was already decided or is executing — refresh to see its current status.' },
+        { status: 409 }
+      );
+    }
     return NextResponse.json({
       success: true,
       job: Array.isArray(updated) ? updated[0] : null,
@@ -254,6 +320,8 @@ export async function PATCH(req: NextRequest) {
 }
 
 export async function DELETE(req: NextRequest) {
+  const denied = denyMutation(req);
+  if (denied) return denied;
   try {
     const { searchParams } = new URL(req.url);
     const id = String(searchParams.get('id') || '').trim();

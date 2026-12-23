@@ -353,6 +353,90 @@ const NOW = new Date('2026-12-21T14:05:00Z');
         check('no reminders once all signed off', rem2.results.every((r) => r.status === 'approved'));
     });
 
+    await section('7b. Stage #program pay review report (1-tap approval + dedupe + PII-free)', async () => {
+        const { createMockSupabase } = require('./test-mocks');
+        const sb = createMockSupabase({ agent_jobs: [] });
+        const fakePdfPath = path.join(TMP_DIR, 'First_Shift_Pay_Report_Program_Review_2026-12-14_to_2026-12-18.pdf');
+        fs.writeFileSync(fakePdfPath, '%PDF-1.4 fake');
+        let pdfCalls = 0;
+        const pdfGenerator = async (wkMon, ov) => {
+            pdfCalls += 1;
+            return { ok: true, pdfPath: fakePdfPath, summary: `wk=${wkMon} ov=${Object.keys(ov).length}` };
+        };
+        const section7bLoader = async (args) => {
+            const base = await fixtureLoader(args);
+            return {
+                ...base,
+                enrollments: [
+                    ...base.enrollments,
+                    { record_id: '2098', name: 'LastWeek Starter', center: 'Columbia', start_date: '2026-12-14', end_date: '' },
+                    { record_id: '82929', name: 'Tyler Kershaw', center: 'Columbia', start_date: '2026-12-21', end_date: '' },
+                    { record_id: '81798', name: 'Davon Thompson', center: 'Columbia', start_date: '2026-11-10', end_date: '2026-12-15', exit_reason: 'Withdrew / Stopped Attending' },
+                ],
+            };
+        };
+        const r1 = await mps.stageProgramPayReviewReport({ week: WEEK, now: NOW, supabase: sb, loader: section7bLoader, statePath: STATE_PATH, pdfGenerator });
+        check('stages needs_approval job', r1.staged === true && pdfCalls === 1 && sb.tables.agent_jobs.length === 1);
+        const job = sb.tables.agent_jobs[0];
+        check('job targets #program (C05EMJNGJNR) as slack_message with filePath', job.job_type === 'slack_message' && job.status === 'needs_approval' && job.output_payload.slackChannelId === mps.PROGRAM_CHANNEL_ID && job.output_payload.filePath === fakePdfPath && job.output_payload.subType === 'program_pay_review');
+        check('message & markdown contain zero SSN / DOB / street address', !/\b\d{3}-\d{2}-\d{4}\b/.test(job.output_markdown) && !job.output_markdown.includes(FAKE_SSN) && !job.output_markdown.includes(FAKE_DOB) && !job.output_markdown.includes(FAKE_STREET));
+        check('message includes center totals', job.output_payload.messageText.includes('*Charleston:*') && job.output_payload.messageText.includes('*Columbia:*') && job.output_payload.messageText.includes('*Spartanburg:*'));
+        const startsSection = (job.output_payload.messageText.split('📤')[0] || '').split('📥')[1] || '';
+        check('New Starts shows Today, 2026-12-21 (2 starts) including Tyler Kershaw', job.output_payload.messageText.includes('New Starts (Today, 2026-12-21) — 2:') && startsSection.includes('Hotel Tester (#1006, Charleston)') && startsSection.includes('Tyler Kershaw (#82929, Columbia)'));
+        check('New Starts excludes last week (2026-12-14) starter', !startsSection.includes('LastWeek Starter'));
+        check('Exits includes 2026-12-14 to 2026-12-21 window and Davon Thompson', job.output_payload.messageText.includes('Exits (2026-12-14 to 2026-12-21)') && job.output_payload.messageText.includes('Davon Thompson (#81798, Columbia)'));
+        const r2 = await mps.stageProgramPayReviewReport({ week: WEEK, now: NOW, supabase: sb, loader: section7bLoader, statePath: STATE_PATH, pdfGenerator });
+        check('second call dedupes (still 1 job, PDF not regenerated)', r2.skipped === true && r2.reason === 'already_staged' && pdfCalls === 1 && sb.tables.agent_jobs.length === 1);
+        const r3 = await mps.stageProgramPayReviewReport({ week: WEEK, now: NOW, force: true, supabase: sb, loader: section7bLoader, statePath: STATE_PATH, pdfGenerator });
+        check('force:true updates pending needs_approval job in place', r3.staged === true && r3.updated === true && r3.jobId === r1.jobId && sb.tables.agent_jobs.length === 1);
+        sb.tables.agent_jobs[0].status = 'executed';
+        const r4 = await mps.stageProgramPayReviewReport({ week: WEEK, now: NOW, force: true, supabase: sb, loader: section7bLoader, statePath: STATE_PATH, pdfGenerator });
+        check('force:true after executed creates new rerun needs_approval job', r4.staged === true && r4.rerun === true && r4.jobId !== r1.jobId && sb.tables.agent_jobs.length === 2 && sb.tables.agent_jobs[1].title.includes('Updated'));
+        sb.tables.agent_jobs[1].output_payload.slackHqChannelId = 'C_HQ';
+        sb.tables.agent_jobs[1].output_payload.slackHqMessageTs = '1700000123.456';
+        const r5 = await mps.stageProgramPayReviewReport({ week: WEEK, now: NOW, force: true, supabase: sb, loader: section7bLoader, statePath: STATE_PATH, pdfGenerator });
+        check('force:true with executed + pending keeps Updated title & slackHqMessageTs', r5.staged === true && r5.updated === true && r5.jobId === r4.jobId && sb.tables.agent_jobs.length === 2 && sb.tables.agent_jobs[1].title.includes('Updated') && sb.tables.agent_jobs[1].output_payload.messageText.includes('Updated First Shift') && sb.tables.agent_jobs[1].output_payload.slackHqMessageTs === '1700000123.456');
+    });
+
+    await section('7c. Stage #first-shift-payments payroll report (1-tap approval + dedupe + zero PII in card text)', async () => {
+        const { createMockSupabase } = require('./test-mocks');
+        const sb = createMockSupabase({ agent_jobs: [] });
+        const fakePdfPath = path.join(TMP_DIR, 'First_Shift_Pay_Report_2026-12-14_to_2026-12-18.pdf');
+        fs.writeFileSync(fakePdfPath, '%PDF-1.4 fake 2-page');
+        let pdfCalls = 0;
+        const pdfGenerator = async (wkMon, ov) => {
+            pdfCalls += 1;
+            return { ok: true, pdfPath: fakePdfPath, summary: `wk=${wkMon} ov=${Object.keys(ov).length}` };
+        };
+        const section7cLoader = async (args) => {
+            const base = await fixtureLoader(args);
+            return {
+                ...base,
+                enrollments: [
+                    ...base.enrollments,
+                    { record_id: '2098', name: 'LastWeek Starter', center: 'Columbia', start_date: '2026-12-14', end_date: '' },
+                    { record_id: '82929', name: 'Tyler Kershaw', center: 'Columbia', start_date: '2026-12-21', end_date: '' },
+                    { record_id: '81798', name: 'Davon Thompson', center: 'Columbia', start_date: '2026-11-10', end_date: '2026-12-15', exit_reason: 'Withdrew / Stopped Attending' },
+                ],
+            };
+        };
+        const r1 = await mps.stageFirstShiftPaymentsReport({ week: WEEK, now: NOW, supabase: sb, loader: section7cLoader, statePath: STATE_PATH, pdfGenerator });
+        check('stages needs_approval job', r1.staged === true && pdfCalls === 1 && sb.tables.agent_jobs.length === 1);
+        const job = sb.tables.agent_jobs[0];
+        check('job targets #first-shift-payments (C0BA0AUGNKB) with filePath', job.job_type === 'slack_message' && job.status === 'needs_approval' && job.output_payload.slackChannelId === 'C0BA0AUGNKB' && job.output_payload.recipientName === '#first-shift-payments' && job.output_payload.filePath === fakePdfPath && job.output_payload.subType === 'first_shift_payments_report');
+        check('card text & markdown contain zero SSN / DOB / street address', !/\b\d{3}-\d{2}-\d{4}\b/.test(job.output_markdown) && !job.output_markdown.includes(FAKE_SSN) && !job.output_markdown.includes(FAKE_DOB) && !job.output_markdown.includes(FAKE_STREET));
+        check('message includes Total Payroll & center lines', job.output_payload.messageText.includes('• Total Payroll:') && job.output_payload.messageText.includes('• Charleston:') && job.output_payload.messageText.includes('• Columbia:') && job.output_payload.messageText.includes('• Spartanburg:'));
+        check('New Starts bullet includes Today 2026-12-21 (2) + Tyler Kershaw and excludes LastWeek Starter', job.output_payload.messageText.includes('New Starts (Today, 2026-12-21 — 2, Page 2 PEX / W-9 setup info included):') && job.output_payload.messageText.includes('Tyler Kershaw (#82929, Columbia 12/21)') && !job.output_payload.messageText.includes('LastWeek Starter'));
+        check('Exits bullet includes 2026-12-14 to 2026-12-21 and Davon Thompson', job.output_payload.messageText.includes('Exits (2026-12-14 to 2026-12-21 — 1):') && job.output_payload.messageText.includes('Davon Thompson (#81798, Columbia 12/15 — Withdrew / Stopped Attending)'));
+        const r2 = await mps.stageFirstShiftPaymentsReport({ week: WEEK, now: NOW, supabase: sb, loader: section7cLoader, statePath: STATE_PATH, pdfGenerator });
+        check('second call dedupes (still 1 job, PDF not regenerated)', r2.skipped === true && r2.reason === 'already_staged' && pdfCalls === 1 && sb.tables.agent_jobs.length === 1);
+        const r3 = await mps.stageFirstShiftPaymentsReport({ week: WEEK, now: NOW, force: true, supabase: sb, loader: section7cLoader, statePath: STATE_PATH, pdfGenerator });
+        check('force:true updates pending job in place', r3.staged === true && r3.updated === true && r3.jobId === r1.jobId && sb.tables.agent_jobs.length === 1);
+        sb.tables.agent_jobs[0].status = 'executed';
+        const r4 = await mps.stageFirstShiftPaymentsReport({ week: WEEK, now: NOW, force: true, supabase: sb, loader: section7cLoader, statePath: STATE_PATH, pdfGenerator });
+        check('force:true after executed creates Updated rerun job', r4.staged === true && r4.rerun === true && r4.jobId !== r1.jobId && sb.tables.agent_jobs.length === 2 && sb.tables.agent_jobs[1].title.includes('Updated') && sb.tables.agent_jobs[1].output_payload.messageText.startsWith('Updated First Shift Payroll Report'));
+    });
+
     await section('8. Preview + no-PII / no-network guarantees', async () => {
         const preview = await mps.buildPreview({ week: WEEK, loader: fixtureLoader, statePath: STATE_PATH });
         check('preview builds 3 center cards', preview.length === 3 && preview.every((p) => p.blocks[0].type === 'header'));

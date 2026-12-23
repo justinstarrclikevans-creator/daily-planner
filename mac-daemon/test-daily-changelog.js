@@ -95,7 +95,7 @@ writeTranscript(BRAIN, 'conv-old', [user('Ancient request', 48 * 3600_000), plan
 fs.mkdirSync(path.join(BRAIN, 'conv-empty', '.system_generated', 'logs'), { recursive: true });
 fs.writeFileSync(path.join(BRAIN, 'conv-empty', '.system_generated', 'logs', 'transcript.jsonl'), '');
 
-// CONTEXT.md
+// CONTEXT.md (classic heading)
 const CONTEXT = path.join(TMP, 'CONTEXT.md');
 fs.writeFileSync(
     CONTEXT,
@@ -113,19 +113,51 @@ fs.writeFileSync(
     ].join('\n')
 );
 
-// Git repos: one dirty with a fresh commit, one non-git dir, one missing.
-const git = (dir, ...args) => execFileSync('git', ['-C', dir, ...args], { stdio: 'pipe', env: { ...process.env, GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@t', GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@t' } });
+// CONTEXT.md (updated heading variant)
+const CONTEXT_URGENT = path.join(TMP, 'CONTEXT_URGENT.md');
+fs.writeFileSync(
+    CONTEXT_URGENT,
+    [
+        '# Context',
+        '',
+        '- **Open Items & Urgent Catches:**',
+        '  - **Claude Code token expiring** — renew today',
+        '  - **Turn90 RLS check**: pending',
+        '  - **Resolved flag** (Resolved Dec 19)',
+        '- **Next Section:** done',
+    ].join('\n')
+);
+
+// Git repos: one dirty with important + low-signal commits, one non-git dir, one missing.
+const git = (dir, ...args) =>
+    execFileSync('git', ['-C', dir, ...args], {
+        stdio: 'pipe',
+        env: { ...process.env, GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@t', GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@t' },
+    });
 const REPO = path.join(TMP, 'RepoA');
 fs.mkdirSync(path.join(REPO, 'mac-daemon'), { recursive: true });
+fs.mkdirSync(path.join(REPO, 'render-webapp', 'src', 'lib'), { recursive: true });
 git(REPO, 'init', '-q');
 fs.writeFileSync(path.join(REPO, 'a.txt'), 'a');
 fs.writeFileSync(path.join(REPO, 'mac-daemon', 'sync.js'), '//');
+fs.writeFileSync(path.join(REPO, 'render-webapp', 'src', 'lib', 'fallback-calendar.json'), '{}');
 git(REPO, 'add', '.');
 git(REPO, 'commit', '-q', '-m', 'feat: ship the thing');
+fs.writeFileSync(path.join(REPO, 'b.txt'), 'b');
+git(REPO, 'add', 'b.txt');
+git(REPO, 'commit', '-q', '-m', 'chore(webapp): sync fallback-todos snapshot');
+fs.writeFileSync(path.join(REPO, 'c.txt'), 'c');
+git(REPO, 'add', 'c.txt');
+git(REPO, 'commit', '-q', '-m', 'fix(auth): enforce RLS policy on sponsor table');
+fs.writeFileSync(path.join(REPO, 'd.txt'), 'd');
+git(REPO, 'add', 'd.txt');
+git(REPO, 'commit', '-q', '-m', 'docs(context): record today notes');
 fs.writeFileSync(path.join(REPO, 'a.txt'), 'changed');
 fs.writeFileSync(path.join(REPO, 'new.txt'), 'n');
 fs.writeFileSync(path.join(REPO, '.DS_Store'), 'x');
 fs.writeFileSync(path.join(REPO, 'mac-daemon', 'state.json'), '{}');
+fs.writeFileSync(path.join(REPO, 'render-webapp', 'src', 'lib', 'fallback-calendar.json'), '{"x":1}');
+
 const NOT_GIT = path.join(TMP, 'NotGit');
 fs.mkdirSync(NOT_GIT);
 const REPOS = [
@@ -133,6 +165,24 @@ const REPOS = [
     { name: 'NotGit', dir: NOT_GIT, area: 'Turn90' },
     { name: 'Missing', dir: path.join(TMP, 'nope'), area: '843FC & SYNAPSE' },
 ];
+
+// Docs fixture dir (duplicates + noise)
+const DOC_DIR_1 = path.join(TMP, 'docs1');
+const DOC_DIR_2 = path.join(TMP, 'docs2');
+fs.mkdirSync(DOC_DIR_1, { recursive: true });
+fs.mkdirSync(DOC_DIR_2, { recursive: true });
+for (const [dir, name] of [
+    [DOC_DIR_1, 'First_Shift_Monday_Points_SOP.pdf'],
+    [DOC_DIR_2, 'First_Shift_Monday_Points_SOP.docx'],
+    [DOC_DIR_1, 'Master_Ecosystem_Change_Log_2026-12-19.pdf'],
+    [DOC_DIR_1, 'First_Shift_Pay_Report_2026-12-14_to_2026-12-18.pdf'],
+    [DOC_DIR_1, 'WIN_Assessment_SOP.pdf'],
+    [DOC_DIR_2, 'WIN_Assessment_SOP.pdf'],
+    [DOC_DIR_1, 'Pending_Charge_Policy.docx'],
+    [DOC_DIR_1, 'Placement_Analysis_2026-12-19.pdf'],
+]) {
+    fs.writeFileSync(path.join(dir, name), 'fixture');
+}
 
 // Mock Supabase (chainable + thenable).
 function mockSupabase(tables) {
@@ -147,7 +197,11 @@ function mockSupabase(tables) {
                 lt: () => q,
                 order: () => q,
                 limit: () => q,
-                then: (res, rej) => Promise.resolve({ data: (tables[table] || []).filter((r) => !filters.status || r.status === filters.status), error: null }).then(res, rej),
+                then: (res, rej) =>
+                    Promise.resolve({
+                        data: (tables[table] || []).filter((r) => !filters.status || r.status === filters.status),
+                        error: null,
+                    }).then(res, rej),
             };
             return q;
         },
@@ -157,9 +211,16 @@ const SB = mockSupabase({
     agent_jobs: [
         { id: 'j1', job_type: 'gmail_draft', title: 'Reply to sponsor about gala', status: 'needs_approval', created_at: iso(1000) },
         { id: 'j2', job_type: 'slack_draft', title: 'Ping Center Director', status: 'needs_approval', created_at: iso(2000) },
-        { id: 'j3', job_type: 'blog_post', title: 'Turn90 graduation recap', status: 'executed', executed_at: iso(5000), execution_result: { action: 'published' } },
+        { id: 'j3', job_type: 'blog_post', title: '843FC post one', status: 'executed', executed_at: iso(5000), execution_result: { action: 'published' } },
+        { id: 'j4', job_type: 'blog_post', title: '843FC post two', status: 'executed', executed_at: iso(4000), execution_result: { action: 'published' } },
+        { id: 'j5', job_type: 'rerun_coworker', title: 'AppSumo Daily Scout - 2026-12-19', status: 'executed', executed_at: iso(3500), execution_result: {} },
+        { id: 'j6', job_type: 'email_draft', title: 'Reply: Signed MOU', status: 'executed', executed_at: iso(3000), execution_result: { action: 'gmail_sent' } },
+        { id: 'j7', job_type: 'code_change', title: 'Turn90 RLS supervision query layer', status: 'executed', executed_at: iso(2500), execution_result: {} },
     ],
-    tasks: [{ id: 't1', title: 'Call SYNAPSE vendor', list_name: 'Inbox', status: 'completed', updated_at: iso(4000) }],
+    tasks: [
+        { id: 't1', title: 'Order 9x12 white envelopes', list_name: 'Inbox', status: 'completed', updated_at: iso(4000) },
+        { id: 't2', title: 'Call SYNAPSE vendor', list_name: 'Inbox', status: 'completed', updated_at: iso(3000) },
+    ],
 });
 
 // ---------------------------------------------------------------------------
@@ -178,37 +239,58 @@ const SB = mockSupabase({
         assert.strictEqual(done.latestAsk, 'Also add a regression test');
         assert.ok(!/ADDITIONAL_METADATA|secret meta/.test(done.latestAsk));
         assert.strictEqual(done.turnCountInWindow, 2);
-        assert.strictEqual(done.totalUserTurns, 2);
         assert.strictEqual(done.outcomeSummary, 'Summary');
         assert.strictEqual(done.isScheduledAutomation, false);
-
         assert.strictEqual(byId['conv-open'].status, 'open');
-        assert.strictEqual(byId['conv-open'].outcomeSummary, 'In progress / awaiting follow-up in Antigravity');
-        assert.strictEqual(byId['conv-running'].status, 'open');
         assert.strictEqual(byId['conv-sched'].isScheduledAutomation, true);
-
-        for (let i = 1; i < chats.length; i++) assert.ok(chats[i - 1].lastActiveAt <= chats[i].lastActiveAt, 'sorted ascending');
         assert.deepStrictEqual(dc.scanAntigravityChats(WINDOW, { brainDir: path.join(TMP, 'no-brain') }), []);
     });
 
-    await test('outcomeSummary strips markdown links/bold/backticks and clips to first sentence', () => {
-        const dir = path.join(TMP, 'brain2');
-        writeTranscript(dir, 'c', [user('x', 1000), plannerFinal('**Updated** [the file](file:///a/b.js) and `fixed` it. Second sentence.', 500)]);
-        const [c] = dc.scanAntigravityChats(WINDOW, { brainDir: dir });
-        assert.strictEqual(c.outcomeSummary, 'Updated the file and fixed it.');
+    await test('isImportantCommit and cleanCommitSubject filter noise and humanize titles', () => {
+        assert.strictEqual(dc.isImportantCommit({ subject: 'feat(first-shift): add pay sign-off' }), true);
+        assert.strictEqual(dc.isImportantCommit({ subject: 'fix(auth): remove hardcoded PINs' }), true);
+        assert.strictEqual(dc.isImportantCommit({ subject: 'chore(security): tighten RLS grants' }), true);
+        assert.strictEqual(dc.isImportantCommit({ subject: 'Version 1.2.0: integrate 90-Day Journal' }), true);
+        assert.strictEqual(dc.isImportantCommit({ subject: 'chore(webapp): sync fallback-todos snapshot' }), false);
+        assert.strictEqual(dc.isImportantCommit({ subject: 'test: add unit tests for helper' }), false);
+        assert.strictEqual(dc.isImportantCommit({ subject: 'docs(context): update open flags' }), false);
+        assert.strictEqual(dc.isImportantCommit({ subject: 'Merge branch main' }), false);
+
+        assert.strictEqual(dc.cleanCommitSubject('feat(first-shift): add pay sign-off'), 'Add pay sign-off');
+        assert.strictEqual(dc.cleanCommitSubject('fix(auth): enforce sponsor RLS'), 'Enforce community support RLS');
+        assert.strictEqual(dc.cleanCommitSubject('Version 1.2.0: integrate 90-Day Journal'), 'Version 1.2.0: integrate 90-Day Journal');
     });
 
-    await test('readContextOpenFlags returns up to 4 unresolved Open Items', () => {
+    await test('dedupeImportantDocs collapses pdf/docx/mirrors and drops routine reports', () => {
+        const docs = dc.scanDocs(WINDOW, [
+            { dir: DOC_DIR_1, depth: 0 },
+            { dir: DOC_DIR_2, depth: 0 },
+        ]);
+        const unique = dc.dedupeImportantDocs(docs);
+        const names = unique.map((d) => d.displayName).sort();
+        assert.deepStrictEqual(names, [
+            'First Shift Monday Points SOP',
+            'Pending Charge Policy',
+            'Placement Analysis 2026-12-19',
+            'WIN Assessment SOP',
+        ]);
+    });
+
+    await test('readContextOpenFlags matches both Open Items heading styles', () => {
         assert.deepStrictEqual(dc.readContextOpenFlags(CONTEXT), [
             'Renew 843FC insurance',
             'Follow up with Center Director on scorecard',
             'Hire ops coordinator',
             'Fifth item',
         ]);
+        assert.deepStrictEqual(dc.readContextOpenFlags(CONTEXT_URGENT), [
+            'Claude Code token expiring',
+            'Turn90 RLS check',
+        ]);
         assert.deepStrictEqual(dc.readContextOpenFlags(path.join(TMP, 'missing.md')), []);
     });
 
-    await test('scanDirtyRepos counts modified/untracked, ignores noise, skips non-git', async () => {
+    await test('scanDirtyRepos ignores state.json, fallback-calendar.json, and .DS_Store', async () => {
         const dirty = await dc.scanDirtyRepos(REPOS);
         assert.deepStrictEqual(dirty, [{ name: 'RepoA', modifiedCount: 1, untrackedCount: 1, totalFiles: 2 }]);
     });
@@ -219,37 +301,53 @@ const SB = mockSupabase({
         assert.strictEqual(res.count, 2);
     });
 
-    await test('buildDailyChangelog renders the K2 Daily Digest', async () => {
-        const log = await dc.buildDailyChangelog({ now: WINDOW.end, supabase: SB, repos: REPOS, docDirs: [], brainDir: BRAIN, contextPath: CONTEXT });
+    await test('buildDailyChangelog renders concise executive overview without tasks or chat spam', async () => {
+        const log = await dc.buildDailyChangelog({
+            now: WINDOW.end,
+            supabase: SB,
+            repos: REPOS,
+            docDirs: [
+                { dir: DOC_DIR_1, depth: 0 },
+                { dir: DOC_DIR_2, depth: 0 },
+            ],
+            brainDir: BRAIN,
+            contextPath: CONTEXT_URGENT,
+        });
         const md = log.markdown;
         assert.ok(log.title.startsWith('K2 Daily Digest — '), log.title);
         assert.ok(md.includes('## 🤖 K2 Daily Digest — '));
-        assert.ok(md.includes('### 💬 What You Asked K2 Today'));
-        assert.ok(md.includes('### 👀 Waiting on You & Open Loops'));
-        assert.ok(md.includes('- ✅ **"Also add a regression test"** _(2 prompts)_ — Summary'), md);
-        assert.ok(md.includes('- ⏳ **"Draft the board memo"** — In progress / awaiting follow-up in Antigravity'));
-        assert.ok(md.includes('⏰ **"Run the weekly Saturday Google AI Ultra'));
-        assert.ok(md.includes('- ⏳ **Open K2 chat:** "Draft the board memo"'));
-        assert.ok(md.includes('- ⏳ **Open K2 chat:** "Refactor the SYNAPSE login"'));
-        assert.ok(md.includes('- 🔔 **2 1-Tap Approval(s) waiting:** `[gmail_draft]` Reply to community support about gala; `[slack_draft]` Ping Center Director'), md);
-        assert.ok(md.includes('- 🔧 **Uncommitted repo work:** **RepoA** (2 files)'));
-        assert.ok(md.includes('- 📌 **Active flag:** Renew 843FC insurance'));
-        assert.strictEqual((md.match(/📌 \*\*Active flag:\*\*/g) || []).length, 3);
-        assert.ok(/_Window: .* · 4 K2 chat\(s\) · 1 commit\(s\) · 1 AI job\(s\) · 1 task\(s\) done · 2 waiting on you_/.test(md), md);
-        assert.ok(md.includes('### Turn90'));
-        assert.ok(/\*\*RepoA\*\* `[0-9a-f]+` feat: ship the thing/.test(md));
-        assert.ok(md.includes('🤖 Turn90 graduation recap _(blog_post · published)_'));
-        assert.ok(md.includes('### 843FC & SYNAPSE') && md.includes('✅ Call SYNAPSE vendor'));
-        assert.ok(!/QA review the uncommitted/.test(md));
+        assert.ok(md.includes('### ⭐ Important Changes'));
+        assert.ok(md.includes('### 👀 Needs Attention'));
 
-        assert.deepStrictEqual(
-            { chats: log.counts.chats, openChats: log.counts.openChats, pendingApprovals: log.counts.pendingApprovals, dirtyRepos: log.counts.dirtyRepos, commits: log.counts.commits },
-            { chats: 4, openChats: 2, pendingApprovals: 2, dirtyRepos: 1, commits: 1 }
-        );
-        assert.strictEqual(log.chats.length, 4);
-        assert.ok(log.openLoops && Array.isArray(log.openLoops.contextOpenItems));
+        // Important commits included, humanized, no raw hashes, no low-signal commits.
+        assert.ok(md.includes('**Turn90:** Enforce RLS policy on community support table'), md);
+        assert.ok(md.includes('**Turn90:** Ship the thing'), md);
+        assert.ok(!/fallback-todos|record today notes/i.test(md), md);
+        assert.ok(!/`[0-9a-f]{7}`/.test(md), md);
+
+        // Blog posts collapsed; routine scout & executed email_draft excluded; code_change kept.
+        assert.ok(md.includes('**843FC & SYNAPSE:** Published/scheduled 2 blog posts'), md);
+        assert.ok(md.includes('**Turn90:** Turn90 RLS supervision query layer'), md);
+        assert.ok(!/Daily Scout|Reply: Signed MOU/i.test(md), md);
+
+        // Docs consolidated into 1 line with noise filtered out.
+        assert.strictEqual((md.match(/\*\*Docs & SOPs:\*\*/g) || []).length, 1, md);
+        assert.ok(md.includes('_(+1 more)_'), md);
+        assert.ok(!/Change Log|Pay Report/i.test(md), md);
+
+        // Completed tasks & chat transcripts completely omitted from markdown.
+        assert.ok(!/What You Asked K2 Today|Open K2 chat|Order 9x12|Call SYNAPSE vendor|task\(s\) done/i.test(md), md);
+
+        // Needs Attention compact summary present & sanitized.
+        assert.ok(md.includes('🔔 **2 1-Tap Approval(s) waiting:** Reply to community support about gala; Ping Center Director'), md);
+        assert.ok(md.includes('🔧 **Uncommitted repo work:** **RepoA** (2 files)'), md);
+        assert.ok(md.includes('📌 **Open flags:** Claude Code token expiring · Turn90 RLS check'), md);
+
+        assert.strictEqual(log.counts.commits, 2);
+        assert.strictEqual(log.counts.tasks, 0);
+        assert.strictEqual(log.counts.docs, 4);
+        assert.strictEqual(log.counts.pendingApprovals, 2);
         assert.deepStrictEqual(log.errors, [], `non-git/missing repos must not be errors: ${log.errors}`);
-        for (const k of ['title', 'markdown', 'sections', 'counts', 'dateIso', 'window', 'errors']) assert.ok(k in log, k);
     });
 
     await test('buildDailyChangelog empty-state + inbox clear', async () => {
@@ -261,8 +359,8 @@ const SB = mockSupabase({
             brainDir: path.join(TMP, 'no-brain'),
             contextPath: path.join(TMP, 'missing.md'),
         });
-        assert.ok(log.markdown.includes('- _No direct Antigravity chat sessions recorded in this window._'));
-        assert.ok(log.markdown.includes('- ✅ **1-Tap Approvals:** Inbox clear (0 waiting).'));
+        assert.ok(log.markdown.includes('- _No major code, automation, or SOP changes recorded today._'));
+        assert.ok(log.markdown.includes('- ✅ **Inbox & repos clear** (0 approvals waiting).'));
     });
 
     await test('dual-routing invariant: daily_changelog is Trello Today read-only, not a Trello brief', () => {

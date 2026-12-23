@@ -1,14 +1,13 @@
 'use strict';
 
 /**
- * Automated Bulleted Daily Changelog (Card A4).
+ * Concise Daily Changelog / K2 Daily Digest.
  *
  * Scans the last 24h (or a full America/New_York day with --date=YYYY-MM-DD):
- *   - git commits in Turn90, ToDo App, SYNAPSE App, Training-Agent, LiturgyApp
- *   - Supabase agent_jobs executed + tasks completed
- *   - new/modified PDF & DOCX files on ~/Desktop and Turn90/docs/program-materials-2026-12/
- * and renders a bulleted markdown changelog grouped by area:
- *   Turn90 · Executive Command & Automations · 843FC & SYNAPSE · Documents & SOPs
+ *   - important git commits in Turn90, ToDo App, SYNAPSE App, Training-Agent, Assistant, LiturgyApp
+ *   - substantive executed Supabase agent_jobs (excluding routine briefs, scouts, and single drafts)
+ *   - deduplicated new/updated SOPs & docs (excluding routine report exports and self-referential logs)
+ * and renders a quick executive overview of important changes plus items needing attention.
  *
  * Delivery: a read-only `daily_changelog` agent_jobs card at the top of Trello "🎯 Today (Max 5)" (exactly like
  * the Daily Liturgy) — checking it off / moving it to Done acknowledges it. Scheduled 6:30 PM ET in sync.js.
@@ -41,10 +40,36 @@ const REPOS = Object.freeze([
 ]);
 const DOC_DIRS = Object.freeze([
     { dir: path.join(HOME, 'Desktop'), depth: 0 },
+    { dir: path.join(HOME, 'Desktop', 'Apricot Replacement'), depth: 3 },
+    { dir: path.join(HOME, 'Desktop', 'Trades'), depth: 3 },
+    { dir: path.join(HOME, 'Desktop', '843'), depth: 3 },
+    { dir: path.join(HOME, 'Desktop', 'Programs'), depth: 3 },
+    { dir: path.join(HOME, 'Desktop', 'AI & Systems'), depth: 3 },
     { dir: path.join(HOME, 'Desktop', 'Turn90', 'docs', 'program-materials-2026-12'), depth: 3 },
 ]);
 const AREAS = Object.freeze(['Turn90', 'Executive Command & Automations', '843FC & SYNAPSE', 'Documents & SOPs']);
-const SKIP_JOB_TYPES = new Set(['liturgy_brief', JOB_TYPE]);
+const SKIP_JOB_TYPES = new Set([
+    'liturgy_brief',
+    JOB_TYPE,
+    'training_brief',
+    'l10_brief',
+    'friday_admin_brief',
+    'friday_lscmi_brief',
+    'report_dispatch',
+    'email_draft',
+    'gmail_draft',
+    'slack_draft',
+    'social_reply',
+]);
+const SKIP_JOB_TITLE_RES = [/\b(?:daily scout|weekly ultra)\b/i];
+const HIGH_IMPACT_RE = /\b(?:security|auth|rls|cve|vuln|pay(?:roll)?|sign-?off|cutover|migration|schema|deploy|release|breaking)\b|\bv\d+\.\d+(?:\.\d+)?\b|^version\s+\d+\.\d+/i;
+const LOW_SIGNAL_SUBJECT_RE = /^(?:wip|merge\b|bump\b|lint\b|typo\b|format\b)|^(?:chore|style|test|tests|ci|build)(?:\([^)]*\))?!?:|^docs\((?:context|changelog|todo|notes|rerun|readme)\):|\b(?:sync|update|refresh|record|untrack)\b.*\b(?:fallback-(?:todos|calendar)|state\.json|context\.md|gitignore|snapshot|lockfile)\b/i;
+const DOC_NOISE_RE = /(?:change_?log|daily_?digest|skillcat_supervision_report|turn90_combined_report|first_shift_pay_report)/i;
+const AREA_SHORT_LABELS = Object.freeze({
+    Turn90: 'Turn90',
+    'Executive Command & Automations': 'Automations',
+    '843FC & SYNAPSE': '843FC & SYNAPSE',
+});
 const TURN90_JOB_TYPES = new Set(['training_brief', 'l10_brief', 'friday_lscmi_brief', 'report_dispatch', 'director_rule_proposal', 'knowledge_rule_save']);
 const BANNED_TERMS_RE = /\b(sponsorships?|sponsors?|sponsored|backline)\b/gi;
 
@@ -343,7 +368,7 @@ async function fetchPendingApprovals(sb) {
     }
 }
 
-const DIRTY_NOISE_RE = /(?:^|\/)(?:mac-daemon\/state\.json|\.DS_Store)$/;
+const DIRTY_NOISE_RE = /(?:^|\/)(?:mac-daemon\/state\.json|render-webapp\/src\/lib\/fallback-(?:calendar|todos)\.json|\.DS_Store)$/;
 
 function gitStatus(repo) {
     return new Promise((resolve) => {
@@ -379,7 +404,7 @@ function readContextOpenFlags(contextPath = path.join(HOME, 'Desktop', 'Assistan
         return [];
     }
     const lines = text.split('\n');
-    const startIdx = lines.findIndex((l) => /^\s*-\s+\*\*Open Items:\*\*/.test(l));
+    const startIdx = lines.findIndex((l) => /^\s*-\s+\*\*Open Items(?:\s*&\s*[^*]+)?:\*\*/i.test(l));
     if (startIdx === -1) return [];
     const baseIndent = lines[startIdx].search(/\S/);
     const items = [];
@@ -446,7 +471,55 @@ function jobVerb(job) {
     return 'done';
 }
 
-const AREA_CAPS = { commits: 25, jobs: 20, tasks: 15, docs: 12 };
+const MAX_COMMITS_PER_AREA = 3;
+const MAX_JOBS_PER_AREA = 2;
+
+function isImportantCommit(commit) {
+    const subject = String(commit?.subject || '').trim();
+    if (!subject) return false;
+    if (HIGH_IMPACT_RE.test(subject)) return true;
+    if (LOW_SIGNAL_SUBJECT_RE.test(subject)) return false;
+    return true;
+}
+
+function cleanCommitSubject(subject) {
+    let s = String(subject || '').trim();
+    if (!/^version\s+\d/i.test(s)) {
+        s = s.replace(/^[a-z]+(?:\([^)]*\))?!?:\s*/i, '');
+    }
+    s = sanitize(s);
+    if (/^[a-z]/.test(s)) s = s[0].toUpperCase() + s.slice(1);
+    return clipText(s, 130);
+}
+
+function commitPriority(commit) {
+    const subject = String(commit?.subject || '').trim();
+    if (HIGH_IMPACT_RE.test(subject)) return 3;
+    if (/^(?:fix|feat)(?:\([^)]*\))?!?:/i.test(subject) || /^version\s+\d/i.test(subject)) return 2;
+    return 1;
+}
+
+function isImportantJob(job) {
+    if (!job || SKIP_JOB_TYPES.has(job.job_type)) return false;
+    if (job.job_type === 'rerun_coworker' && SKIP_JOB_TITLE_RES.some((re) => re.test(String(job.title || '')))) return false;
+    return true;
+}
+
+function dedupeImportantDocs(docs) {
+    const seen = new Set();
+    const out = [];
+    for (const f of docs || []) {
+        const base = path.basename(String(f?.name || f?.path || ''));
+        if (!base || DOC_NOISE_RE.test(base)) continue;
+        const stem = base.replace(/\.(pdf|docx)$/i, '').replace(/\s+\d+$/, '');
+        const key = stem.toLowerCase().replace(/[_\s\-.,;:!?()[\]{}]+/g, ' ').trim();
+        if (!key || seen.has(key)) continue;
+        seen.add(key);
+        const displayName = sanitize(stem.replace(/_/g, ' '));
+        out.push({ ...f, key, displayName });
+    }
+    return out;
+}
 
 async function buildDailyChangelog({ date = null, now = new Date(), supabase: sbIn, repos = REPOS, docDirs = DOC_DIRS, brainDir, contextPath } = {}) {
     const window = resolveWindow({ date, now });
@@ -465,71 +538,118 @@ async function buildDailyChangelog({ date = null, now = new Date(), supabase: sb
         chatErrors.push(`antigravity_chats: ${e.message || e}`);
     }
 
-    const buckets = Object.fromEntries(AREAS.map((a) => [a, { commits: [], jobs: [], tasks: [], docs: [] }]));
-    let commitCount = 0;
+    const importantCommitGroups = Object.fromEntries(AREAS.map((a) => [a, []]));
     for (const { repo, commits } of gitResults) {
         for (const c of commits) {
-            buckets[areaForCommit(repo, c)].commits.push(`**${repo.name}** \`${c.hash}\` ${sanitize(c.subject)}`);
-            commitCount++;
+            if (!isImportantCommit(c)) continue;
+            const cleaned = cleanCommitSubject(c.subject);
+            if (!cleaned) continue;
+            importantCommitGroups[areaForCommit(repo, c)].push({
+                text: cleaned,
+                norm: cleaned.toLowerCase(),
+                priority: commitPriority(c),
+                at: c.at || '',
+            });
         }
     }
-    for (const j of activity.jobs) buckets[areaForJob(j)].jobs.push(`🤖 ${sanitize(j.title || j.job_type)} _(${j.job_type} · ${jobVerb(j)})_`);
-    for (const t of activity.tasks) buckets[areaForTask(t)].tasks.push(`✅ ${sanitize(t.title)}`);
-    for (const f of docs) {
-        const rel = f.path.startsWith(HOME) ? `~${f.path.slice(HOME.length)}` : f.path;
-        buckets['Documents & SOPs'].docs.push(`📄 ${f.created ? 'New' : 'Updated'}: **${sanitize(f.name)}** — \`${path.dirname(rel)}\``);
+
+    const importantJobGroups = Object.fromEntries(AREAS.map((a) => [a, []]));
+    for (const j of activity.jobs) {
+        if (!isImportantJob(j)) continue;
+        importantJobGroups[areaForJob(j)].push(j);
     }
-    const sections = Object.fromEntries(AREAS.map((a) => [a, [...buckets[a].commits, ...buckets[a].jobs, ...buckets[a].tasks, ...buckets[a].docs]]));
+
+    const uniqueDocs = dedupeImportantDocs(docs);
+    const buckets = Object.fromEntries(AREAS.map((a) => [a, { commits: [], jobs: [], tasks: [], docs: [] }]));
+    const importantBullets = [];
+    let commitCount = 0;
+    let jobCount = 0;
+
+    for (const area of ['Turn90', 'Executive Command & Automations', '843FC & SYNAPSE']) {
+        const shortArea = AREA_SHORT_LABELS[area] || area;
+
+        // Deduplicate & prioritize important commits (max 3 per area, no hashes).
+        const seenNorm = new Set();
+        const dedupedCommits = importantCommitGroups[area]
+            .sort((a, b) => b.priority - a.priority || String(b.at).localeCompare(String(a.at)))
+            .filter((c) => !seenNorm.has(c.norm) && seenNorm.add(c.norm));
+        commitCount += dedupedCommits.length;
+        const shownCommits = dedupedCommits.slice(0, MAX_COMMITS_PER_AREA);
+        const extraCommits = dedupedCommits.length - shownCommits.length;
+        shownCommits.forEach((c, idx) => {
+            const suffix = idx === shownCommits.length - 1 && extraCommits > 0 ? ` _(+${extraCommits} more)_` : '';
+            const line = `${c.text}${suffix}`;
+            buckets[area].commits.push(line);
+            importantBullets.push(`- **${shortArea}:** ${line}`);
+        });
+
+        // Collapse blog_post jobs and keep up to 2 substantive job bullets per area.
+        const areaJobs = importantJobGroups[area];
+        const blogJobs = areaJobs.filter((j) => j.job_type === 'blog_post');
+        const otherJobs = areaJobs.filter((j) => j.job_type !== 'blog_post');
+        const jobLines = [];
+        if (blogJobs.length > 1) {
+            jobLines.push(`Published/scheduled ${blogJobs.length} blog posts`);
+        } else if (blogJobs.length === 1) {
+            jobLines.push(`Published blog post: ${clipText(sanitize(blogJobs[0].title || 'Untitled'), 95)}`);
+        }
+        for (const j of otherJobs) {
+            jobLines.push(clipText(sanitize(j.title || j.job_type), 110));
+        }
+        jobCount += areaJobs.length;
+        for (const line of jobLines.slice(0, MAX_JOBS_PER_AREA)) {
+            buckets[area].jobs.push(line);
+            importantBullets.push(`- **${shortArea}:** ${line}`);
+        }
+    }
+
+    // Single consolidated bullet for important Docs & SOPs.
+    if (uniqueDocs.length > 0) {
+        const topNames = uniqueDocs.slice(0, 3).map((d) => d.displayName);
+        const extraDocs = uniqueDocs.length - topNames.length;
+        const docLine = `${topNames.join(', ')}${extraDocs > 0 ? ` _(+${extraDocs} more)_` : ''}`;
+        buckets['Documents & SOPs'].docs.push(docLine);
+        importantBullets.push(`- **Docs & SOPs:** ${docLine}`);
+    }
+
+    const sections = Object.fromEntries(AREAS.map((a) => [a, [...buckets[a].commits, ...buckets[a].jobs, ...buckets[a].docs]]));
 
     const { pendingApprovals, dirtyRepos, contextOpenItems } = openLoops;
     const openChats = chats.filter((c) => c.status !== 'done');
     const dateLabel = fmtEt(date ? new Date(window.start.getTime() + 12 * 3600_000) : window.end, false);
     const title = `K2 Daily Digest — ${dateLabel}`;
-    const total = Object.values(sections).reduce((n, items) => n + items.length, 0);
+    const total = importantBullets.length;
     const lines = [
         `## 🤖 ${title}`,
-        `_Window: ${fmtEt(window.start)} → ${fmtEt(window.end)} ET · ${chats.length} K2 chat(s) · ${commitCount} commit(s) · ${activity.jobs.length} AI job(s) · ${activity.tasks.length} task(s) done · ${pendingApprovals.count} waiting on you_`,
+        `_Quick overview · ${total} important change(s)${pendingApprovals.count ? ` · ${pendingApprovals.count} 1-tap approval(s) waiting` : ''}_`,
     ];
 
-    // 1. What You Asked K2 Today
-    lines.push('', '### 💬 What You Asked K2 Today');
-    if (!chats.length) lines.push('- _No direct Antigravity chat sessions recorded in this window._');
-    for (const c of chats.slice(0, 20)) {
-        lines.push(
-            `- ${c.status === 'done' ? '✅' : '⏳'} ${c.isScheduledAutomation ? '⏰ ' : ''}**"${clipText(sanitize(c.latestAsk || c.firstAsk), 120)}"**${c.turnCountInWindow > 1 ? ` _(${c.turnCountInWindow} prompts)_` : ''} — ${sanitize(c.outcomeSummary)}`
-        );
-    }
-    if (chats.length > 20) lines.push(`- _…and ${chats.length - 20} more K2 chat(s)_`);
-
-    // 2. Waiting on You & Open Loops
-    lines.push('', '### 👀 Waiting on You & Open Loops');
-    for (const c of openChats) lines.push(`- ⏳ **Open K2 chat:** "${clipText(sanitize(c.latestAsk), 110)}"`);
-    if (pendingApprovals.count > 0) {
-        const top = pendingApprovals.items.slice(0, 6).map((j) => `\`[${j.job_type}]\` ${clipText(sanitize(j.title), 70)}`);
-        const more = pendingApprovals.count > 6 ? ` …and ${pendingApprovals.count - 6} more` : '';
-        lines.push(`- 🔔 **${pendingApprovals.count} 1-Tap Approval(s) waiting:** ${top.join('; ')}${more}`);
+    // 1. Important Changes (quick executive overview — no completed tasks, minor commits, or chat spam)
+    lines.push('', '### ⭐ Important Changes');
+    if (!importantBullets.length) {
+        lines.push('- _No major code, automation, or SOP changes recorded today._');
     } else {
-        lines.push('- ✅ **1-Tap Approvals:** Inbox clear (0 waiting).');
+        lines.push(...importantBullets);
+    }
+
+    // 2. Needs Attention (compact, max 3 bullets)
+    lines.push('', '### 👀 Needs Attention');
+    const attentionLines = [];
+    if (pendingApprovals.count > 0) {
+        const top = pendingApprovals.items.slice(0, 3).map((j) => clipText(sanitize(j.title || j.job_type), 65));
+        const more = pendingApprovals.count > 3 ? ` _(+${pendingApprovals.count - 3} more)_` : '';
+        attentionLines.push(`- 🔔 **${pendingApprovals.count} 1-Tap Approval(s) waiting:** ${top.join('; ')}${more}`);
     }
     if (dirtyRepos.length > 0) {
-        lines.push(`- 🔧 **Uncommitted repo work:** ${dirtyRepos.map((r) => `**${r.name}** (${r.totalFiles} file${r.totalFiles === 1 ? '' : 's'})`).join(' · ')}`);
+        attentionLines.push(`- 🔧 **Uncommitted repo work:** ${dirtyRepos.map((r) => `**${r.name}** (${r.totalFiles} file${r.totalFiles === 1 ? '' : 's'})`).join(' · ')}`);
     }
-    for (const item of contextOpenItems.slice(0, 3)) lines.push(`- 📌 **Active flag:** ${clipText(sanitize(item), 140)}`);
-
-    // 3. Shipped & completed by area
-    if (!total) lines.push('', '- No shipped changes recorded in this window.');
-    for (const area of AREAS) {
-        const bk = buckets[area];
-        if (!sections[area].length) continue;
-        lines.push('', `### ${area}`);
-        lines.push(...bk.commits.slice(0, AREA_CAPS.commits).map((i) => `- ${i}`));
-        if (bk.commits.length > AREA_CAPS.commits) lines.push(`- _…and ${bk.commits.length - AREA_CAPS.commits} more commit(s) in ${area}_`);
-        lines.push(...bk.jobs.slice(0, AREA_CAPS.jobs).map((i) => `- ${i}`));
-        if (bk.jobs.length > AREA_CAPS.jobs) lines.push(`- _…and ${bk.jobs.length - AREA_CAPS.jobs} more AI job(s) in ${area}_`);
-        lines.push(...bk.tasks.slice(0, AREA_CAPS.tasks).map((i) => `- ${i}`));
-        if (bk.tasks.length > AREA_CAPS.tasks) lines.push(`- _…and ${bk.tasks.length - AREA_CAPS.tasks} more completed task(s) in ${area}_`);
-        lines.push(...bk.docs.slice(0, AREA_CAPS.docs).map((i) => `- ${i}`));
-        if (bk.docs.length > AREA_CAPS.docs) lines.push(`- _…and ${bk.docs.length - AREA_CAPS.docs} more updated document(s)_`);
+    if (contextOpenItems.length > 0) {
+        attentionLines.push(`- 📌 **Open flags:** ${contextOpenItems.slice(0, 3).map((i) => clipText(sanitize(i), 75)).join(' · ')}`);
+    }
+    if (!attentionLines.length) {
+        lines.push('- ✅ **Inbox & repos clear** (0 approvals waiting).');
+    } else {
+        lines.push(...attentionLines);
     }
 
     const repoErrors = gitResults.filter((g) => g.error).map((g) => `${g.repo.name}: ${g.error}`);
@@ -539,9 +659,9 @@ async function buildDailyChangelog({ date = null, now = new Date(), supabase: sb
         sections,
         counts: {
             commits: commitCount,
-            jobs: activity.jobs.length,
-            tasks: activity.tasks.length,
-            docs: docs.length,
+            jobs: jobCount,
+            tasks: 0,
+            docs: uniqueDocs.length,
             total,
             chats: chats.length,
             openChats: openChats.length,
@@ -605,7 +725,7 @@ async function stageDailyChangelog({ date = null, supabase: sbIn, now = new Date
             agent_role: 'ceo',
             job_type: JOB_TYPE,
             title: log.title,
-            prompt: 'K2 Daily Digest (K2 chats, open loops, git, AI jobs, completed tasks, documents).',
+            prompt: 'K2 Daily Digest — quick overview of important changes and items needing attention.',
             status: 'needs_approval',
             output_markdown: log.markdown,
             output_payload: payload,
@@ -633,6 +753,9 @@ module.exports = {
     fetchPendingApprovals,
     readContextOpenFlags,
     fetchOpenLoops,
+    isImportantCommit,
+    cleanCommitSubject,
+    dedupeImportantDocs,
     buildDailyChangelog,
     stageDailyChangelog,
 };

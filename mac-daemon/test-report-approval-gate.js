@@ -160,8 +160,16 @@ async function approveAndRun(jobId) {
         h.check('#t90-charleston-ops posted (flags)', to(CENTER_CH.charleston).length >= 1);
         h.check('#t90-columbia-ops posted (flags)', to(CENTER_CH.columbia).length >= 1);
         h.check('Spartanburg / Reentry Nav / Prison NOT posted', ['spartanburg', 'reentry_nav', 'prison'].every((k) => to(CENTER_CH[k]).length === 0));
-        h.check('Charleston classroom eval posted', to(CENTER_CH.charleston).some((c) => /Classroom Feedback — Charleston/.test(c.text || '')));
-        h.check('rejected Columbia eval NOT posted', !to(CENTER_CH.columbia).some((c) => /Classroom Feedback/.test(c.text || '')));
+        h.check('Charleston: exactly 1 unified Game Plan post (no separate eval post)', to(CENTER_CH.charleston).length === 1, String(to(CENTER_CH.charleston).length));
+        h.check(
+            'Charleston classroom feedback folded into the Game Plan card (text + blocks)',
+            /Classroom Feedback — Charleston/.test(to(CENTER_CH.charleston)[0]?.text || '') && /Classroom Feedback — Charleston/.test(JSON.stringify(to(CENTER_CH.charleston)[0]?.blocks || []))
+        );
+        h.check('Columbia: exactly 1 Game Plan post', to(CENTER_CH.columbia).length === 1, String(to(CENTER_CH.columbia).length));
+        h.check(
+            'rejected Columbia eval NOT posted (no Classroom Feedback in text or blocks)',
+            !to(CENTER_CH.columbia).some((c) => /Classroom Feedback/.test(`${c.text || ''} ${JSON.stringify(c.blocks || [])}`))
+        );
         h.check('execution_result lists posted centers', JSON.stringify(row.execution_result.posted) === JSON.stringify(['Columbia', 'Charleston']), JSON.stringify(row.execution_result));
     });
 
@@ -175,7 +183,7 @@ async function approveAndRun(jobId) {
         const sent = posts().slice(before);
         h.check('job executed', row.status === 'executed', `${row.status} ${row.execution_error || ''}`);
         h.check('#t90-master-ops NOT posted', !sent.some((c) => chOf(c) === MASTER && c.method === 'chat.postMessage'));
-        h.check('#t90-spartanburg-ops flag card posted', sent.some((c) => chOf(c) === CENTER_CH.spartanburg && /Exception Flags/.test(c.text || '')));
+        h.check('#t90-spartanburg-ops Daily Game Plan posted', sent.some((c) => chOf(c) === CENTER_CH.spartanburg && /Daily Game Plan/.test(c.text || '')));
         h.check('Spartanburg classroom eval NOT posted', !sent.some((c) => /Classroom Feedback/.test(c.text || '')));
     });
 

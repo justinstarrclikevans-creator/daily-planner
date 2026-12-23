@@ -351,7 +351,35 @@ async function resolveSlackRecipient(query) {
 
     const client = new WebClient(process.env.SLACK_USER_TOKEN);
 
-    // 0. Direct Slack user ID or mention (<@U123ABC> / <@U123ABC|name> / U123ABC)
+    // 0. Direct Slack channel ID / mention (<#C123ABC|name> / C123ABC) or #program alias
+    const chMatch = raw.match(/^<#(C[A-Z0-9]{8,})(?:\|([^>]+))?>$/i) || raw.match(/^(C[A-Z0-9]{8,})$/);
+    if (chMatch) {
+        const cid = chMatch[1].toUpperCase();
+        const label = chMatch[2] || '';
+        return { ok: true, userId: null, channelId: cid, displayName: label ? `#${label}` : raw, handle: label, error: null };
+    }
+    if (/^#?program(?:\s+channel)?$/i.test(raw)) {
+        return {
+            ok: true,
+            userId: null,
+            channelId: process.env.TURN90_PROGRAM_CHANNEL_ID || 'C05EMJNGJNR',
+            displayName: '#program',
+            handle: 'program',
+            error: null,
+        };
+    }
+    if (/^#?first[-\s]+shift[-\s]+payments?(?:\s+channel)?$/i.test(raw)) {
+        return {
+            ok: true,
+            userId: null,
+            channelId: process.env.TURN90_FIRST_SHIFT_PAYMENTS_CHANNEL_ID || 'C0BA0AUGNKB',
+            displayName: '#first-shift-payments',
+            handle: 'first-shift-payments',
+            error: null,
+        };
+    }
+
+    // 0b. Direct Slack user ID or mention (<@U123ABC> / <@U123ABC|name> / U123ABC)
     const idMatch = raw.match(/^<@(U[A-Z0-9]{8,})(?:\|[^>]+)?>$/i) || raw.match(/^(U[A-Z0-9]{8,})$/);
     if (idMatch) {
         const uid = idMatch[1].toUpperCase();

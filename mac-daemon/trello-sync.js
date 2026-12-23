@@ -972,14 +972,9 @@ async function fetchJobsByIds(sb, ids) {
 
 /** Approve a needs_approval job (atomic), execute it inline (up to 45s) and return the fresh row. */
 async function approveAndExecuteJob(jobId, { sb = supabase, executeInline = true } = {}) {
-    const { data, error } = await sb
-        .from('agent_jobs')
-        .update({ status: 'approved', updated_at: new Date().toISOString() })
-        .eq('id', jobId)
-        .eq('status', 'needs_approval')
-        .select('*');
-    if (error) throw new Error(error.message);
-    const row = data && data[0];
+    // Reviewer decision (Justin dragged the card) → Approval Queue gate: atomic, hash-stamped, supervision-logged.
+    const res = await require('./approval-queue').approveJob(sb, jobId, { source: 'trello', identity: 'board_drag' });
+    const row = res.ok ? res.job : null;
     if (!row) return null;
     if (executeInline) {
         try {
@@ -1478,12 +1473,7 @@ async function syncNeedsApprovalToTrello({ supabase: sb = supabase, creds = null
                     (TODAY_READONLY_JOB_TYPES.has(job.job_type) && card.dueComplete === true);
                 if (job.status === 'needs_approval') {
                     if (card.closed) {
-                        const { error } = await sb
-                            .from('agent_jobs')
-                            .update({ status: 'rejected', updated_at: new Date().toISOString() })
-                            .eq('id', jobId)
-                            .eq('status', 'needs_approval');
-                        if (error) throw new Error(error.message);
+                        await require('./approval-queue').rejectJob(sb, jobId, { source: 'trello', identity: 'card_archived' });
                         result.rejected++;
                         job.status = 'rejected';
                     } else if (inApproved) {

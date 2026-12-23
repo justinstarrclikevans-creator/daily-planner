@@ -68,6 +68,7 @@ const { processTurn90CalendarFollowups } = require('./calendar-followups');
 const { runCalendarGapNudge } = require('./gap-nudger');
 const { syncTrelloBoard, syncNeedsApprovalToTrello } = require('./trello-sync');
 const { pollSocialResponder } = require('./social-responder');
+const { pollInstagramCommentEmails } = require('./instagram-email-watcher');
 const { pollTurn90InboxForApprovals } = require('./turn90-email-triage');
 const { pollTurn90FollowupNudges } = require('./turn90-followup-nudger');
 const { runRemioSync } = require('./remio-vault');
@@ -1071,6 +1072,22 @@ setTimeout(() => {
     runSocialResponderPoll();
 }, 20_000);
 
+// 843 FC Instagram comment email watcher (Option A, zero Facebook) — every 5 minutes across connected Gmail + optional IMAP.
+async function runInstagramEmailWatcher() {
+    try {
+        const res = await pollInstagramCommentEmails();
+        if (res && !res.skipped && (res.staged > 0 || (res.errors && res.errors.length > 0))) {
+            console.log(`[IG Email Watcher] Staged ${res.staged || 0} Trello comment card(s)${res.errors?.length ? `, errors: ${res.errors.join(' | ')}` : ''}`);
+        }
+    } catch (e) {
+        console.error("[IG Email Watcher] Poll error:", e.message || e);
+    }
+}
+cron.schedule('2-59/5 * * * *', () => runInstagramEmailWatcher());
+setTimeout(() => {
+    runInstagramEmailWatcher();
+}, 25_000);
+
 // Turn90 inbox (justin@turnninety.com ONLY) → Gemini triage → Reply-All draft staged on Trello "Needs Approval (1-Tap)".
 // Never auto-sends; single-flight guard lives in turn90-email-triage.js.
 async function runTurn90EmailTriage() {
@@ -1177,8 +1194,20 @@ function mondayPaySignoff() {
 
 async function runMondayPaySignoffPrompts() {
     try {
-        const results = await mondayPaySignoff().postAllCenterCards({ force: false });
+        const mod = mondayPaySignoff();
+        const results = await mod.postAllCenterCards({ force: false });
         console.log(`[FS Pay Sign-Off] Monday cards: ${results.map((r) => `${r.center}=${r.error ? 'error' : r.skipped ? 'skipped' : 'posted'}`).join(', ')}`);
+        try {
+            const staged = await mod.stageProgramPayReviewReport({});
+            if (staged?.staged) {
+                console.log(`[FS Pay Sign-Off] #program pay review staged (${staged.jobId})`);
+                require('./trello-sync').syncNeedsApprovalToTrello({ executeInline: false }).catch(() => {});
+            } else {
+                console.log(`[FS Pay Sign-Off] #program pay review skipped (${staged?.reason || 'unknown'})`);
+            }
+        } catch (se) {
+            console.error("[FS Pay Sign-Off] #program pay review stage error:", se.message || se);
+        }
         return results;
     } catch (e) {
         console.error("[FS Pay Sign-Off] Monday card error:", e.message || e);

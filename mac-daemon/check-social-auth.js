@@ -64,7 +64,8 @@ function printVerify(r) {
         console.log(`✅ @${i.username || '(unknown username)'} — IG id ${i.igId}${i.pageId ? `, Page id ${i.pageId}` : ''}`);
         console.log(`   Login type: ${i.loginType} (${i.tokenKind}) · API: ${i.apiBase}`);
         if (i.tokenRefreshedAt) console.log(`   Token last auto-refreshed: ${i.tokenRefreshedAt}`);
-        console.log(`   ${ok(i.dmOk)} DMs / conversations endpoint${i.dmOk ? ` (${i.conversations} recent threads)` : ` — ${i.dmError}`}`);
+        if (i.dmSkipped) console.log('   ⚪ DMs skipped (INSTAGRAM_843FC_COMMENTS_ONLY=true)');
+        else console.log(`   ${ok(i.dmOk)} DMs / conversations endpoint${i.dmOk ? ` (${i.conversations} recent threads)` : ` — ${i.dmError}`}`);
         console.log(`   ${ok(i.commentsOk)} Media comments endpoint${i.commentsOk ? '' : ` — ${i.commentsError}`}`);
     }
 

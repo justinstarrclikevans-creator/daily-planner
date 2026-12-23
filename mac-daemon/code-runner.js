@@ -163,15 +163,66 @@ When finished, output a concise summary:
 3. Anything Justin must do manually`;
 }
 
-async function spawnAntigravityQaReview(job, repoLabel, diffStat, summary) {
-    if (!isAntigravityApiReady()) return { ok: false, error: 'agentapi not installed' };
-    const reviewPrompt = `QA review the uncommitted changes in the ${repoLabel} repo made by Claude Code for: "${job.title}".\n\nDiff stat:\n${diffStat}\n\nClaude's summary:\n${String(summary).slice(0, 4000)}\n\nCheck correctness, regressions and style. Do not commit or push.`;
-    const res = await run(
-        AGENTAPI_BIN,
-        ['new-conversation', '--model=flash', `--title=QA Review: ${String(job.title).slice(0, 80)}`, reviewPrompt],
-        { cwd: resolveRepo(job).dir, timeout: 60000 }
-    );
-    return { ok: res.ok, output: res.stdout.slice(0, 2000), error: res.ok ? null : (res.stderr || res.error || '').slice(0, 500) };
+/**
+ * `node --check` every changed .js/.cjs/.mjs file that still exists on disk (deleted files are skipped).
+ * Returns { checked, failed: [{ file, error }], skipped } — never throws.
+ */
+async function runSyntaxChecks(repoDir, changedFiles) {
+    const result = { checked: [], failed: [], skipped: [] };
+    for (const file of changedFiles || []) {
+        if (!/\.[cm]?js$/i.test(file)) continue;
+        const abs = path.join(repoDir, file);
+        if (!fs.existsSync(abs)) {
+            result.skipped.push(file);
+            continue;
+        }
+        const res = await run(process.execPath, ['--check', abs], { cwd: repoDir, timeout: 30000 });
+        result.checked.push(file);
+        if (!res.ok) {
+            const firstErr = (res.stderr || res.error || '').split('\n').map((l) => l.trim()).filter(Boolean).find((l) => /Error/.test(l)) || 'syntax error';
+            result.failed.push({ file, error: firstErr.slice(0, 300) });
+        }
+    }
+    return result;
+}
+
+function syntaxReceiptMarkdown(syntax) {
+    if (!syntax || syntax.checked.length === 0) return '\n#### 🧪 Syntax Check\n_No changed .js files to check._';
+    const lines = [
+        '\n#### 🧪 Syntax Check (`node --check`)',
+        syntax.failed.length
+            ? `❌ ${syntax.failed.length}/${syntax.checked.length} file(s) failed:`
+            : `✅ ${syntax.checked.length}/${syntax.checked.length} changed .js file(s) parse cleanly`,
+        ...syntax.failed.map((f) => `- \`${f.file}\` — ${f.error}`),
+    ];
+    return lines.join('\n');
+}
+
+/**
+ * Local static QA summary (replaces the old `agentapi new-conversation` call, which is not a valid agentapi command
+ * and always failed). Reflects the syntax check + PerfAI gate results; never spawns a process.
+ */
+function spawnAntigravityQaReview(job, repoLabel, { syntax, perfaiGate, changedFiles = [] } = {}) {
+    const syntaxPart = !syntax || syntax.checked.length === 0
+        ? 'syntax: n/a (no .js files)'
+        : syntax.failed.length
+            ? `syntax: ❌ ${syntax.failed.length}/${syntax.checked.length} failed`
+            : `syntax: ✅ ${syntax.checked.length}/${syntax.checked.length} pass`;
+    const gate = perfaiGate?.summary;
+    const perfaiPart = !perfaiGate
+        ? 'PerfAI: n/a'
+        : gate?.error
+            ? 'PerfAI: not run'
+            : gate?.passed
+                ? 'PerfAI: ✅ pass'
+                : `PerfAI: ❌ ${(gate?.blockingIds || []).length} CRITICAL/HIGH`;
+    const clean = (!syntax || syntax.failed.length === 0) && (!gate || gate.error || gate.passed);
+    return {
+        ok: true,
+        mode: 'local_static',
+        passed: Boolean(clean),
+        output: `${clean ? '✅' : '⚠️'} Local static QA for ${repoLabel} (${changedFiles.length} file${changedFiles.length === 1 ? '' : 's'}): ${syntaxPart} · ${perfaiPart}`,
+    };
 }
 
 // ---------------------------------------------------------------------------
@@ -295,16 +346,19 @@ async function runCodeChangeJob(job) {
         : '';
     const diffPreview = diffPreviewRaw.length > 15000 ? `${diffPreviewRaw.slice(0, 15000)}\n… [diff truncated]` : diffPreviewRaw;
 
+    const timedOut = claudeRes.killed;
+    const syntaxCheck = await runSyntaxChecks(dir, changedFiles);
+    const perfaiGate = changedFiles.length > 0 ? await runPerfaiGateReceipt(key) : null;
     let antigravityQa = null;
     if (executionMode === 'antigravity_claude' && changedFiles.length > 0) {
-        antigravityQa = await spawnAntigravityQaReview(job, label, diffStat, claudeSummary);
+        antigravityQa = spawnAntigravityQaReview(job, label, { syntax: syntaxCheck, perfaiGate, changedFiles });
     }
-
-    const timedOut = claudeRes.killed;
-    const perfaiGate = changedFiles.length > 0 ? await runPerfaiGateReceipt(key) : null;
     const creditEstimate = estimateCodeChangeCredits(job, { changedFiles });
     const output_markdown = [
         `### AI Builder — ${label}`,
+        timedOut || !claudeRes.ok
+            ? `\n> ⚠️ **WARNING — Claude Code did not finish cleanly (${timedOut ? 'timed out' : 'exited with an error'}).** Changes may be partial or broken; review the diff and syntax check before approving.\n`
+            : '',
         `**Est. Credits / Cost:** ${creditEstimate.summary}`,
         `**Mode:** ${executionMode === 'claude_direct' ? 'Direct Claude Code' : 'Antigravity → Claude Code'} · **Repo:** \`${dir}\``,
         timedOut ? '\n> Claude Code hit the 8-minute timeout; review partial changes carefully.' : '',
@@ -314,8 +368,9 @@ async function runCodeChangeJob(job) {
         '\n#### Files changed by this job',
         changedFiles.length ? changedFiles.map((f) => `- \`${f}\``).join('\n') : '_No file changes detected_',
         diffStat ? `\n\`\`\`\n${diffStat}\n\`\`\`` : '',
+        syntaxReceiptMarkdown(syntaxCheck),
         perfaiGate ? perfaiGate.markdown : '',
-        antigravityQa ? `\n#### Antigravity QA Review\n${antigravityQa.ok ? 'QA conversation opened in Antigravity.' : `Not started: ${antigravityQa.error}`}` : '',
+        antigravityQa ? `\n#### QA Review\n${antigravityQa.output}` : '',
         '\n_Tap **Approve & Commit** to commit only these files (no push unless enabled)._',
     ]
         .filter(Boolean)
@@ -335,6 +390,7 @@ async function runCodeChangeJob(job) {
             claudeExitOk: claudeRes.ok,
             claudeTimedOut: timedOut,
             antigravityQa,
+            syntaxCheck,
             perfaiGate: perfaiGate ? perfaiGate.summary : null,
             pushOnApprove: payload.pushOnApprove === true,
             creditEstimate,
@@ -349,6 +405,14 @@ async function approveCodeChangeJob(job) {
     const files = Array.isArray(payload.changedFiles) ? payload.changedFiles.filter(Boolean) : [];
     if (files.length === 0) {
         return { ok: true, action: 'no_changes', committed: false };
+    }
+
+    // Idempotent re-approve: if every listed file is already clean (committed earlier / by hand), report that instead
+    // of failing on an empty `git commit`.
+    const pending = await run('git', ['status', '--porcelain', '--', ...files], { cwd: dir });
+    if (pending.ok && pending.stdout.trim() === '') {
+        const headSha = (await run('git', ['rev-parse', 'HEAD'], { cwd: dir })).stdout.trim();
+        return { ok: true, action: 'already_committed', committed: false, commitSha: headSha, files };
     }
 
     const add = await run('git', ['add', '-A', '--', ...files], { cwd: dir });

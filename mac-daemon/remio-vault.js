@@ -42,6 +42,11 @@ const TZ = 'America/New_York';
 
 const WATCHED_FOLDERS = [
     { root: DROP_DIR, maxDepth: 4 },
+    { root: '/Users/justinevans/Desktop/Apricot Replacement', maxDepth: 4 },
+    { root: '/Users/justinevans/Desktop/Trades', maxDepth: 4 },
+    { root: '/Users/justinevans/Desktop/843', maxDepth: 4 },
+    { root: '/Users/justinevans/Desktop/Programs', maxDepth: 4 },
+    { root: '/Users/justinevans/Desktop/AI & Systems', maxDepth: 4 },
     { root: '/Users/justinevans/Desktop/SOPS', maxDepth: 4 },
     { root: '/Users/justinevans/Desktop/T90 App Skills', maxDepth: 4 },
     { root: '/Users/justinevans/Desktop/SYNAPSE', maxDepth: 4 },
@@ -52,7 +57,7 @@ const WATCHED_FOLDERS = [
 
 const ALLOWED_EXTS = new Set(['.md', '.txt', '.pdf', '.docx', '.url', '.webloc']);
 const BLOCKED_NAME_PATTERNS = [/\.xlsx$/i, /\.csv$/i, /Pay_Report/i, /Main report/i, /Justin_Main_Report/i];
-const SKIP_DIR_NAMES = new Set(['node_modules', '.git']);
+const SKIP_DIR_NAMES = new Set(['node_modules', '.git', 'Roster & Registration', 'Pay Reports']);
 const MAX_FILE_BYTES = 15 * 1024 * 1024;
 const CHUNK_SIZE = 1200;
 const CHUNK_OVERLAP = 150;

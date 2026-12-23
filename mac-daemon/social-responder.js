@@ -64,11 +64,14 @@ function blueskyConfig() {
 }
 
 function instagramConfig() {
+    const rawLimit = Number(env('INSTAGRAM_843FC_MEDIA_LIMIT'));
     return {
         token: env('INSTAGRAM_843FC_ACCESS_TOKEN'),
         userId: env('INSTAGRAM_843FC_USER_ID'),
         pageId: env('INSTAGRAM_843FC_PAGE_ID'),
         loginType: env('INSTAGRAM_843FC_LOGIN_TYPE').toLowerCase(),
+        commentsOnly: /^(1|true|yes)$/i.test(env('INSTAGRAM_843FC_COMMENTS_ONLY')),
+        mediaLimit: Number.isFinite(rawLimit) && rawLimit >= 1 ? Math.min(50, Math.floor(rawLimit)) : 25,
     };
 }
 
@@ -665,7 +668,7 @@ async function fetchInstagramDmItems(state) {
 async function fetchInstagramCommentItems(state) {
     const ctx = await igEnsureContext(state);
     const res = await igGet(ctx, `/${ctx.igId}/media`, {
-        limit: 12,
+        limit: instagramConfig().mediaLimit,
         fields: 'id,caption,permalink,timestamp,comments.limit(30){id,text,timestamp,username,from,replies{id,text,username,from}}',
     }, 'Instagram media');
     const items = [];
@@ -938,7 +941,10 @@ async function runPoll({ dryRun = false, includeRecentHours = 0 } = {}) {
 
     const fetchers = [];
     if (bskyOn) fetchers.push(['bluesky_dm', () => fetchBlueskyDmItems()], ['bluesky_notifications', () => fetchBlueskyNotificationItems()]);
-    if (igOn) fetchers.push(['instagram_dm', () => fetchInstagramDmItems(state)], ['instagram_comments', () => fetchInstagramCommentItems(state)]);
+    if (igOn) {
+        if (!ig.commentsOnly) fetchers.push(['instagram_dm', () => fetchInstagramDmItems(state)]);
+        fetchers.push(['instagram_comments', () => fetchInstagramCommentItems(state)]);
+    }
 
     const toHandle = [];
     for (const [source, fetcher] of fetchers) {
@@ -1108,13 +1114,17 @@ async function verifySocialAuth() {
             igContext = null;
             const ctx = await igEnsureContext(state);
             Object.assign(out.instagram, { ok: true, loginType: ctx.loginType, username: ctx.username, igId: ctx.igId, pageId: ctx.pageId || undefined, apiBase: ctx.base });
-            try {
-                const convos = await igFetchConversations(ctx);
-                out.instagram.dmOk = true;
-                out.instagram.conversations = convos.length;
-            } catch (e) {
-                out.instagram.dmOk = false;
-                out.instagram.dmError = errMsg(e);
+            if (ig.commentsOnly) {
+                out.instagram.dmSkipped = true;
+            } else {
+                try {
+                    const convos = await igFetchConversations(ctx);
+                    out.instagram.dmOk = true;
+                    out.instagram.conversations = convos.length;
+                } catch (e) {
+                    out.instagram.dmOk = false;
+                    out.instagram.dmError = errMsg(e);
+                }
             }
             try {
                 const media = await igGet(ctx, `/${ctx.igId}/media`, { limit: 1, fields: 'id,comments.limit(1){id}' });

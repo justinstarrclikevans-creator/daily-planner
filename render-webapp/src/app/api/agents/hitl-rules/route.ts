@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { guardApiMutation, MAX_API_BODY_BYTES } from '@/lib/apiGuard';
 import { supabaseFetch, isMissingRelationResponse } from '@/lib/supabaseServer';
+import { stampApproval } from '@/lib/approvalGate';
 
 export const dynamic = 'force-dynamic';
 
@@ -39,16 +40,26 @@ export async function POST(req: NextRequest) {
     const nowIso = new Date().toISOString();
 
     const preview = ruleText.replace(/\s+/g, ' ').slice(0, 80);
+    const title = `Coaching rule (${SCOPE_LABELS[scope]}): ${preview}${ruleText.length > 80 ? '…' : ''}`;
     const jobPayload = {
       id: crypto.randomUUID(),
       agent_role: 'ceo',
       job_type: 'knowledge_rule_save',
-      title: `Coaching rule (${SCOPE_LABELS[scope]}): ${preview}${ruleText.length > 80 ? '…' : ''}`,
+      title,
       prompt: 'Save supervisor coaching feedback rule to the Training-Agent and Turn90 coaching rules files.',
       // Approved immediately: a local file append only — nothing is sent to anyone.
       status: 'approved',
       output_markdown: ruleText,
-      output_payload: { ruleText, scope, sourceJobId, createdAt: nowIso },
+      // Inserted as 'approved' → bind the approval to this exact content so the daemon's integrity gate accepts it.
+      output_payload: stampApproval(
+        {
+          job_type: 'knowledge_rule_save',
+          title,
+          output_markdown: ruleText,
+          output_payload: { ruleText, scope, sourceJobId, createdAt: nowIso },
+        },
+        'webapp_hitl_rule'
+      ),
       revision_feedback: '',
       execution_result: {},
       execution_error: '',

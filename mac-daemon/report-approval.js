@@ -225,7 +225,7 @@ function buildDailySummaryMarkdown({ reportDate, centersData = [], evalJobs = []
     }
     lines.push(
         '',
-        '_If approved: posts the Master Ops Roll-Up (if included) and each listed center\'s flag card (+ its classroom eval, if included) to the #t90-*-ops channels. Rejected evals are never sent._'
+        '_If approved: posts the Master Ops Roll-Up (if included) and each listed center\'s unified Daily Game Plan card (folding in its classroom feedback if included) to the #t90-*-ops channels. Rejected evals are never sent._'
     );
     return lines.join('\n');
 }
@@ -328,10 +328,21 @@ async function markReportDispatchExecuted({ subType = SUBTYPE_DAILY, reportDate,
         .eq('status', 'needs_approval')
         .eq('output_payload->>subType', subType)
         .eq('output_payload->>reportDate', reportDate)
-        .select('id');
+        .select('*');
     if (error) {
         console.warn('[Report Approval] Could not mark report_dispatch executed:', error.message);
         return 0;
+    }
+    // Justin's direct #justin-hq dispatch tap is a reviewer decision — record it in the Approval Queue supervision log.
+    try {
+        const approvalQueue = require('./approval-queue');
+        for (const row of data || []) {
+            const decider = { source: via, identity: 'justin' };
+            approvalQueue.audit('approve', row, { decision: 'approve', decider, reason: 'Direct dispatch from reviewer button' });
+            approvalQueue.audit('execute_succeeded', row, { decider, result: { status: 'executed', via, ...result } });
+        }
+    } catch (e) {
+        console.warn('[Report Approval] Supervision log failed:', e.message || e);
     }
     return (data || []).length;
 }

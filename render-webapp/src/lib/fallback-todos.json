@@ -24,36 +24,12 @@
     "appleReminderId": "91C79191-EBC6-4736-A6C2-0C324E65AB66"
   },
   {
-    "title": "Check the Walmart part of the credit card",
-    "notes": "",
-    "listName": "General",
-    "priority": "none",
-    "dueDate": null,
-    "appleReminderId": "807D0429-AB24-4105-9DDD-525E011E512E"
-  },
-  {
-    "title": "Review North Charleston Dental Outreach partnership proposal forwarded by Terrence",
-    "notes": "Terrence forwarded an introductory partnership inquiry from Kristen Jewell at North Charleston Dental Outreach.",
-    "listName": "General",
-    "priority": "none",
-    "dueDate": null,
-    "appleReminderId": "2F7BC2C6-024C-49EB-AE1E-DFE4AC210A02"
-  },
-  {
     "title": "Port over the Hungarian stuff for James",
     "notes": "",
     "listName": "General",
     "priority": "none",
     "dueDate": null,
     "appleReminderId": "042CF996-EF96-4DDF-B80A-53902022BB22"
-  },
-  {
-    "title": "Complete the 12 days of Christmas 12 days of Christmas for Noah",
-    "notes": "",
-    "listName": "General",
-    "priority": "none",
-    "dueDate": null,
-    "appleReminderId": "D42D041F-165B-4EFE-9B08-E12183865BB1"
   },
   {
     "title": "Tell Coach Kevin he could in the Fields name the fields",
@@ -72,28 +48,12 @@
     "appleReminderId": "88FD3435-7DF7-4FC6-82A9-A50E4939B5BB"
   },
   {
-    "title": "Reply to Jack Rittmeyer regarding Charleston Battery season membership renewal for 2027",
-    "notes": "Jack reached out to check if any changes are needed to lock in season tickets for the 2027 season.",
-    "listName": "General",
-    "priority": "none",
-    "dueDate": null,
-    "appleReminderId": "49BC4E69-2B21-4207-B0BB-9D571D65D5E4"
-  },
-  {
     "title": "Start writing short stories about every day of the book",
     "notes": "",
     "listName": "General",
     "priority": "none",
     "dueDate": null,
     "appleReminderId": "7878C4E7-AF38-48BB-B6C9-04E969AA1D71"
-  },
-  {
-    "title": "Review Katie Bergeron's form audit findings for Apricot screening forms",
-    "notes": "Katie performed a form audit comparing the First Shift/TJ screening on enrollment with the Community Program Screening form.",
-    "listName": "General",
-    "priority": "none",
-    "dueDate": null,
-    "appleReminderId": "11618F39-C180-45E6-8375-42C7C466BA3D"
   },
   {
     "title": "Connect with Charles Plimpton regarding participant job placement",
@@ -160,28 +120,60 @@
     "appleReminderId": "0CA6EBDF-BC79-4361-8108-C7453A5BED42"
   },
   {
-    "title": "Check Kim's Slack and email accounts per Heather's forwarded emails",
-    "notes": "Why / Context: Amy forwarded messages from Heather regarding Kim's Slack and email setup and asked Justin to check on them. Heather and Amy need clarification on what the email updates mean and whether Kim's accounts are properly configured. Justin needs to inspect the account statuses and follow up with Amy and Heather.\n\nSource: Slack mpdm-abarch--heather--jevans-1 (@abarch · Dec 18, 4:11 PM ET)\nQuote: \"<@U02AGGN2E1Z> can you check on Kim Slack an email per heather’s email in our inbox\"",
-    "listName": "General",
-    "priority": "none",
-    "dueDate": null,
-    "appleReminderId": "38E9274C-F434-4ABB-A968-121F995CAF84"
-  },
-  {
-    "title": "Call Ethan's dad",
-    "notes": "",
-    "listName": "General",
-    "priority": "none",
-    "dueDate": "2026-12-19T05:00:00Z",
-    "appleReminderId": "4866DF09-2D05-4DC4-AD34-2860D2CF7732"
-  },
-  {
     "title": "Give the 843 guys access to the Sorrento app for Christmas",
     "notes": "",
     "listName": "General",
     "priority": "none",
     "dueDate": "2026-12-25T05:00:00Z",
     "appleReminderId": "599A425C-5C8A-4E0E-A3DC-1E91DC515AB9"
+  },
+  {
+    "title": "Process all the recordings from the program team",
+    "notes": "",
+    "listName": "General",
+    "priority": "none",
+    "dueDate": null,
+    "appleReminderId": "2002F53E-21D6-41B9-8BF4-20046EF2B842"
+  },
+  {
+    "title": "Schedule self-help",
+    "notes": "",
+    "listName": "General",
+    "priority": "none",
+    "dueDate": null,
+    "appleReminderId": "49122122-2BEE-4F7C-BAC1-D841D7649532"
+  },
+  {
+    "title": "Sign and forward Odom's check to Matt for printing",
+    "notes": "Why / Context: Brenda reported that Odom's card has not arrived at the Spartanburg branch due to a local mail issue. She requested that Justin sign a check once she sends it over and pass it along to Matt for printing. Completing this ensures the participant receives their funds without further delay.\n\nSource: Slack U09BZJTMA57 (@brenda · Dec 23, 2026, 9:49 AM ET)\nQuote: \"Odom’s card hasn’t gotten to SPB yet. Ugh. If I send you a check, can you sign it and send it on to Matt for printing?\"",
+    "listName": "General",
+    "priority": "none",
+    "dueDate": null,
+    "appleReminderId": "9901024D-00D9-4EB4-BEE6-AF90D4091E14"
+  },
+  {
+    "title": "Call back Glenn Thomas regarding the forklift certification waitlist",
+    "notes": "Why / Context: Glenn Thomas left a voicemail on the Program Services line following up on his inquiry about enrolling in the forklift certification program. He requested an update on his waitlist status. A prompt callback is needed to provide him with enrollment details.\n\nSource: Email from Grasshopper (notifications@grasshopper.com) — Subject: \"Voicemail from (864) 920-9804\" (token_2.json · Dec 23)\nQuote: \"This is Glenn Thomas again.I was just calling to stay initiativeabout trying to get in program for the Fort Lyft certification.I just wanted to check with you and see what the waitlist was.\"",
+    "listName": "General",
+    "priority": "none",
+    "dueDate": null,
+    "appleReminderId": "84FACE14-9B61-4408-819A-6499EED0D221"
+  },
+  {
+    "title": "Decide whether to deduct two hours from Daisy's timecard",
+    "notes": "Why / Context: Brenda asked whether the two hours Daisy missed on Monday should be deducted from her timecard and noted she will wait for direction. Justin and leadership need to confirm the decision and inform Brenda so payroll is processed accurately.\n\nSource: Slack mpdm-jevans--abarch--brenda--heather-1 (@brenda · Dec 23, 2026, 10:19 AM ET)\nQuote: \"Quick question… are we going to have the 2 hours or so that Daisy was gone on Monday taken off her timecard?\"",
+    "listName": "General",
+    "priority": "none",
+    "dueDate": null,
+    "appleReminderId": "E2A3DB77-D490-4ED0-94E4-8D8700015806"
+  },
+  {
+    "title": "Follow up with Brenda on resolving the Spartanburg mail issue",
+    "notes": "Why / Context: Brenda reported that the Spartanburg location has an unresolved mail issue that likely requires going into the local post office branch. Justin needs to coordinate with Brenda to ensure the issue is handled and important correspondence is not delayed.\n\nSource: Slack U09BZJTMA57 (@brenda · Dec 23, 2026, 9:56 AM ET)\nQuote: \"SPB has a mail issue. I think we’re going to have to go into the local branch to get it resolved.\"",
+    "listName": "General",
+    "priority": "none",
+    "dueDate": null,
+    "appleReminderId": "856F75BA-C832-4B1D-9712-1B97DF5D2B4E"
   },
   {
     "title": "Check on Cummins for Willie and Smith's",

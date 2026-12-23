@@ -25,7 +25,7 @@ const { generateFridayAdminBrief } = require('./friday-admin-brief');
 const { generateFridayLscmiBrief } = require('./friday-lscmi-brief');
 const { sendApprovedSocialReply, BANNED_TERMS_RE: SOCIAL_BANNED_TERMS_RE } = require('./social-responder');
 const { handleKnowledgePromoteDraft, executeKnowledgePromote, fixSttSpellings } = require('./knowledge-promote');
-const { runCodeChangeJob, approveCodeChangeJob, estimateCodeChangeCredits } = require('./code-runner');
+const { REPO_MAP, runCodeChangeJob, approveCodeChangeJob, estimateCodeChangeCredits } = require('./code-runner');
 const { isAppSumoScoutJob } = require('./trello-sync');
 const { execFileSync } = require('child_process');
 const {
@@ -36,6 +36,7 @@ const {
   writeTrainingTranscript,
 } = require('./vault-notes');
 const { appendCoachingRule, normalizeRuleScope } = require('./coaching-rules');
+const approvalQueue = require('./approval-queue');
 const {
   isHostinger843fcConfigured,
   isRobinReachConfigured,
@@ -2027,22 +2028,21 @@ async function executeReportDispatch(currentJob, payload, deps = {}) {
 async function executeApprovedJob(job) {
   if (!supabase || !job?.id || inFlightIds.has(job.id)) return;
   inFlightIds.add(job.id);
+  let claimedJob = null;
 
   try {
-    // Re-check status to prevent duplicate execution (especially for emails)
-    const { data: freshRows, error: fetchErr } = await supabase
-      .from('agent_jobs')
-      .select('*')
-      .eq('id', job.id)
-      .eq('status', 'approved');
-
-    if (fetchErr) {
-      if (isMissingTableError(fetchErr)) logMissingSchemaOnce(fetchErr);
+    // Approval Queue gate: atomic approved → executing claim (at-most-once), stale-approval expiry,
+    // payload-hash integrity check and restart-orphan hold. Nothing below runs unless the claim succeeds.
+    try {
+      claimedJob = await approvalQueue.claimApprovedJob(supabase, job.id);
+    } catch (claimErr) {
+      if (isMissingTableError(claimErr?.supabaseError || claimErr)) logMissingSchemaOnce(claimErr?.supabaseError || claimErr);
+      else console.error(`[Agent Worker] Approval claim failed (${job.id}):`, claimErr?.message || claimErr);
       return;
     }
-    if (!freshRows || freshRows.length === 0) return;
+    if (!claimedJob) return;
 
-    const currentJob = freshRows[0];
+    const currentJob = claimedJob;
     const payload = currentJob.output_payload || {};
     const [venture, settings, project] = await Promise.all([
       getVentureById(currentJob.venture_id),
@@ -2820,8 +2820,70 @@ async function executeApprovedJob(job) {
       })
       .eq('id', job.id);
   } finally {
+    if (claimedJob) await approvalQueue.releaseClaim(supabase, claimedJob);
     inFlightIds.delete(job.id);
   }
+}
+
+const ORPHAN_RUNNING_MS = 25 * 60 * 1000; // > Claude Code's 8-minute cap with ample margin
+const ORPHAN_RUNNING_ERROR = 'Daemon restarted while this job was running — tap Retry to run cleanly.';
+
+/**
+ * 'running' jobs untouched for 25+ minutes that this process is not working on were orphaned by a daemon restart
+ * mid-run. Fail them (compare-and-set on status + updated_at) so they surface for a clean Retry instead of hanging.
+ */
+async function recoverOrphanedRunningJobs() {
+  const cutoff = new Date(Date.now() - ORPHAN_RUNNING_MS).toISOString();
+  const { data: stale, error } = await supabase
+    .from('agent_jobs')
+    .select('id,title,job_type,updated_at')
+    .eq('status', 'running')
+    .lt('updated_at', cutoff)
+    .limit(25);
+  if (error) {
+    if (!isMissingTableError(error)) console.warn('[Agent Worker] Orphaned-running sweep failed:', error.message || error);
+    return;
+  }
+  for (const job of stale || []) {
+    if (inFlightIds.has(job.id)) continue;
+    const { data: failed, error: upErr } = await supabase
+      .from('agent_jobs')
+      .update({ status: 'failed', execution_error: ORPHAN_RUNNING_ERROR, updated_at: new Date().toISOString() })
+      .eq('id', job.id)
+      .eq('status', 'running')
+      .eq('updated_at', job.updated_at)
+      .select('id');
+    if (upErr) {
+      if (!isMissingTableError(upErr)) console.warn(`[Agent Worker] Could not fail orphaned job ${job.id}:`, upErr.message || upErr);
+      continue;
+    }
+    if (failed && failed.length) console.log(`[Agent Worker] Orphaned 'running' job → failed (daemon restart): ${job.job_type} "${String(job.title || '').slice(0, 80)}"`);
+  }
+}
+
+const repoLockLogged = new Map(); // queued job id -> blocking job id (log each deferral once)
+
+/**
+ * Another code_change build in the same repo with uncommitted edits (running, or awaiting approval with changedFiles)
+ * → return it so this build is deferred; two builds must never entangle working-tree edits in one repo.
+ */
+async function findRepoBuildConflict(job) {
+  const raw = job.output_payload?.targetRepo;
+  const repoKey = REPO_MAP[raw] ? raw : 'todo';
+  const { data, error } = await supabase
+    .from('agent_jobs')
+    .select('id,title,status,output_payload')
+    .eq('job_type', 'code_change')
+    .in('status', ['running', 'needs_approval'])
+    .eq('output_payload->>targetRepo', repoKey)
+    .neq('id', job.id)
+    .limit(50);
+  if (error) {
+    if (isMissingTableError(error)) return null;
+    return { id: 'unknown', status: 'lookup_error', title: String(error.message || error).slice(0, 80), repoKey };
+  }
+  const blocker = (data || []).find((r) => Array.isArray(r.output_payload?.changedFiles) && r.output_payload.changedFiles.length > 0);
+  return blocker ? { ...blocker, repoKey } : null;
 }
 
 async function drainAgentJobs() {
@@ -2829,6 +2891,11 @@ async function drainAgentJobs() {
   isDraining = true;
 
   try {
+    // 0. Fail 'running' jobs orphaned by a daemon restart (never re-run them silently).
+    await recoverOrphanedRunningJobs().catch((e) => {
+      if (!isMissingTableError(e)) console.warn('[Agent Worker] Orphaned-running sweep failed:', e?.message || e);
+    });
+
     // 1. Execute newly approved jobs immediately (prioritize sending approved emails)
     const { data: approvedJobs, error: appErr } = await supabase
       .from('agent_jobs')
@@ -2876,12 +2943,20 @@ async function drainAgentJobs() {
       if (job.job_type === 'code_change') {
         // Claude Code runs can take up to 8 minutes — run in the background (one at a time)
         // so approvals (Slack/email) keep executing promptly. Atomic claim prevents duplicates.
-        if (!codeChangeRunning) {
-          codeChangeRunning = true;
-          processQueuedJob(job).finally(() => {
-            codeChangeRunning = false;
-          });
+        if (codeChangeRunning) continue;
+        const blocker = await findRepoBuildConflict(job);
+        if (blocker) {
+          if (repoLockLogged.get(job.id) !== blocker.id) {
+            repoLockLogged.set(job.id, blocker.id);
+            console.log(`[Agent Worker] Deferring code_change "${String(job.title || '').slice(0, 60)}" — ${blocker.repoKey} repo has uncommitted edits from ${blocker.status} job ${blocker.id}.`);
+          }
+          continue;
         }
+        repoLockLogged.delete(job.id);
+        codeChangeRunning = true;
+        processQueuedJob(job).finally(() => {
+          codeChangeRunning = false;
+        });
         continue;
       }
       await processQueuedJob(job);
@@ -2889,6 +2964,11 @@ async function drainAgentJobs() {
 
     // 3. Answer pending HITL clarification questions on training_brief cards (full-transcript path).
     await drainPendingHitlQuestions();
+
+    // 4. Approval Queue supervision: log enqueues / webapp rejects / expiries to data/approval-decisions.jsonl.
+    await approvalQueue.superviseQueue(supabase).catch((e) => {
+      if (!isMissingTableError(e?.supabaseError || e)) console.warn('[Agent Worker] Approval supervision sweep failed:', e?.message || e);
+    });
   } catch (err) {
     if (isMissingTableError(err)) {
       logMissingSchemaOnce(err);

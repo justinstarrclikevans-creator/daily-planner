@@ -894,6 +894,12 @@ function auditExpressRoutes(suite, findings) {
     for (const file of files) {
         const src = file === files[0] ? serverSrc : readTextSafe(file, 8 * 1024 * 1024);
         if (!src) continue;
+        // File-local middleware arrays (e.g. `const staffGuards = [authenticateToken, requireRole('staff')]`) so
+        // `app.get('/api/x', ...staffGuards, handler)` is recognized as guarded just like inline middleware.
+        const localArrays = new Map();
+        for (const am of src.matchAll(/const\s+([A-Za-z_$][\w$]*)\s*=\s*\[([^\]]+)\]/g)) localArrays.set(am[1], am[2]);
+        const expandSpreads = (text) =>
+            localArrays.size ? text.replace(/\.\.\.\s*([A-Za-z_$][\w$]*)/g, (all, ident) => (localArrays.has(ident) ? localArrays.get(ident) : all)) : text;
         const re = /app\.(get|post|put|patch|delete)\s*\(\s*['"`](\/api\/[^'"`]+)['"`]/g;
         const regs = [];
         let m;
@@ -903,7 +909,7 @@ function auditExpressRoutes(suite, findings) {
             total++;
             const next = regs[i + 1] ? regs[i + 1].index : Math.min(src.length, r.end + 6000);
             const block = src.slice(r.end, next);
-            const head = block.split(/=>|\bfunction\b/)[0].slice(0, 600); // middleware list before the handler
+            const head = expandSpreads(block.split(/=>|\bfunction\b/)[0].slice(0, 600)); // middleware list before the handler
             if (EXPRESS_GUARD_RE.test(head)) continue;
             if (guardedPrefixes.some((p) => r.route === p || r.route.startsWith(`${p}/`))) continue;
             if (EXPRESS_PUBLIC_RE.test(r.route)) continue;
